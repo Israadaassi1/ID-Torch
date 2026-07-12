@@ -1,12 +1,12 @@
 # PyTorch Studio AI — Software Requirements Specification (SRS)
 
-| Field | Value |
-|---|---|
-| Document | SRS |
-| Version | 1.0 |
-| Date | 2026-07-12 |
+| Field       | Value                                                                           |
+|-------------|---------------------------------------------------------------------------------|
+| Document    | SRS                                                                             |
+| Version     | 1.0                                                                             |
+| Date        | 2026-07-12                                                                      |
 | Conventions | RFC 2119 (MUST / SHOULD / MAY). Requirement IDs are stable — never renumber, only append. |
-| Related | [00-product-vision.md](00-product-vision.md), [02-architecture.md](02-architecture.md), [04-data-model.md](04-data-model.md), [05-api-spec.md](05-api-spec.md) |
+| Related     | [00-product-vision.md](00-product-vision.md), [02-architecture.md](02-architecture.md), [04-data-model.md](04-data-model.md), [05-api-spec.md](05-api-spec.md) |
 
 ---
 
