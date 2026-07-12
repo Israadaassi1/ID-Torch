@@ -10,9 +10,11 @@ from studio_api.api.health import router as health_router
 from studio_api.auth.router import auth_router, me_router
 from studio_api.db import dispose_engine
 from studio_api.errors import register_error_handlers
+from studio_api.events.router import router as activity_router
 from studio_api.jobs.router import router as jobs_router
 from studio_api.logging import configure_logging, new_request_id, request_id_var
 from studio_api.projects.router import router as projects_router
+from studio_api.realtime.router import router as realtime_router
 from studio_api.settings import get_settings
 
 logger = logging.getLogger("studio.api")
@@ -62,6 +64,8 @@ def create_app() -> FastAPI:
     app.include_router(me_router, prefix="/api/v1")
     app.include_router(projects_router, prefix="/api/v1")
     app.include_router(jobs_router, prefix="/api/v1")
+    app.include_router(activity_router, prefix="/api/v1")
+    app.include_router(realtime_router, prefix="/api/v1")
     return app
 
 
