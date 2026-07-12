@@ -2,34 +2,41 @@
 
 > "The intelligent operating system for building, training, deploying, and understanding PyTorch models."
 
-| Field | Value |
-|---|---|
-| Document | Product Vision |
-| Version | 1.0 |
-| Date | 2026-07-12 |
-| Status | Approved baseline for v1.0 development |
-| Related | [01-srs.md](01-srs.md), [02-architecture.md](02-architecture.md), [ROADMAP.md](ROADMAP.md) |
+| Field    | Value                                                                    |
+|----------|--------------------------------------------------------------------------|
+| Document | Product Vision                                                           |
+| Version  | 1.0                                                                      |
+| Date     | 2026-07-12                                                               |
+| Status   | Approved baseline for v1.0 development                                   |
+| Related  | [01-srs.md](01-srs.md), [02-architecture.md](02-architecture.md), [ROADMAP.md](ROADMAP.md) |
 
 ---
 
 ## 1. Overview
 
-PyTorch Studio AI is an **AI-native platform** that transforms how developers, students, researchers, startups, and enterprises build machine learning applications with PyTorch. It is not another ML dashboard or notebook environment — it combines modern AI agents with the flexibility of PyTorch so users can develop models through **natural language, visual interfaces, and traditional code**, all inside one cohesive workspace.
+PyTorch Studio AI is an **AI-native platform** that transforms how developers, students, researchers, startups, and enterprises build machine learning applications with PyTorch. 
+It is not another ML dashboard or notebook environment.
+it combines modern AI agents with the flexibility of PyTorch so users can develop models through **natural language, visual interfaces, and traditional code**, all inside one cohesive workspace.
 
-Think of it as **Cursor for PyTorch and modern AI engineering**: instead of memorizing APIs, writing boilerplate, configuring infrastructure by hand, and juggling a dozen disconnected tools, the user collaborates with an expert AI engineer that assists across the entire ML lifecycle.
+Think of it as **Cursor for PyTorch and modern AI engineering**: 
+instead of memorizing APIs, writing boilerplate, configuring infrastructure by hand, and juggling a dozen disconnected tools, 
+the user collaborates with an expert AI engineer that assists across the entire ML lifecycle.
 
 ## 2. Mission
 
-Make PyTorch accessible to everyone while remaining powerful enough for professional ML engineers. **Dramatically reduce the time between an idea and a deployed model.** A user should be able to describe what they want in plain English and let the AI build, explain, optimize, train, and deploy it — with the user approving, modifying, or rejecting every step. Nothing hidden; everything transparent.
+Make PyTorch accessible to everyone while remaining powerful enough for professional ML engineers. 
+**Dramatically reduce the time between an idea and a deployed model.** 
+A user should be able to describe what they want in plain English and let the AI build, explain, optimize, train, and deploy it — with the user approving, modifying, or rejecting every step. 
+Nothing hidden; everything transparent.
 
 ## 3. Target Users
 
-| Persona | Core need | What the platform gives them |
-|---|---|---|
-| **Students** | Learn ML without drowning in Python errors | The platform teaches as it builds: every generated model includes explanations, diagrams, mathematical intuition, and visualizations. The AI is both teacher and engineer. |
-| **Researchers** | Experiment quickly and reproducibly | Compare experiments, visualize results, reproduce previous work, auto-document findings. |
-| **ML Engineers** | Scale | Large datasets, distributed training, GPU monitoring, deployment pipelines, version control, experiment tracking, production inference. |
-| **AI Startups** | Speed | Automate repetitive engineering, collaborate as a team, monitor deployed models, iterate rapidly. |
+| Persona          | Core need                                  | What the platform gives them                                                                                                             |
+|------------------|--------------------------------------------|---------------------------------------------------------------------------------------------------------------------------|
+| **Students**     | Learn ML without drowning in Python errors | The platform teaches as it builds: every generated model includes explanations, diagrams, mathematical intuition, and visualizations. The AI is both teacher and engineer. |
+| **Researchers**  | Experiment quickly and reproducibly        | Compare experiments, visualize results, reproduce previous work, auto-document findings. |
+| **ML Engineers** | Scale                                      | Large datasets, distributed training, GPU monitoring, deployment pipelines, version control, experiment tracking, production inference. |
+| **AI Startups**  | Speed                                      | Automate repetitive engineering, collaborate as a team, monitor deployed models, iterate rapidly. |
 
 ## 4. Product Philosophy
 
@@ -44,10 +51,23 @@ Make PyTorch accessible to everyone while remaining powerful enough for professi
 
 These are the product's load-bearing capabilities. Each maps to functional requirements in the [SRS](01-srs.md).
 
-1. **Core Workspace** — synchronized environments: AI conversation, code editor, visual architecture builder, dataset explorer, experiment tracker, training monitor, deployment manager. All real-time, all interconnected.
-2. **AI Assistant** — an autonomous engineering assistant (not a chatbot) that knows the project: datasets, architecture, past experiments, deployment history. It modifies the actual project rather than emitting isolated snippets.
-3. **Dataset Studio** — upload images, CSV, JSON, audio, video, text. Automatic analysis: missing values, class imbalance, duplicates, corrupted files, distribution statistics, feature importance, data leakage, preprocessing recommendations.
+1. **Core Workspace** — synchronized environments: 
+                            - AI conversation
+                            - code editor
+                            - visual architecture builder
+                            - dataset explorer
+                            - experiment tracker
+                            - training monitor
+                            - deployment manager. All real-time, all interconnected.
+
+2. **AI Assistant** — an autonomous engineering assistant (not a chatbot) that knows the project: datasets, architecture, past experiments, deployment history. 
+It modifies the actual project rather than emitting isolated snippets.
+
+3. **Dataset Studio** — upload images, CSV, JSON, audio, video, text. 
+Automatic analysis: missing values, class imbalance, duplicates, corrupted files, distribution statistics, feature importance, data leakage, preprocessing recommendations.
+
 4. **Visual Data Understanding** — auto-generated visualizations: class distributions, correlation matrices, embedding projections, image galleries, text statistics, audio waveforms, time-series trends, feature distributions.
+
 5. **Model Builder** — three synchronized authoring modes: code, visual drag-and-drop, natural language. Editing any one updates the others.
 6. **Intelligent Code Generation** — never generic. Aware of dataset, hardware, task complexity, and prior experiments. Every generated model ships with training loops, validation, metrics, logging, checkpointing, config files, documentation, unit tests, and deployment templates. Production quality only.
 7. **Training Center** — a live control center: animated loss curves, per-second GPU/memory telemetry, LR schedules, gradient statistics, ETA, current epoch, best checkpoint, early-stopping status, integrated TensorBoard-style visualizations. Divergence is detected by the AI, which proposes fixes.
@@ -57,11 +77,7 @@ These are the product's load-bearing capabilities. Each maps to functional requi
 11. **Explainable AI** — attention maps, activation maps, feature importance, SHAP values, Grad-CAM, embedding spaces, neuron activations, prediction confidence. Every prediction explainable.
 12. **Model Registry** — every trained model is a managed, versioned asset: performance history, deployment status, checkpoints, sharing, rollback, metadata. Nothing is ever lost.
 13. **Deployment Center** — one-click deploys. AI prepares Docker containers, FastAPI inference servers, TorchServe configs, ONNX exports, TensorRT optimizations, cloud manifests, API docs, health checks, monitoring.
-14. **Production Monitoring** — latency, throughput, prediction distributions, GPU/CPU/memory, error rates, input drift, concept drift, data quality. Anomaly alerts with recommended corrective actions.
-15. **Documentation Generator** — automatic professional docs: architecture diagrams, training summaries, experiment reports, deployment instructions, API references, benchmarks, READMEs.
-16. **Collaboration** — shared workspaces, comments, version history, experiment sharing, role management, approvals. The AI can summarize team discussions and generate action items.
-17. **Learning Mode** — every layer of every architecture is clickable: why it exists, the math it performs, computational cost, alternatives, best practices, links to official PyTorch docs. An interactive textbook fused with a professional engineering environment.
-
+14. **Production Monitoring** 
 ## 6. User Experience Principles
 
 - Premium from the first interaction — entering the platform should feel like entering a futuristic AI laboratory.
@@ -81,7 +97,11 @@ PyTorch Studio AI should become the most intuitive and visually impressive platf
 | Idea → first training run | < 5 minutes for a standard task (image classification on an uploaded dataset) |
 | Idea → deployed inference endpoint | < 30 minutes end-to-end |
 | AI plan approval rate | > 70% of AI-proposed plans accepted without modification |
-| Training failure auto-diagnosis rate | > 80% of failed runs receive a correct AI diagnosis |
+| Training failure auto-diagnosis rate | > 80% of failed — latency, throughput, prediction distributions, GPU/CPU/memory, error rates, input drift, concept drift, data quality. Anomaly alerts with recommended corrective actions.
+15. **Documentation Generator** — automatic professional docs: architecture diagrams, training summaries, experiment reports, deployment instructions, API references, benchmarks, READMEs.
+16. **Collaboration** — shared workspaces, comments, version history, experiment sharing, role management, approvals. The AI can summarize team discussions and generate action items.
+17. **Learning Mode** — every layer of every architecture is clickable: why it exists, the math it performs, computational cost, alternatives, best practices, links to official PyTorch docs. An interactive textbook fused with a professional engineering environment.
+runs receive a correct AI diagnosis |
 | Time-to-first-visualization after dataset upload | < 60 seconds for datasets ≤ 1 GB |
 | Weekly active project retention (week 4) | > 40% |
 
