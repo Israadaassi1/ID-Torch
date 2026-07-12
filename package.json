@@ -1,0 +1,20 @@
+{
+  "name": "pytorch-studio-ai",
+  "private": true,
+  "version": "0.1.0",
+  "description": "PyTorch Studio AI — the intelligent operating system for building, training, deploying, and understanding PyTorch models.",
+  "packageManager": "pnpm@10.10.0",
+  "scripts": {
+    "dev:web": "pnpm --filter web dev",
+    "dev:api": "python -m uv run --project apps/api uvicorn studio_api.main:app --reload --port 8000",
+    "build:web": "pnpm --filter web build",
+    "lint:web": "pnpm --filter web lint",
+    "typecheck:web": "pnpm --filter web typecheck",
+    "test:web": "pnpm --filter web test",
+    "lint:api": "python -m uv run --project apps/api ruff check apps/api",
+    "typecheck:api": "python -m uv run --project apps/api mypy apps/api/src",
+    "test:api": "python -m uv run --project apps/api pytest apps/api",
+    "stack:up": "docker compose -f infra/compose.dev.yaml up -d",
+    "stack:down": "docker compose -f infra/compose.dev.yaml down"
+  }
+}

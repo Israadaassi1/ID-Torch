@@ -1,0 +1,38 @@
+@import "tailwindcss";
+
+/* Design tokens — docs/07-ui-ux-spec.md §2 (dark theme primary) */
+:root {
+  --bg-base: #0a0c10;
+  --bg-surface: #11141b;
+  --bg-elevated: #171b24;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --primary: #7c5cff;
+  --accent: #22d3ee;
+  --success: #34d399;
+  --warning: #fbbf24;
+  --danger: #f87171;
+  --text-primary: #f2f4f8;
+  --text-secondary: #9aa3b2;
+  --text-muted: #5c6470;
+}
+
+@theme inline {
+  --color-base: var(--bg-base);
+  --color-surface: var(--bg-surface);
+  --color-elevated: var(--bg-elevated);
+  --color-primary: var(--primary);
+  --color-accent: var(--accent);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-fg: var(--text-primary);
+  --color-fg-secondary: var(--text-secondary);
+  --color-fg-muted: var(--text-muted);
+  --font-sans: var(--font-inter);
+  --font-mono: var(--font-jetbrains);
+}
+
+body {
+  background: var(--bg-base);
+  color: var(--text-primary);
+}
