@@ -9,6 +9,7 @@ PG_PORT = os.environ.get("STUDIO_TEST_PG_PORT", "5433")
 TEST_DB_URL = f"postgresql+asyncpg://studio:studio@{PG_HOST}:{PG_PORT}/{TEST_DB_NAME}"
 ADMIN_DSN = f"postgresql://studio:studio@{PG_HOST}:{PG_PORT}/postgres"
 os.environ["STUDIO_DATABASE_URL"] = TEST_DB_URL
+os.environ["STUDIO_CELERY_EAGER"] = "true"
 
 import asyncpg  # noqa: E402
 import httpx  # noqa: E402
@@ -58,3 +59,14 @@ async def _fresh_engine():  # type: ignore[no-untyped-def]
 def client() -> httpx.AsyncClient:
     transport = httpx.ASGITransport(app=create_app())
     return httpx.AsyncClient(transport=transport, base_url="http://test")
+
+
+@pytest.fixture
+async def db_session():  # type: ignore[no-untyped-def]
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from studio_api.db import get_engine
+
+    maker = async_sessionmaker(get_engine(), expire_on_commit=False)
+    async with maker() as session:
+        yield session
