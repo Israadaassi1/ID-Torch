@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     access_token_ttl_seconds: int = 15 * 60
     refresh_token_ttl_days: int = 30
 
+    # Jobs
+    celery_eager: bool = False  # tests: run tasks inline without a broker
+
     # AI provider (unused until Phase 2; kept here so the seam exists from day one)
     anthropic_api_key: str = ""
 
