@@ -1,0 +1,61 @@
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+
+from studio_api import __version__
+from studio_api.api.health import router as health_router
+from studio_api.db import dispose_engine
+from studio_api.errors import register_error_handlers
+from studio_api.logging import configure_logging, new_request_id, request_id_var
+from studio_api.settings import get_settings
+
+logger = logging.getLogger("studio.api")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
+    configure_logging(settings.debug)
+    logger.info("studio-api starting", extra={"extra_fields": {"env": settings.env}})
+    yield
+    await dispose_engine()
+    logger.info("studio-api stopped")
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(
+        title="PyTorch Studio AI",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url="/docs",
+        openapi_url="/api/v1/openapi.json",
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.middleware("http")
+    async def request_context(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        request_id = request.headers.get("x-request-id") or new_request_id()
+        request_id_var.set(request_id)
+        response = await call_next(request)
+        response.headers["x-request-id"] = request_id
+        return response
+
+    register_error_handlers(app)
+    app.include_router(health_router, prefix="/api/v1")
+    return app
+
+
+app = create_app()
