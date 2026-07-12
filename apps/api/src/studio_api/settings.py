@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,8 +20,22 @@ class Settings(BaseSettings):
     # API behavior
     cors_origins: list[str] = ["http://localhost:3000"]
 
+    # Auth (docs/08-security.md §2). HS256 for the monolith; switch to RS256
+    # when the realtime gateway is extracted to a separate verifier service.
+    jwt_secret: str = "dev-only-insecure-secret-change-me-0123456789ab"  # ≥32 bytes required
+    jwt_algorithm: str = "HS256"
+    access_token_ttl_seconds: int = 15 * 60
+    refresh_token_ttl_days: int = 30
+
     # AI provider (unused until Phase 2; kept here so the seam exists from day one)
     anthropic_api_key: str = ""
+
+    @field_validator("jwt_secret")
+    @classmethod
+    def _jwt_secret_min_length(cls, v: str) -> str:
+        if len(v.encode()) < 32:
+            raise ValueError("STUDIO_JWT_SECRET must be at least 32 bytes for HS256")
+        return v
 
 
 @lru_cache

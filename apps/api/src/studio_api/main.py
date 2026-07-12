@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from studio_api import __version__
 from studio_api.api.health import router as health_router
+from studio_api.auth.router import auth_router, me_router
 from studio_api.db import dispose_engine
 from studio_api.errors import register_error_handlers
 from studio_api.logging import configure_logging, new_request_id, request_id_var
@@ -55,6 +56,8 @@ def create_app() -> FastAPI:
 
     register_error_handlers(app)
     app.include_router(health_router, prefix="/api/v1")
+    app.include_router(auth_router, prefix="/api/v1")
+    app.include_router(me_router, prefix="/api/v1")
     return app
 
 
