@@ -10,7 +10,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.errors import ApiError
-from studio_api.models import Invitation, Project, ProjectMember, Role, User
+from studio_api.events.service import emit
+from studio_api.models import ActorType, Invitation, Project, ProjectMember, Role, User
 from studio_api.models.project import ROLE_ORDER
 
 INVITE_PREFIX = "psi_"
@@ -53,6 +54,14 @@ async def create_project(
     session.add(ProjectMember(project_id=project.id, user_id=owner.id, role=Role.owner))
     await session.commit()
     await session.refresh(project)
+    await emit(
+        session,
+        event="project.created",
+        project_id=project.id,
+        payload={"name": project.name},
+        actor_type=ActorType.user,
+        actor_id=owner.id,
+    )
     return project
 
 
@@ -72,16 +81,30 @@ async def update_project(
     name: str | None,
     description: str | None,
     archived: bool | None,
+    actor_id: uuid.UUID | None = None,
 ) -> Project:
+    changes: dict[str, object] = {}
     if name is not None:
         project.name = name.strip()
+        changes["name"] = project.name
     if description is not None:
         project.description = description
+        changes["description"] = True
     if archived is not None:
         project.archived_at = _now() if archived else None
+        changes["archived"] = archived
     session.add(project)
     await session.commit()
     await session.refresh(project)
+    if changes:
+        await emit(
+            session,
+            event="project.updated",
+            project_id=project.id,
+            payload=changes,
+            actor_type=ActorType.user,
+            actor_id=actor_id,
+        )
     return project
 
 
@@ -221,4 +244,12 @@ async def accept_invitation(session: AsyncSession, user: User, token_plain: str)
     invitation.accepted_at = _now()
     session.add(invitation)
     await session.commit()
+    await emit(
+        session,
+        event="member.added",
+        project_id=invitation.project_id,
+        payload={"user_id": str(user.id), "role": invitation.role.value},
+        actor_type=ActorType.user,
+        actor_id=user.id,
+    )
     return invitation

@@ -63,7 +63,7 @@ async def get_project(ctx: ViewerCtx) -> ProjectResponse:
 @router.patch("/projects/{project_id}")
 async def update_project(body: UpdateProjectRequest, ctx: AdminCtx) -> ProjectResponse:
     project = await service.update_project(
-        ctx.session, ctx.project, body.name, body.description, body.archived
+        ctx.session, ctx.project, body.name, body.description, body.archived, ctx.user_id
     )
     return _project_response(project, ctx.role)
 

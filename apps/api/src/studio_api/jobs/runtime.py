@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+from studio_api.events.service import emit, project_channel, publish
 from studio_api.models import Job, JobStatus
 from studio_api.settings import get_settings
 
@@ -71,6 +72,7 @@ def registered_kinds() -> set[str]:
 class JobContext:
     job_id: uuid.UUID
     args: dict[str, Any]
+    project_id: uuid.UUID | None
     _sessions: async_sessionmaker[AsyncSession]
 
     async def report_progress(self, fraction: float) -> None:
@@ -80,6 +82,12 @@ class JobContext:
                 update(Job).where(Job.id == self.job_id).values(progress=fraction)
             )
             await session.commit()
+        if self.project_id is not None:
+            await publish(
+                project_channel(self.project_id),
+                "job.progress",
+                {"job_id": str(self.job_id), "progress": fraction},
+            )
 
     async def is_cancelled(self) -> bool:
         async with self._sessions() as session:
@@ -108,23 +116,42 @@ async def execute(job_id: uuid.UUID) -> None:
             job.started_at = _now()
             session.add(job)
             await session.commit()
-            kind, args = job.kind, dict(job.args)
+            kind, args, project_id = job.kind, dict(job.args), job.project_id
 
-        ctx = JobContext(job_id=job_id, args=args, _sessions=sessions)
+        if project_id is not None:
+            await publish(
+                project_channel(project_id),
+                "job.status_changed",
+                {"job_id": str(job_id), "kind": kind, "status": "running"},
+            )
+
+        ctx = JobContext(job_id=job_id, args=args, project_id=project_id, _sessions=sessions)
         try:
             await get_handler(kind)(ctx)
         except JobCancelled:
-            await _finish(sessions, job_id, JobStatus.cancelled, None)
+            await _finish(
+                sessions, job_id, JobStatus.cancelled, None, kind=kind, project_id=project_id
+            )
             return
         except Exception as exc:  # noqa: BLE001 — job failures are data, not crashes
             detail = f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=20)}"
-            await _finish(sessions, job_id, JobStatus.failed, detail)
+            await _finish(
+                sessions, job_id, JobStatus.failed, detail, kind=kind, project_id=project_id
+            )
             logger.warning(
                 "job failed",
                 extra={"extra_fields": {"job_id": str(job_id), "kind": kind}},
             )
             return
-        await _finish(sessions, job_id, JobStatus.succeeded, None, progress=1.0)
+        await _finish(
+            sessions,
+            job_id,
+            JobStatus.succeeded,
+            None,
+            progress=1.0,
+            kind=kind,
+            project_id=project_id,
+        )
     finally:
         await engine.dispose()
 
@@ -135,15 +162,27 @@ async def _finish(
     status: JobStatus,
     error: str | None,
     progress: float | None = None,
+    kind: str = "",
+    project_id: uuid.UUID | None = None,
 ) -> None:
     values: dict[str, Any] = {"status": status, "error": error, "finished_at": _now()}
     if progress is not None:
         values["progress"] = progress
     async with sessions() as session:
         # Never resurrect a cancelled job with a success/failure status.
-        await session.execute(
+        result = await session.execute(
             update(Job)
             .where(Job.id == job_id, Job.status == JobStatus.running)
             .values(**values)
         )
         await session.commit()
+
+        # Terminal transitions land in the activity feed (progress does not).
+        rowcount: int = getattr(result, "rowcount", 0)
+        if rowcount and project_id is not None:
+            await emit(
+                session,
+                event="job.status_changed",
+                project_id=project_id,
+                payload={"job_id": str(job_id), "kind": kind, "status": status.value},
+            )
