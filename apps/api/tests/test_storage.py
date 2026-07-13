@@ -1,0 +1,75 @@
+"""Object storage integration tests against real MinIO.
+
+The full browser flow is exercised: presign PUT → raw HTTP upload →
+stat → presign GET → raw HTTP download → delete.
+"""
+
+import uuid
+
+import httpx
+import pytest
+
+from studio_api.storage import service as storage
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _buckets() -> None:
+    import asyncio
+
+    asyncio.run(storage.ensure_buckets())
+
+
+async def test_presigned_upload_download_roundtrip() -> None:
+    key = f"tests/{uuid.uuid4().hex}/blob.bin"
+    payload = b"pytorch-studio-ai \x00\x01\x02 binary payload"
+
+    put_url = storage.presign_put("runs", key, "application/octet-stream")
+    async with httpx.AsyncClient() as http:
+        r = await http.put(
+            put_url, content=payload, headers={"content-type": "application/octet-stream"}
+        )
+        assert r.status_code == 200, r.text
+
+        stat = await storage.stat_object("runs", key)
+        assert stat is not None
+        assert stat.size_bytes == len(payload)
+        assert stat.content_type == "application/octet-stream"
+
+        get_url = storage.presign_get("runs", key, download_name="result.bin")
+        r = await http.get(get_url)
+        assert r.status_code == 200
+        assert r.content == payload
+        assert 'filename="result.bin"' in r.headers.get("content-disposition", "")
+
+    await storage.delete_object("runs", key)
+    assert await storage.stat_object("runs", key) is None
+
+
+async def test_presign_pins_content_type() -> None:
+    """Uploading with a different content type than signed must fail (403)."""
+    key = f"tests/{uuid.uuid4().hex}/pinned.txt"
+    put_url = storage.presign_put("runs", key, "text/plain")
+    async with httpx.AsyncClient() as http:
+        r = await http.put(
+            put_url, content=b"x", headers={"content-type": "application/zip"}
+        )
+        assert r.status_code == 403
+
+
+async def test_delete_prefix_removes_all_and_guards_empty() -> None:
+    prefix = f"tests/{uuid.uuid4().hex}/"
+    async with httpx.AsyncClient() as http:
+        for name in ("a.txt", "b.txt", "nested/c.txt"):
+            url = storage.presign_put("runs", prefix + name, "text/plain")
+            r = await http.put(url, content=b"x", headers={"content-type": "text/plain"})
+            assert r.status_code == 200
+
+    deleted = await storage.delete_prefix("runs", prefix)
+    assert deleted == 3
+    assert await storage.stat_object("runs", prefix + "a.txt") is None
+
+    try:
+        await storage.delete_prefix("runs", "")
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass

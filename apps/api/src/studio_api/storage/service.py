@@ -1,0 +1,161 @@
+"""Object storage (MinIO / S3) — docs/04-data-model.md §4, docs/08-security.md §4.
+
+Browsers never stream bytes through the API: uploads and downloads go
+directly to storage via short-lived presigned URLs minted here.
+
+boto3 is sync; presigning is pure local computation (no network), so it
+runs inline. Anything that talks to the server (stat/delete/buckets)
+goes through asyncio.to_thread.
+"""
+
+import asyncio
+import logging
+from dataclasses import dataclass
+from datetime import datetime
+from typing import TYPE_CHECKING, Literal, cast
+
+import boto3
+from botocore.client import Config
+from botocore.exceptions import ClientError
+
+from studio_api.settings import get_settings
+
+if TYPE_CHECKING:
+    from mypy_boto3_s3.client import S3Client
+
+logger = logging.getLogger("studio.storage")
+
+Bucket = Literal["datasets", "code", "runs", "viz", "exports", "bundles", "predlogs", "docs"]
+BUCKETS: tuple[Bucket, ...] = (
+    "datasets",
+    "code",
+    "runs",
+    "viz",
+    "exports",
+    "bundles",
+    "predlogs",
+    "docs",
+)
+
+DEFAULT_URL_TTL_SECONDS = 15 * 60  # docs/08-security.md §4: short-lived presigned URLs
+
+_client: "S3Client | None" = None
+
+
+def s3() -> "S3Client":
+    """Cached boto3 client (thread-safe for concurrent use)."""
+    global _client
+    if _client is None:
+        settings = get_settings()
+        _client = cast(
+            "S3Client",
+            boto3.client(
+                "s3",
+                endpoint_url=settings.s3_endpoint,
+                aws_access_key_id=settings.s3_access_key,
+                aws_secret_access_key=settings.s3_secret_key,
+                region_name="us-east-1",
+                config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+            ),
+        )
+    return _client
+
+
+def reset_client() -> None:
+    global _client
+    _client = None
+
+
+@dataclass
+class ObjectStat:
+    key: str
+    size_bytes: int
+    content_type: str | None
+    last_modified: datetime
+
+
+def presign_put(
+    bucket: Bucket,
+    key: str,
+    content_type: str,
+    expires_seconds: int = DEFAULT_URL_TTL_SECONDS,
+) -> str:
+    """URL the browser PUTs bytes to. Content type is pinned into the signature."""
+    return s3().generate_presigned_url(
+        "put_object",
+        Params={"Bucket": bucket, "Key": key, "ContentType": content_type},
+        ExpiresIn=expires_seconds,
+    )
+
+
+def presign_get(
+    bucket: Bucket,
+    key: str,
+    expires_seconds: int = DEFAULT_URL_TTL_SECONDS,
+    download_name: str | None = None,
+) -> str:
+    params: dict[str, str] = {"Bucket": bucket, "Key": key}
+    if download_name:
+        params["ResponseContentDisposition"] = f'attachment; filename="{download_name}"'
+    return s3().generate_presigned_url("get_object", Params=params, ExpiresIn=expires_seconds)
+
+
+async def stat_object(bucket: Bucket, key: str) -> ObjectStat | None:
+    def _head() -> ObjectStat | None:
+        try:
+            head = s3().head_object(Bucket=bucket, Key=key)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                return None
+            raise
+        return ObjectStat(
+            key=key,
+            size_bytes=head["ContentLength"],
+            content_type=head.get("ContentType"),
+            last_modified=head["LastModified"],
+        )
+
+    return await asyncio.to_thread(_head)
+
+
+async def delete_object(bucket: Bucket, key: str) -> None:
+    await asyncio.to_thread(lambda: s3().delete_object(Bucket=bucket, Key=key))
+
+
+async def delete_prefix(bucket: Bucket, prefix: str) -> int:
+    """Delete every object under a prefix (project cleanup). Returns count."""
+    if not prefix or prefix == "/":
+        raise ValueError("refusing to delete an empty prefix")
+
+    def _delete_all() -> int:
+        client = s3()
+        deleted = 0
+        paginator = client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+            keys = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+            if keys:
+                client.delete_objects(Bucket=bucket, Delete={"Objects": keys})
+                deleted += len(keys)
+        return deleted
+
+    return await asyncio.to_thread(_delete_all)
+
+
+async def ensure_buckets() -> None:
+    """Create missing buckets (dev/CI convenience; prod uses provisioning)."""
+
+    def _ensure() -> None:
+        client = s3()
+        for bucket in BUCKETS:
+            try:
+                client.head_bucket(Bucket=bucket)
+            except ClientError:
+                try:
+                    client.create_bucket(Bucket=bucket)
+                except ClientError:
+                    logger.warning(
+                        "could not create bucket",
+                        extra={"extra_fields": {"bucket": bucket}},
+                    )
+
+    await asyncio.to_thread(_ensure)
