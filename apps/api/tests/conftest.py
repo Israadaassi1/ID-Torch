@@ -10,6 +10,7 @@ TEST_DB_URL = f"postgresql+asyncpg://studio:studio@{PG_HOST}:{PG_PORT}/{TEST_DB_
 ADMIN_DSN = f"postgresql://studio:studio@{PG_HOST}:{PG_PORT}/postgres"
 os.environ["STUDIO_DATABASE_URL"] = TEST_DB_URL
 os.environ["STUDIO_CELERY_EAGER"] = "true"
+os.environ["STUDIO_RATE_LIMIT_ENABLED"] = "false"  # dedicated tests re-enable it
 
 import asyncpg  # noqa: E402
 import httpx  # noqa: E402

@@ -15,11 +15,10 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-import redis.asyncio as aioredis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.models import ActivityEvent, ActorType
-from studio_api.settings import get_settings
+from studio_api.redis import get_redis
 
 logger = logging.getLogger("studio.events")
 
@@ -39,11 +38,7 @@ async def publish(channel: str, event: str, data: dict[str, Any]) -> None:
         default=str,
     )
     try:
-        client = aioredis.from_url(get_settings().redis_url)
-        try:
-            await client.publish(channel, envelope)
-        finally:
-            await client.aclose()
+        await get_redis().publish(channel, envelope)
     except Exception:  # noqa: BLE001 — realtime is best-effort by design
         logger.warning(
             "event publish failed",

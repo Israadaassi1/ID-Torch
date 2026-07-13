@@ -70,7 +70,7 @@ async def update_project(body: UpdateProjectRequest, ctx: AdminCtx) -> ProjectRe
 
 @router.delete("/projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_project(body: DeleteProjectRequest, ctx: OwnerCtx) -> None:
-    await service.soft_delete_project(ctx.session, ctx.project, body.confirm_name)
+    await service.soft_delete_project(ctx.session, ctx.project, body.confirm_name, ctx.user_id)
 
 
 # --- Members -------------------------------------------------------------
@@ -90,7 +90,7 @@ async def change_member_role(
     user_id: uuid.UUID, body: UpdateMemberRequest, ctx: AdminCtx
 ) -> MemberResponse:
     member = await service.change_member_role(
-        ctx.session, ctx.project, ctx.role, user_id, body.role
+        ctx.session, ctx.project, ctx.role, user_id, body.role, ctx.user_id
     )
     rows = await service.list_members(ctx.session, ctx.project.id)
     target = next((u for m, u in rows if u.id == user_id), None)

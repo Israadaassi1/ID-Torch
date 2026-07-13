@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     # Jobs
     celery_eager: bool = False  # tests: run tasks inline without a broker
 
+    # Rate limiting (docs/05-api-spec.md §1)
+    rate_limit_enabled: bool = True
+    rate_limit_api_per_minute: int = 100
+    rate_limit_auth_per_minute: int = 10
+
     # AI provider (unused until Phase 2; kept here so the seam exists from day one)
     anthropic_api_key: str = ""
 

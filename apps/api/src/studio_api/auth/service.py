@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api.audit.service import audit
 from studio_api.auth.passwords import hash_password, verify_password
 from studio_api.auth.tokens import mint_access_token
 from studio_api.errors import ApiError
@@ -46,7 +47,13 @@ async def register_user(session: AsyncSession, email: str, password: str, name: 
     return user
 
 
-async def authenticate(session: AsyncSession, email: str, password: str) -> User:
+async def authenticate(
+    session: AsyncSession,
+    email: str,
+    password: str,
+    ip: str | None = None,
+    user_agent: str | None = None,
+) -> User:
     email = email.strip().lower()
     user = await session.scalar(
         select(User).where(User.email == email, User.deleted_at.is_(None))
@@ -54,8 +61,16 @@ async def authenticate(session: AsyncSession, email: str, password: str) -> User
     # Verify against a dummy hash on unknown users to keep timing uniform.
     if user is None or user.password_hash is None:
         verify_password(password, hash_password("timing-equalizer"))
+        await audit(
+            session, "auth.login_failed", ip=ip, user_agent=user_agent,
+            payload={"email": email, "reason": "unknown_user"},
+        )
         raise ApiError("auth.invalid_credentials", "Invalid email or password.", 401)
     if not verify_password(password, user.password_hash):
+        await audit(
+            session, "auth.login_failed", actor_id=user.id, ip=ip, user_agent=user_agent,
+            payload={"email": email, "reason": "bad_password"},
+        )
         raise ApiError("auth.invalid_credentials", "Invalid email or password.", 401)
     return user
 
@@ -105,6 +120,11 @@ async def rotate_refresh_token(
             .values(revoked_at=_now())
         )
         await session.commit()
+        await audit(
+            session, "auth.refresh_reuse_detected", actor_id=row.user_id,
+            ip=ip, user_agent=user_agent,
+            payload={"family_id": str(row.family_id)},
+        )
         raise ApiError(
             "auth.refresh_reused",
             "Refresh token reuse detected; all sessions in this chain were revoked.",
