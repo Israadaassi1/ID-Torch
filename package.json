@@ -15,6 +15,7 @@
     "typecheck:api": "python -m uv run --project apps/api mypy apps/api/src",
     "test:api": "python -m uv run --project apps/api pytest apps/api",
     "stack:up": "docker compose -f infra/compose.dev.yaml up -d",
-    "stack:down": "docker compose -f infra/compose.dev.yaml down"
+    "stack:down": "docker compose -f infra/compose.dev.yaml down",
+    "gen:api": "python -m uv run --project apps/api python apps/api/scripts/export_openapi.py apps/web/openapi.json && pnpm --filter web exec openapi-typescript openapi.json -o src/lib/api/schema.d.ts"
   }
 }
