@@ -14,6 +14,7 @@ from studio_api.events.router import router as activity_router
 from studio_api.jobs.router import router as jobs_router
 from studio_api.logging import configure_logging, new_request_id, request_id_var
 from studio_api.projects.router import router as projects_router
+from studio_api.ratelimit.middleware import rate_limit_request
 from studio_api.realtime.router import router as realtime_router
 from studio_api.settings import get_settings
 
@@ -54,6 +55,10 @@ def create_app() -> FastAPI:
     ) -> Response:
         request_id = request.headers.get("x-request-id") or new_request_id()
         request_id_var.set(request_id)
+        limited = await rate_limit_request(request)
+        if limited is not None:
+            limited.headers["x-request-id"] = request_id
+            return limited
         response = await call_next(request)
         response.headers["x-request-id"] = request_id
         return response

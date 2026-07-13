@@ -35,8 +35,8 @@ async def register(body: RegisterRequest, session: Session) -> UserResponse:
 
 @auth_router.post("/login")
 async def login(body: LoginRequest, request: Request, session: Session) -> TokenPairResponse:
-    user = await service.authenticate(session, body.email, body.password)
     ua, ip = _client_meta(request)
+    user = await service.authenticate(session, body.email, body.password, ip, ua)
     access, refresh, expires_in = await service.issue_token_pair(session, user.id, ua, ip)
     return TokenPairResponse(access_token=access, refresh_token=refresh, expires_in=expires_in)
 

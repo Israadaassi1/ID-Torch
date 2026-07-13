@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from studio_api.auth.deps import CurrentUser
 from studio_api.db import get_engine
 from studio_api.models import ProjectMember
+from studio_api.redis import get_redis
 from studio_api.settings import get_settings
 
 logger = logging.getLogger("studio.realtime")
@@ -36,11 +37,7 @@ TICKET_KEY = "ws:ticket:{token}"
 @router.get("/ws/ticket")
 async def create_ws_ticket(user: CurrentUser) -> dict[str, str]:
     token = secrets.token_urlsafe(32)
-    client = aioredis.from_url(get_settings().redis_url)
-    try:
-        await client.set(TICKET_KEY.format(token=token), str(user.id), ex=TICKET_TTL_SECONDS)
-    finally:
-        await client.aclose()
+    await get_redis().set(TICKET_KEY.format(token=token), str(user.id), ex=TICKET_TTL_SECONDS)
     return {"ticket": token}
 
 

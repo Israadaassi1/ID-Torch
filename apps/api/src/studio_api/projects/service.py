@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api.audit.service import audit
 from studio_api.errors import ApiError
 from studio_api.events.service import emit
 from studio_api.models import ActorType, Invitation, Project, ProjectMember, Role, User
@@ -108,7 +109,12 @@ async def update_project(
     return project
 
 
-async def soft_delete_project(session: AsyncSession, project: Project, confirm_name: str) -> None:
+async def soft_delete_project(
+    session: AsyncSession,
+    project: Project,
+    confirm_name: str,
+    actor_id: uuid.UUID | None = None,
+) -> None:
     if confirm_name != project.name:
         raise ApiError(
             "validation.failed",
@@ -119,6 +125,10 @@ async def soft_delete_project(session: AsyncSession, project: Project, confirm_n
     project.deleted_at = _now()
     session.add(project)
     await session.commit()
+    await audit(
+        session, "project.deleted", actor_id=actor_id,
+        target=f"project:{project.id}", payload={"name": project.name},
+    )
 
 
 async def list_members(
@@ -147,6 +157,7 @@ async def change_member_role(
     actor_role: Role,
     target_user_id: uuid.UUID,
     new_role: Role,
+    actor_id: uuid.UUID | None = None,
 ) -> ProjectMember:
     member = await session.get(ProjectMember, (project.id, target_user_id))
     if member is None:
@@ -156,9 +167,19 @@ async def change_member_role(
     if member.role == Role.admin and actor_role != Role.owner:
         raise ApiError("rbac.forbidden", "Only the owner can manage admins.", 403)
     _assert_role_grantable(actor_role, new_role)
+    previous_role = Role(member.role)
     member.role = new_role
     session.add(member)
     await session.commit()
+    await audit(
+        session, "project.member_role_changed", actor_id=actor_id,
+        target=f"project:{project.id}",
+        payload={
+            "user_id": str(target_user_id),
+            "from": previous_role.value,
+            "to": new_role.value,
+        },
+    )
     return member
 
 
@@ -182,6 +203,11 @@ async def remove_member(
             raise ApiError("rbac.forbidden", "Only the owner can remove admins.", 403)
     await session.delete(member)
     await session.commit()
+    await audit(
+        session, "project.member_removed", actor_id=actor_id,
+        target=f"project:{project.id}",
+        payload={"user_id": str(target_user_id), "self_removal": is_self},
+    )
 
 
 async def create_invitation(
