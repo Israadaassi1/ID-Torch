@@ -41,6 +41,14 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
+      # GH service containers can't override the image command, which
+      # minio/minio needs — run it as a plain container instead.
+      - name: Start MinIO
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=studio -e MINIO_ROOT_PASSWORD=studio-secret \
+            minio/minio server /data
+          timeout 60 bash -c 'until curl -sf http://localhost:9000/minio/health/live; do sleep 1; done'
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
