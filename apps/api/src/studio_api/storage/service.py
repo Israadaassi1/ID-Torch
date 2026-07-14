@@ -9,6 +9,7 @@ goes through asyncio.to_thread.
 """
 
 import asyncio
+import contextlib
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -139,6 +140,64 @@ async def delete_prefix(bucket: Bucket, prefix: str) -> int:
         return deleted
 
     return await asyncio.to_thread(_delete_all)
+
+
+# --- Multipart uploads (resumable chunked uploads, FR-3.1) ----------------
+
+
+def create_multipart_upload(bucket: Bucket, key: str, content_type: str) -> str:
+    """Returns the S3 multipart upload id."""
+    response = s3().create_multipart_upload(Bucket=bucket, Key=key, ContentType=content_type)
+    return response["UploadId"]
+
+
+def presign_upload_part(
+    bucket: Bucket,
+    key: str,
+    upload_id: str,
+    part_number: int,
+    expires_seconds: int = 60 * 60,
+) -> str:
+    return s3().generate_presigned_url(
+        "upload_part",
+        Params={
+            "Bucket": bucket,
+            "Key": key,
+            "UploadId": upload_id,
+            "PartNumber": part_number,
+        },
+        ExpiresIn=expires_seconds,
+    )
+
+
+async def complete_multipart_upload(
+    bucket: Bucket, key: str, upload_id: str, parts: list[tuple[int, str]]
+) -> None:
+    """parts: [(part_number, etag), ...] in ascending part order."""
+
+    def _complete() -> None:
+        s3().complete_multipart_upload(
+            Bucket=bucket,
+            Key=key,
+            UploadId=upload_id,
+            MultipartUpload={
+                "Parts": [{"PartNumber": n, "ETag": etag} for n, etag in sorted(parts)]
+            },
+        )
+
+    await asyncio.to_thread(_complete)
+
+
+async def abort_multipart_upload(bucket: Bucket, key: str, upload_id: str) -> None:
+    def _abort() -> None:
+        with contextlib.suppress(ClientError):
+            s3().abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
+
+    await asyncio.to_thread(_abort)
+
+
+async def download_to(bucket: Bucket, key: str, dest_path: str) -> None:
+    await asyncio.to_thread(lambda: s3().download_file(bucket, key, dest_path))
 
 
 async def ensure_buckets() -> None:

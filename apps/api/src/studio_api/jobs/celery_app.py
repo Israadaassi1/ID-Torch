@@ -26,4 +26,7 @@ celery_app.conf.update(
     task_always_eager=_settings.celery_eager,
     task_default_queue="analysis",
     broker_connection_retry_on_startup=True,
+    # Modules imported by workers so job handlers register (studio_api.datasets
+    # imports its ingest module; add future handler packages here).
+    imports=("studio_api.jobs.tasks", "studio_api.datasets"),
 )

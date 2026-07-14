@@ -2,6 +2,15 @@
 
 from studio_api.models.activity import ActivityEvent, ActorType
 from studio_api.models.audit import AuditLog
+from studio_api.models.dataset import (
+    Dataset,
+    DatasetSource,
+    DatasetVersion,
+    Modality,
+    UploadSession,
+    UploadStatus,
+    VersionStatus,
+)
 from studio_api.models.job import Job, JobStatus
 from studio_api.models.project import Invitation, Project, ProjectMember, Role
 from studio_api.models.user import RefreshToken, User
@@ -10,9 +19,16 @@ __all__ = [
     "ActivityEvent",
     "ActorType",
     "AuditLog",
+    "Dataset",
+    "DatasetSource",
+    "DatasetVersion",
     "Invitation",
     "Job",
     "JobStatus",
+    "Modality",
+    "UploadSession",
+    "UploadStatus",
+    "VersionStatus",
     "Project",
     "ProjectMember",
     "RefreshToken",

@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from studio_api import __version__
 from studio_api.api.health import router as health_router
 from studio_api.auth.router import auth_router, me_router
+from studio_api.datasets.router import router as datasets_router
 from studio_api.db import dispose_engine
 from studio_api.errors import register_error_handlers
 from studio_api.events.router import router as activity_router
@@ -71,6 +72,7 @@ def create_app() -> FastAPI:
     app.include_router(jobs_router, prefix="/api/v1")
     app.include_router(activity_router, prefix="/api/v1")
     app.include_router(realtime_router, prefix="/api/v1")
+    app.include_router(datasets_router, prefix="/api/v1")
     return app
 
 
