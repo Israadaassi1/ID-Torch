@@ -1,2 +1,3 @@
-# Importing ingest registers its job handler with the runtime registry.
+# Importing these modules registers their job handlers with the runtime.
 from studio_api.datasets import ingest as _ingest  # noqa: F401
+from studio_api.datasets import report as _report  # noqa: F401
