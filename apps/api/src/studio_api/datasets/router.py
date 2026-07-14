@@ -1,0 +1,96 @@
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from studio_api.auth.deps import CurrentUser
+from studio_api.datasets import service
+from studio_api.datasets.deps import DatasetCtx, require_dataset_role, resolve_dataset
+from studio_api.datasets.schemas import (
+    CompleteUploadRequest,
+    CreateDatasetRequest,
+    DatasetResponse,
+    StartUploadRequest,
+    StartUploadResponse,
+    VersionResponse,
+)
+from studio_api.db import get_session
+from studio_api.errors import ApiError
+from studio_api.models import DatasetVersion, Role, UploadSession
+from studio_api.projects.deps import ProjectCtx, require_project_role
+
+router = APIRouter(tags=["datasets"])
+
+Session = Annotated[AsyncSession, Depends(get_session)]
+ProjectViewer = Annotated[ProjectCtx, Depends(require_project_role(Role.viewer))]
+ProjectEditor = Annotated[ProjectCtx, Depends(require_project_role(Role.editor))]
+DatasetViewer = Annotated[DatasetCtx, Depends(require_dataset_role(Role.viewer))]
+DatasetEditor = Annotated[DatasetCtx, Depends(require_dataset_role(Role.editor))]
+
+
+@router.post("/projects/{project_id}/datasets", status_code=status.HTTP_201_CREATED)
+async def create_dataset(body: CreateDatasetRequest, ctx: ProjectEditor) -> DatasetResponse:
+    dataset = await service.create_dataset(
+        ctx.session, ctx.project.id, ctx.user_id, body.name, body.source, body.source_ref
+    )
+    return DatasetResponse.model_validate(dataset)
+
+
+@router.get("/projects/{project_id}/datasets")
+async def list_datasets(ctx: ProjectViewer) -> list[DatasetResponse]:
+    datasets = await service.list_datasets(ctx.session, ctx.project.id)
+    return [DatasetResponse.model_validate(d) for d in datasets]
+
+
+@router.get("/datasets/{dataset_id}")
+async def get_dataset(ctx: DatasetViewer) -> DatasetResponse:
+    return DatasetResponse.model_validate(ctx.dataset)
+
+
+@router.get("/datasets/{dataset_id}/versions")
+async def list_versions(ctx: DatasetViewer) -> list[VersionResponse]:
+    versions = await service.list_versions(ctx.session, ctx.dataset.id)
+    return [VersionResponse.model_validate(v) for v in versions]
+
+
+@router.post("/datasets/{dataset_id}/upload-sessions", status_code=status.HTTP_201_CREATED)
+async def start_upload(body: StartUploadRequest, ctx: DatasetEditor) -> StartUploadResponse:
+    upload, part_urls = await service.start_upload_session(
+        ctx.session, ctx.dataset, ctx.user_id, body.filename, body.total_bytes, body.content_type
+    )
+    return StartUploadResponse(
+        session_id=upload.id, part_size=upload.part_size, part_urls=part_urls
+    )
+
+
+@router.post("/upload-sessions/{session_id}/complete")
+async def complete_upload(
+    session_id: uuid.UUID,
+    body: CompleteUploadRequest,
+    user: CurrentUser,
+    session: Session,
+) -> VersionResponse:
+    upload = await session.get(UploadSession, session_id)
+    if upload is None:
+        raise ApiError("resource.not_found", "Upload session not found.", 404)
+    dataset, _role = await resolve_dataset(session, upload.dataset_id, user.id, Role.editor)
+    version = await service.complete_upload(
+        session,
+        upload,
+        [(p.part_number, p.etag) for p in body.parts],
+        project_id=dataset.project_id,
+        actor_id=user.id,
+    )
+    return VersionResponse.model_validate(version)
+
+
+@router.get("/dataset-versions/{version_id}")
+async def get_version(
+    version_id: uuid.UUID, user: CurrentUser, session: Session
+) -> VersionResponse:
+    version = await session.get(DatasetVersion, version_id)
+    if version is None:
+        raise ApiError("resource.not_found", "Dataset version not found.", 404)
+    await resolve_dataset(session, version.dataset_id, user.id, Role.viewer)
+    return VersionResponse.model_validate(version)
