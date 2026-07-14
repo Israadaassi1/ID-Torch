@@ -21,6 +21,7 @@ dependencies = [
     "boto3>=1.43.46",
     "pandas>=3.0.3",
     "pillow>=12.3.0",
+    "anthropic>=0.116.0",
 ]
 
 [dependency-groups]

@@ -20,9 +20,11 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+from studio_api.agent import llm_client
 from studio_api.datasets import profilers
 from studio_api.events.service import emit
 from studio_api.jobs.runtime import JobContext, job_handler
+from studio_api.jobs.service import enqueue_job
 from studio_api.models import Dataset, DatasetAnalysis, DatasetVersion, Modality, VersionStatus
 from studio_api.settings import get_settings
 from studio_api.storage import service as storage
@@ -99,6 +101,17 @@ async def ingest_dataset(ctx: JobContext) -> None:
             )
             await session.commit()
         await _emit_status(sessions, ctx, version_id, "ready", findings=len(findings))
+
+        # Chain the AI report when a provider key is configured (FR-3.5).
+        # Without one the platform degrades gracefully — data still works.
+        if llm_client.is_configured():
+            async with sessions() as session:
+                await enqueue_job(
+                    session,
+                    "analysis.dataset_report",
+                    {"dataset_version_id": str(version_id)},
+                    project_id=ctx.project_id,
+                )
     finally:
         await engine.dispose()
 
