@@ -4,6 +4,7 @@ from studio_api.models.activity import ActivityEvent, ActorType
 from studio_api.models.audit import AuditLog
 from studio_api.models.dataset import (
     Dataset,
+    DatasetAnalysis,
     DatasetSource,
     DatasetVersion,
     Modality,
@@ -20,6 +21,7 @@ __all__ = [
     "ActorType",
     "AuditLog",
     "Dataset",
+    "DatasetAnalysis",
     "DatasetSource",
     "DatasetVersion",
     "Invitation",

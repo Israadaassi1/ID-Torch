@@ -2,12 +2,14 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.auth.deps import CurrentUser
 from studio_api.datasets import service
 from studio_api.datasets.deps import DatasetCtx, require_dataset_role, resolve_dataset
 from studio_api.datasets.schemas import (
+    AnalysisResponse,
     CompleteUploadRequest,
     CreateDatasetRequest,
     DatasetResponse,
@@ -17,7 +19,7 @@ from studio_api.datasets.schemas import (
 )
 from studio_api.db import get_session
 from studio_api.errors import ApiError
-from studio_api.models import DatasetVersion, Role, UploadSession
+from studio_api.models import DatasetAnalysis, DatasetVersion, Role, UploadSession
 from studio_api.projects.deps import ProjectCtx, require_project_role
 
 router = APIRouter(tags=["datasets"])
@@ -94,3 +96,29 @@ async def get_version(
         raise ApiError("resource.not_found", "Dataset version not found.", 404)
     await resolve_dataset(session, version.dataset_id, user.id, Role.viewer)
     return VersionResponse.model_validate(version)
+
+
+@router.get("/dataset-versions/{version_id}/analysis")
+async def get_analysis(
+    version_id: uuid.UUID, user: CurrentUser, session: Session
+) -> AnalysisResponse:
+    version = await session.get(DatasetVersion, version_id)
+    if version is None:
+        raise ApiError("resource.not_found", "Dataset version not found.", 404)
+    await resolve_dataset(session, version.dataset_id, user.id, Role.viewer)
+    analysis = await session.scalar(
+        select(DatasetAnalysis).where(DatasetAnalysis.dataset_version_id == version_id)
+    )
+    if analysis is None:
+        raise ApiError(
+            "resource.not_found",
+            "No analysis yet — the dataset may still be processing.",
+            404,
+        )
+    return AnalysisResponse(
+        dataset_version_id=version_id,
+        summary=analysis.summary,
+        findings=analysis.findings,
+        report_md=analysis.report_md,
+        viz_manifest=analysis.viz_manifest,
+    )
