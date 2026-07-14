@@ -20,9 +20,10 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+from studio_api.datasets import profilers
 from studio_api.events.service import emit
 from studio_api.jobs.runtime import JobContext, job_handler
-from studio_api.models import Dataset, DatasetVersion, Modality, VersionStatus
+from studio_api.models import Dataset, DatasetAnalysis, DatasetVersion, Modality, VersionStatus
 from studio_api.settings import get_settings
 from studio_api.storage import service as storage
 
@@ -63,6 +64,19 @@ async def ingest_dataset(ctx: JobContext) -> None:
                 await _emit_status(sessions, ctx, version_id, "failed")
                 raise  # job is failed too; the error is user-visible on both
 
+            await ctx.report_progress(0.6)
+            # Deep profiling (FR-3.3/3.4). Best-effort: a profiler crash must
+            # not fail an otherwise valid dataset.
+            try:
+                summary, findings = profile_file(modality, local, schema_info)
+            except Exception:  # noqa: BLE001
+                summary, findings = {}, [
+                    profilers.finding(
+                        "profiling_failed", "info",
+                        "Deep profiling did not complete; basic schema is available.",
+                    )
+                ]
+
         await ctx.report_progress(0.9)
         async with sessions() as session:
             version = await session.get(DatasetVersion, version_id)
@@ -72,11 +86,19 @@ async def ingest_dataset(ctx: JobContext) -> None:
             version.schema_info = schema_info
             version.status = VersionStatus.ready
             session.add(version)
+            session.add(
+                DatasetAnalysis(
+                    dataset_version_id=version_id,
+                    job_id=ctx.job_id,
+                    summary=summary,
+                    findings=findings,
+                )
+            )
             await session.execute(
                 update(Dataset).where(Dataset.id == version.dataset_id).values(modality=modality)
             )
             await session.commit()
-        await _emit_status(sessions, ctx, version_id, "ready")
+        await _emit_status(sessions, ctx, version_id, "ready", findings=len(findings))
     finally:
         await engine.dispose()
 
@@ -101,16 +123,35 @@ async def _emit_status(
     ctx: JobContext,
     version_id: uuid.UUID,
     status: str,
+    findings: int | None = None,
 ) -> None:
     if ctx.project_id is None:
         return
+    payload: dict[str, Any] = {"dataset_version_id": str(version_id), "status": status}
+    if findings is not None:
+        payload["findings"] = findings
     async with sessions() as session:
         await emit(
             session,
             event="dataset.version_status",
             project_id=ctx.project_id,
-            payload={"dataset_version_id": str(version_id), "status": status},
+            payload=payload,
         )
+
+
+def profile_file(
+    modality: Modality, path: Path, schema_info: dict[str, Any]
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if modality == Modality.tabular:
+        return profilers.profile_tabular(path)
+    if modality == Modality.image:
+        summary, findings = profilers.profile_image_zip(path)
+        class_counts = schema_info.get("class_counts") or {}
+        findings.extend(profilers.image_class_findings(class_counts))
+        return summary, findings
+    if modality == Modality.text:
+        return profilers.profile_text_lines(path)
+    return {}, []
 
 
 # --- File analysis ----------------------------------------------------------

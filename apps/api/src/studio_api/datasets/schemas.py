@@ -38,6 +38,14 @@ class VersionResponse(BaseModel):
     created_at: datetime
 
 
+class AnalysisResponse(BaseModel):
+    dataset_version_id: uuid.UUID
+    summary: dict[str, Any]
+    findings: list[dict[str, Any]]
+    report_md: str | None
+    viz_manifest: dict[str, Any] | None
+
+
 class StartUploadRequest(BaseModel):
     filename: str = Field(min_length=1, max_length=300)
     total_bytes: int = Field(gt=0)

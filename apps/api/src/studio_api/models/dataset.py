@@ -101,6 +101,27 @@ class DatasetVersion(TimestampMixin, Base):
     error: Mapped[str | None] = mapped_column(Text)
 
 
+class DatasetAnalysis(TimestampMixin, Base):
+    """Profiling output for one dataset version (FR-3.3/3.4).
+
+    findings: [{kind, severity: info|warning|critical, message, evidence}]
+    report_md arrives with the AI dataset report (work package 2.5);
+    viz_manifest with visualization precompute (2.4).
+    """
+
+    __tablename__ = "dataset_analyses"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid7)
+    dataset_version_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("dataset_versions.id", ondelete="CASCADE"), unique=True
+    )
+    job_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"))
+    summary: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    findings: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    report_md: Mapped[str | None] = mapped_column(Text)
+    viz_manifest: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+
+
 class UploadSession(TimestampMixin, Base):
     """One S3 multipart upload (resumable chunked uploads, FR-3.1)."""
 
