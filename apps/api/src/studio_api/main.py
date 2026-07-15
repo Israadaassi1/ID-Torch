@@ -14,6 +14,7 @@ from studio_api.errors import register_error_handlers
 from studio_api.events.router import router as activity_router
 from studio_api.jobs.router import router as jobs_router
 from studio_api.logging import configure_logging, new_request_id, request_id_var
+from studio_api.mlmodels.router import router as mlmodels_router
 from studio_api.projects.router import router as projects_router
 from studio_api.ratelimit.middleware import rate_limit_request
 from studio_api.realtime.router import router as realtime_router
@@ -73,6 +74,7 @@ def create_app() -> FastAPI:
     app.include_router(activity_router, prefix="/api/v1")
     app.include_router(realtime_router, prefix="/api/v1")
     app.include_router(datasets_router, prefix="/api/v1")
+    app.include_router(mlmodels_router, prefix="/api/v1")
     return app
 
 

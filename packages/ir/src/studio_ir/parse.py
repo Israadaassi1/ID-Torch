@@ -45,9 +45,12 @@ def parse_model_code(source: str, input_shape: list[int] | None = None) -> Model
         )
         previous = layer_id
 
+    resolved_shape = input_shape or _shape_from_docstring(cls) or _shape_from_first_node(nodes)
+    if resolved_shape is None:
+        return None  # can't determine the input contract → treat as custom
     ir = ModelIR(
         name=cls.name,
-        input_shape=input_shape or _shape_from_docstring(cls) or [1],
+        input_shape=resolved_shape,
         nodes=nodes,
         output=order[-1],
     )
@@ -176,6 +179,18 @@ def _method(cls: ast.ClassDef, name: str) -> ast.FunctionDef | None:
         if isinstance(stmt, ast.FunctionDef) and stmt.name == name:
             return stmt
     return None
+
+
+def _shape_from_first_node(nodes: list[LayerNode]) -> list[int] | None:
+    """When there's no docstring hint, some first layers pin the input shape."""
+    if not nodes:
+        return None
+    first = nodes[0]
+    if first.type == "Linear":
+        return [int(first.params["in_features"])]
+    if first.type == "Embedding":
+        return None  # sequence length unknowable from code alone
+    return None  # Conv2d etc. need H/W from the docstring or the caller
 
 
 def _shape_from_docstring(cls: ast.ClassDef) -> list[int] | None:
