@@ -6,12 +6,20 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import { useAuth } from "@/lib/auth-store";
 
-const RAIL = [
-  { href: "/", label: "Home", icon: "◇", ready: true },
-  { href: "/data", label: "Data", icon: "▤", ready: false },
-  { href: "/models", label: "Models", icon: "◈", ready: false },
-  { href: "/train", label: "Train", icon: "▲", ready: false },
-  { href: "/deploy", label: "Deploy", icon: "↗", ready: false },
+/** Project-scoped items activate once the user is inside a project. */
+type RailHref = (projectId: string) => string;
+
+const RAIL: readonly {
+  label: string;
+  icon: string;
+  href: RailHref | null;
+  global: boolean;
+}[] = [
+  { label: "Home", icon: "◇", href: () => "/", global: true },
+  { label: "Data", icon: "▤", href: (pid: string) => `/p/${pid}/data`, global: false },
+  { label: "Models", icon: "◈", href: null, global: false },
+  { label: "Train", icon: "▲", href: null, global: false },
+  { label: "Deploy", icon: "↗", href: null, global: false },
 ];
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
@@ -56,14 +64,37 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
 
       <div className="flex flex-1">
         <nav className="flex w-16 flex-col items-center gap-1 border-r border-white/8 bg-surface/40 py-4">
-          {RAIL.map((item) =>
-            item.ready ? (
+          {RAIL.map((item) => {
+            const projectId = pathname.match(/^\/p\/([^/]+)/)?.[1] ?? null;
+            const href = item.href
+              ? item.global
+                ? item.href("")
+                : projectId
+                  ? item.href(projectId)
+                  : null
+              : null;
+            if (!href) {
+              const reason = item.href
+                ? "open a project first"
+                : "coming in a later phase";
+              return (
+                <div
+                  key={item.label}
+                  title={`${item.label} — ${reason}`}
+                  className="flex size-11 cursor-not-allowed flex-col items-center justify-center rounded-lg text-lg text-fg-muted/40"
+                >
+                  <span aria-hidden>{item.icon}</span>
+                  <span className="text-[9px]">{item.label}</span>
+                </div>
+              );
+            }
+            return (
               <Link
                 key={item.label}
-                href={item.href}
+                href={href}
                 title={item.label}
                 className={`flex size-11 flex-col items-center justify-center rounded-lg text-lg transition-colors ${
-                  pathname === item.href
+                  pathname === href
                     ? "bg-primary/15 text-primary"
                     : "text-fg-muted hover:bg-white/5 hover:text-fg"
                 }`}
@@ -71,17 +102,8 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
                 <span aria-hidden>{item.icon}</span>
                 <span className="text-[9px]">{item.label}</span>
               </Link>
-            ) : (
-              <div
-                key={item.label}
-                title={`${item.label} — coming in a later phase`}
-                className="flex size-11 cursor-not-allowed flex-col items-center justify-center rounded-lg text-lg text-fg-muted/40"
-              >
-                <span aria-hidden>{item.icon}</span>
-                <span className="text-[9px]">{item.label}</span>
-              </div>
-            ),
-          )}
+            );
+          })}
         </nav>
         <main className="flex-1 overflow-x-hidden p-6">{children}</main>
       </div>
