@@ -894,6 +894,386 @@
      }
     }
    }
+  },
+  "/api/v1/projects/{project_id}/datasets": {
+   "post": {
+    "tags": [
+     "datasets"
+    ],
+    "summary": "Create Dataset",
+    "operationId": "create_dataset_api_v1_projects__project_id__datasets_post",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CreateDatasetRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DatasetResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "get": {
+    "tags": [
+     "datasets"
+    ],
+    "summary": "List Datasets",
+    "operationId": "list_datasets_api_v1_projects__project_id__datasets_get",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/DatasetResponse"
+         },
+         "title": "Response List Datasets Api V1 Projects  Project Id  Datasets Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/datasets/{dataset_id}": {
+   "get": {
+    "tags": [
+     "datasets"
+    ],
+    "summary": "Get Dataset",
+    "operationId": "get_dataset_api_v1_datasets__dataset_id__get",
+    "parameters": [
+     {
+      "name": "dataset_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Dataset Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DatasetResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/datasets/{dataset_id}/versions": {
+   "get": {
+    "tags": [
+     "datasets"
+    ],
+    "summary": "List Versions",
+    "operationId": "list_versions_api_v1_datasets__dataset_id__versions_get",
+    "parameters": [
+     {
+      "name": "dataset_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Dataset Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/VersionResponse"
+         },
+         "title": "Response List Versions Api V1 Datasets  Dataset Id  Versions Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/datasets/{dataset_id}/upload-sessions": {
+   "post": {
+    "tags": [
+     "datasets"
+    ],
+    "summary": "Start Upload",
+    "operationId": "start_upload_api_v1_datasets__dataset_id__upload_sessions_post",
+    "parameters": [
+     {
+      "name": "dataset_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Dataset Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/StartUploadRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/StartUploadResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/upload-sessions/{session_id}/complete": {
+   "post": {
+    "tags": [
+     "datasets"
+    ],
+    "summary": "Complete Upload",
+    "operationId": "complete_upload_api_v1_upload_sessions__session_id__complete_post",
+    "parameters": [
+     {
+      "name": "session_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Session Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CompleteUploadRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/VersionResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/dataset-versions/{version_id}": {
+   "get": {
+    "tags": [
+     "datasets"
+    ],
+    "summary": "Get Version",
+    "operationId": "get_version_api_v1_dataset_versions__version_id__get",
+    "parameters": [
+     {
+      "name": "version_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Version Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/VersionResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/dataset-versions/{version_id}/analysis": {
+   "get": {
+    "tags": [
+     "datasets"
+    ],
+    "summary": "Get Analysis",
+    "operationId": "get_analysis_api_v1_dataset_versions__version_id__analysis_get",
+    "parameters": [
+     {
+      "name": "version_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Version Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/AnalysisResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
   }
  },
  "components": {
@@ -1001,6 +1381,126 @@
     ],
     "title": "ActorType"
    },
+   "AnalysisResponse": {
+    "properties": {
+     "dataset_version_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Dataset Version Id"
+     },
+     "summary": {
+      "additionalProperties": true,
+      "type": "object",
+      "title": "Summary"
+     },
+     "findings": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "type": "array",
+      "title": "Findings"
+     },
+     "report_md": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Report Md"
+     },
+     "viz_manifest": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Viz Manifest"
+     }
+    },
+    "type": "object",
+    "required": [
+     "dataset_version_id",
+     "summary",
+     "findings",
+     "report_md",
+     "viz_manifest"
+    ],
+    "title": "AnalysisResponse"
+   },
+   "CompleteUploadRequest": {
+    "properties": {
+     "parts": {
+      "items": {
+       "$ref": "#/components/schemas/CompletedPart"
+      },
+      "type": "array",
+      "title": "Parts"
+     }
+    },
+    "type": "object",
+    "required": [
+     "parts"
+    ],
+    "title": "CompleteUploadRequest"
+   },
+   "CompletedPart": {
+    "properties": {
+     "part_number": {
+      "type": "integer",
+      "minimum": 1.0,
+      "title": "Part Number"
+     },
+     "etag": {
+      "type": "string",
+      "title": "Etag"
+     }
+    },
+    "type": "object",
+    "required": [
+     "part_number",
+     "etag"
+    ],
+    "title": "CompletedPart"
+   },
+   "CreateDatasetRequest": {
+    "properties": {
+     "name": {
+      "type": "string",
+      "maxLength": 120,
+      "minLength": 1,
+      "title": "Name"
+     },
+     "source": {
+      "$ref": "#/components/schemas/DatasetSource",
+      "default": "upload"
+     },
+     "source_ref": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 500
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Source Ref"
+     }
+    },
+    "type": "object",
+    "required": [
+     "name"
+    ],
+    "title": "CreateDatasetRequest"
+   },
    "CreateInvitationRequest": {
     "properties": {
      "email": {
@@ -1045,6 +1545,62 @@
      "name"
     ],
     "title": "CreateProjectRequest"
+   },
+   "DatasetResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "project_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Project Id"
+     },
+     "name": {
+      "type": "string",
+      "title": "Name"
+     },
+     "modality": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/Modality"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "source": {
+      "$ref": "#/components/schemas/DatasetSource"
+     },
+     "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Created At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "project_id",
+     "name",
+     "modality",
+     "source",
+     "created_at"
+    ],
+    "title": "DatasetResponse"
+   },
+   "DatasetSource": {
+    "type": "string",
+    "enum": [
+     "upload",
+     "url",
+     "huggingface",
+     "torchvision"
+    ],
+    "title": "DatasetSource"
    },
    "DeleteProjectRequest": {
     "properties": {
@@ -1284,6 +1840,18 @@
     ],
     "title": "MemberResponse"
    },
+   "Modality": {
+    "type": "string",
+    "enum": [
+     "image",
+     "tabular",
+     "text",
+     "audio",
+     "video",
+     "mixed"
+    ],
+    "title": "Modality"
+   },
    "ProjectResponse": {
     "properties": {
      "id": {
@@ -1415,6 +1983,60 @@
     ],
     "title": "Role",
     "description": "Project roles, ordered by privilege (FR-1.3)."
+   },
+   "StartUploadRequest": {
+    "properties": {
+     "filename": {
+      "type": "string",
+      "maxLength": 300,
+      "minLength": 1,
+      "title": "Filename"
+     },
+     "total_bytes": {
+      "type": "integer",
+      "exclusiveMinimum": 0.0,
+      "title": "Total Bytes"
+     },
+     "content_type": {
+      "type": "string",
+      "maxLength": 120,
+      "title": "Content Type",
+      "default": "application/octet-stream"
+     }
+    },
+    "type": "object",
+    "required": [
+     "filename",
+     "total_bytes"
+    ],
+    "title": "StartUploadRequest"
+   },
+   "StartUploadResponse": {
+    "properties": {
+     "session_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Session Id"
+     },
+     "part_size": {
+      "type": "integer",
+      "title": "Part Size"
+     },
+     "part_urls": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Part Urls"
+     }
+    },
+    "type": "object",
+    "required": [
+     "session_id",
+     "part_size",
+     "part_urls"
+    ],
+    "title": "StartUploadResponse"
    },
    "TokenPairResponse": {
     "properties": {
@@ -1626,6 +2248,100 @@
      "type"
     ],
     "title": "ValidationError"
+   },
+   "VersionResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "dataset_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Dataset Id"
+     },
+     "version": {
+      "type": "integer",
+      "title": "Version"
+     },
+     "status": {
+      "$ref": "#/components/schemas/VersionStatus"
+     },
+     "size_bytes": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Size Bytes"
+     },
+     "num_samples": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Num Samples"
+     },
+     "schema_info": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Schema Info"
+     },
+     "error": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Error"
+     },
+     "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Created At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "dataset_id",
+     "version",
+     "status",
+     "size_bytes",
+     "num_samples",
+     "schema_info",
+     "error",
+     "created_at"
+    ],
+    "title": "VersionResponse"
+   },
+   "VersionStatus": {
+    "type": "string",
+    "enum": [
+     "uploading",
+     "processing",
+     "ready",
+     "failed"
+    ],
+    "title": "VersionStatus"
    }
   }
  }

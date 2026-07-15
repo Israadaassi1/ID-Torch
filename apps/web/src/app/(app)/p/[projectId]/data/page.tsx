@@ -1,0 +1,428 @@
+"use client";
+
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { motion } from "motion/react";
+import { useParams } from "next/navigation";
+import { useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+
+import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
+import { api, errorMessage } from "@/lib/api/client";
+import { uploadDatasetFile } from "@/lib/upload";
+import { studioSocket } from "@/lib/ws";
+
+type Severity = "info" | "warning" | "critical";
+
+const SEVERITY_TONE: Record<Severity, "default" | "warning" | "danger"> = {
+  info: "default",
+  warning: "warning",
+  critical: "danger",
+};
+
+const STATUS_TONE: Record<string, "default" | "primary" | "success" | "warning" | "danger"> = {
+  uploading: "default",
+  processing: "warning",
+  ready: "success",
+  failed: "danger",
+};
+
+export default function DataStudioPage() {
+  const { projectId } = useParams<{ projectId: string }>();
+  const queryClient = useQueryClient();
+  const [selectedDataset, setSelectedDataset] = useState<string | null>(null);
+  const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
+
+  // Live updates: dataset/job events refresh the studio.
+  useEffect(() => {
+    return studioSocket.subscribe(`project:${projectId}`, (envelope) => {
+      if (envelope.event.startsWith("dataset.") || envelope.event.startsWith("job.")) {
+        void queryClient.invalidateQueries({ queryKey: ["datasets", projectId] });
+        void queryClient.invalidateQueries({ queryKey: ["versions"] });
+        void queryClient.invalidateQueries({ queryKey: ["analysis"] });
+      }
+    });
+  }, [projectId, queryClient]);
+
+  const datasets = useQuery({
+    queryKey: ["datasets", projectId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}/datasets", {
+        params: { path: { project_id: projectId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const activeDataset =
+    datasets.data?.find((d) => d.id === selectedDataset) ?? datasets.data?.[0] ?? null;
+
+  return (
+    <div className="mx-auto flex max-w-6xl gap-6">
+      <aside className="w-64 shrink-0">
+        <DatasetList
+          projectId={projectId}
+          datasets={datasets.data ?? []}
+          activeId={activeDataset?.id ?? null}
+          onSelect={(id) => {
+            setSelectedDataset(id);
+            setSelectedVersion(null);
+          }}
+        />
+      </aside>
+      <main className="min-w-0 flex-1">
+        {activeDataset ? (
+          <DatasetDetail
+            key={activeDataset.id}
+            dataset={activeDataset}
+            selectedVersion={selectedVersion}
+            onSelectVersion={setSelectedVersion}
+          />
+        ) : (
+          <Card className="p-10 text-center text-sm text-fg-secondary">
+            Create a dataset to get started — upload a CSV, an image archive, or text.
+          </Card>
+        )}
+      </main>
+    </div>
+  );
+}
+
+function DatasetList({
+  projectId,
+  datasets,
+  activeId,
+  onSelect,
+}: {
+  projectId: string;
+  datasets: { id: string; name: string; modality: string | null }[];
+  activeId: string | null;
+  onSelect: (id: string) => void;
+}) {
+  const queryClient = useQueryClient();
+  const [creating, setCreating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const create = useMutation({
+    mutationFn: async (name: string) => {
+      const { data, error } = await api.POST("/api/v1/projects/{project_id}/datasets", {
+        params: { path: { project_id: projectId } },
+        body: { name, source: "upload" },
+      });
+      if (error) throw error;
+      return data;
+    },
+    onSuccess: (data) => {
+      setCreating(false);
+      setError(null);
+      void queryClient.invalidateQueries({ queryKey: ["datasets", projectId] });
+      onSelect(data.id);
+    },
+    onError: (err) => setError(errorMessage(err)),
+  });
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between">
+        <h1 className="text-sm font-semibold text-fg">Datasets</h1>
+        <Button variant="ghost" onClick={() => setCreating((v) => !v)}>
+          {creating ? "×" : "+"}
+        </Button>
+      </div>
+      {creating && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            create.mutate(String(new FormData(e.currentTarget).get("name")));
+          }}
+        >
+          <Input name="name" placeholder="Dataset name" required autoFocus />
+          <ErrorText>{error}</ErrorText>
+        </form>
+      )}
+      <ul className="flex flex-col gap-1">
+        {datasets.map((d) => (
+          <li key={d.id}>
+            <button
+              onClick={() => onSelect(d.id)}
+              className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                d.id === activeId
+                  ? "bg-primary/15 text-primary"
+                  : "text-fg-secondary hover:bg-white/5 hover:text-fg"
+              }`}
+            >
+              <span className="truncate">{d.name}</span>
+              {d.modality && <Badge>{d.modality}</Badge>}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function DatasetDetail({
+  dataset,
+  selectedVersion,
+  onSelectVersion,
+}: {
+  dataset: { id: string; name: string; modality: string | null };
+  selectedVersion: string | null;
+  onSelectVersion: (id: string) => void;
+}) {
+  const versions = useQuery({
+    queryKey: ["versions", dataset.id],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/datasets/{dataset_id}/versions", {
+        params: { path: { dataset_id: dataset.id } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const active =
+    versions.data?.find((v) => v.id === selectedVersion) ?? versions.data?.[0] ?? null;
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="flex items-center justify-between">
+        <h2 className="text-lg font-semibold text-fg">{dataset.name}</h2>
+        <UploadButton datasetId={dataset.id} />
+      </div>
+
+      {versions.data && versions.data.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          {versions.data.map((v) => (
+            <button
+              key={v.id}
+              onClick={() => onSelectVersion(v.id)}
+              className={`flex items-center gap-2 rounded-lg border px-3 py-1.5 text-sm transition-colors ${
+                v.id === active?.id
+                  ? "border-primary/50 bg-primary/10 text-fg"
+                  : "border-white/10 text-fg-secondary hover:bg-white/5"
+              }`}
+            >
+              v{v.version}
+              <Badge tone={STATUS_TONE[v.status] ?? "default"}>{v.status}</Badge>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {active ? (
+        <VersionDetail version={active} />
+      ) : (
+        <Card className="p-8 text-center text-sm text-fg-secondary">
+          No versions yet — upload a file to create v1.
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function UploadButton({ datasetId }: { datasetId: string }) {
+  const queryClient = useQueryClient();
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [progress, setProgress] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function onFile(file: File) {
+    setError(null);
+    setProgress(0);
+    try {
+      await uploadDatasetFile(datasetId, file, setProgress);
+      void queryClient.invalidateQueries({ queryKey: ["versions", datasetId] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : errorMessage(err));
+    } finally {
+      setProgress(null);
+    }
+  }
+
+  return (
+    <div className="flex items-center gap-3">
+      <ErrorText>{error}</ErrorText>
+      {progress !== null ? (
+        <div className="flex items-center gap-2">
+          <div className="h-1.5 w-36 overflow-hidden rounded-full bg-white/10">
+            <motion.div
+              className="h-full bg-primary"
+              animate={{ width: `${Math.round(progress * 100)}%` }}
+            />
+          </div>
+          <span className="text-xs text-fg-muted">{Math.round(progress * 100)}%</span>
+        </div>
+      ) : (
+        <Button onClick={() => inputRef.current?.click()}>Upload file</Button>
+      )}
+      <input
+        ref={inputRef}
+        type="file"
+        hidden
+        accept=".csv,.json,.jsonl,.zip,.txt,.md,.wav,.mp3,.flac,.mp4,.png,.jpg,.jpeg,.webp"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void onFile(file);
+          e.target.value = "";
+        }}
+      />
+    </div>
+  );
+}
+
+function VersionDetail({
+  version,
+}: {
+  version: {
+    id: string;
+    status: string;
+    num_samples: number | null;
+    size_bytes: number | null;
+    schema_info: Record<string, unknown> | null;
+    error: string | null;
+  };
+}) {
+  const analysis = useQuery({
+    queryKey: ["analysis", version.id],
+    enabled: version.status === "ready",
+    queryFn: async () => {
+      const { data, error } = await api.GET(
+        "/api/v1/dataset-versions/{version_id}/analysis",
+        { params: { path: { version_id: version.id } } },
+      );
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  if (version.status === "failed") {
+    return (
+      <Card className="border-danger/30 p-5">
+        <p className="mb-1 text-sm font-medium text-danger">Ingest failed</p>
+        <p className="font-mono text-xs text-fg-secondary">{version.error}</p>
+      </Card>
+    );
+  }
+  if (version.status !== "ready") {
+    return (
+      <Card className="p-8 text-center">
+        <span className="text-sm text-fg-secondary">
+          Analyzing your data… charts and findings will appear here.
+        </span>
+      </Card>
+    );
+  }
+
+  const findings = (analysis.data?.findings ?? []) as {
+    kind: string;
+    severity: Severity;
+    message: string;
+  }[];
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex gap-4 text-sm text-fg-secondary">
+        {version.num_samples !== null && (
+          <span>
+            <strong className="text-fg">{version.num_samples.toLocaleString()}</strong> samples
+          </span>
+        )}
+        {version.size_bytes !== null && (
+          <span>
+            <strong className="text-fg">{(version.size_bytes / 1024).toFixed(1)}</strong> KiB
+          </span>
+        )}
+      </div>
+
+      {findings.length > 0 && (
+        <Card className="p-4">
+          <h3 className="mb-3 text-sm font-medium text-fg-secondary">Findings</h3>
+          <ul className="flex flex-col gap-2">
+            {findings.map((f, i) => (
+              <li key={i} className="flex items-start gap-2 text-sm">
+                <Badge tone={SEVERITY_TONE[f.severity] ?? "default"}>{f.kind}</Badge>
+                <span className="text-fg-secondary">{f.message}</span>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+
+      <SchemaCard schema={version.schema_info} />
+
+      {analysis.data?.report_md && (
+        <Card className="p-5">
+          <h3 className="mb-3 text-sm font-medium text-primary">AI analysis</h3>
+          <div className="markdown-body max-w-none">
+            <ReactMarkdown>{analysis.data.report_md}</ReactMarkdown>
+          </div>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function SchemaCard({ schema }: { schema: Record<string, unknown> | null }) {
+  if (!schema) return null;
+
+  if (schema.kind === "tabular" && Array.isArray(schema.columns)) {
+    const columns = schema.columns as {
+      name: string;
+      dtype: string;
+      null_count: number;
+      unique_count: number;
+    }[];
+    return (
+      <Card className="overflow-x-auto p-4">
+        <h3 className="mb-3 text-sm font-medium text-fg-secondary">Columns</h3>
+        <table className="w-full text-left text-sm">
+          <thead>
+            <tr className="text-xs text-fg-muted">
+              <th className="pb-2 pr-4 font-medium">name</th>
+              <th className="pb-2 pr-4 font-medium">dtype</th>
+              <th className="pb-2 pr-4 font-medium">nulls</th>
+              <th className="pb-2 font-medium">unique</th>
+            </tr>
+          </thead>
+          <tbody>
+            {columns.map((c) => (
+              <tr key={c.name} className="border-t border-white/5">
+                <td className="py-1.5 pr-4 font-mono text-xs text-fg">{c.name}</td>
+                <td className="py-1.5 pr-4 text-fg-secondary">{c.dtype}</td>
+                <td className="py-1.5 pr-4 text-fg-secondary">{c.null_count}</td>
+                <td className="py-1.5 text-fg-secondary">{c.unique_count}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Card>
+    );
+  }
+
+  if (schema.kind === "image_folder" && schema.class_counts) {
+    const counts = schema.class_counts as Record<string, number>;
+    const max = Math.max(...Object.values(counts), 1);
+    return (
+      <Card className="p-4">
+        <h3 className="mb-3 text-sm font-medium text-fg-secondary">Classes</h3>
+        <ul className="flex flex-col gap-2">
+          {Object.entries(counts).map(([label, count]) => (
+            <li key={label} className="flex items-center gap-3 text-sm">
+              <span className="w-28 truncate font-mono text-xs text-fg">{label}</span>
+              <div className="h-2 flex-1 overflow-hidden rounded-full bg-white/8">
+                <div
+                  className="h-full rounded-full bg-accent/70"
+                  style={{ width: `${(count / max) * 100}%` }}
+                />
+              </div>
+              <span className="w-10 text-right text-xs text-fg-muted">{count}</span>
+            </li>
+          ))}
+        </ul>
+      </Card>
+    );
+  }
+
+  return null;
+}

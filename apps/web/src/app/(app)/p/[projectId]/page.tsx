@@ -2,6 +2,7 @@
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion } from "motion/react";
+import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 
@@ -81,6 +82,12 @@ export default function ProjectPage() {
       <div className="mb-6 flex items-center gap-3">
         <h1 className="text-xl font-semibold text-fg">{project.data.name}</h1>
         <Badge tone="primary">{project.data.role}</Badge>
+        <Link
+          href={`/p/${projectId}/data`}
+          className="text-sm text-accent hover:underline"
+        >
+          Dataset Studio →
+        </Link>
         {live && (
           <span
             className="ml-auto flex items-center gap-1.5 text-xs text-fg-muted"
