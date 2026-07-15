@@ -12,6 +12,7 @@ from studio_api.datasets.schemas import (
     AnalysisResponse,
     CompleteUploadRequest,
     CreateDatasetRequest,
+    CreateSplitsRequest,
     DatasetResponse,
     StartUploadRequest,
     StartUploadResponse,
@@ -96,6 +97,32 @@ async def get_version(
         raise ApiError("resource.not_found", "Dataset version not found.", 404)
     await resolve_dataset(session, version.dataset_id, user.id, Role.viewer)
     return VersionResponse.model_validate(version)
+
+
+@router.post("/dataset-versions/{version_id}/splits", status_code=status.HTTP_201_CREATED)
+async def create_splits(
+    version_id: uuid.UUID,
+    body: CreateSplitsRequest,
+    user: CurrentUser,
+    session: Session,
+) -> VersionResponse:
+    version = await session.get(DatasetVersion, version_id)
+    if version is None:
+        raise ApiError("resource.not_found", "Dataset version not found.", 404)
+    dataset, _role = await resolve_dataset(session, version.dataset_id, user.id, Role.editor)
+    new_version = await service.create_splits(
+        session,
+        version,
+        project_id=dataset.project_id,
+        actor_id=user.id,
+        fractions={
+            "train": body.train.fraction,
+            "val": body.val.fraction,
+            "test": body.test.fraction,
+        },
+        seed=body.seed,
+    )
+    return VersionResponse.model_validate(new_version)
 
 
 @router.get("/dataset-versions/{version_id}/analysis")

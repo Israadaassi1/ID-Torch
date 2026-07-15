@@ -34,8 +34,22 @@ class VersionResponse(BaseModel):
     size_bytes: int | None
     num_samples: int | None
     schema_info: dict[str, Any] | None
+    splits: dict[str, Any] | None
     error: str | None
     created_at: datetime
+
+
+class SplitSpec(BaseModel):
+    fraction: float = Field(gt=0, lt=1)
+
+
+class CreateSplitsRequest(BaseModel):
+    """Deterministic fractional splits (FR-3.6). Fractions must sum to 1."""
+
+    train: SplitSpec
+    val: SplitSpec
+    test: SplitSpec
+    seed: int = 42
 
 
 class AnalysisResponse(BaseModel):
