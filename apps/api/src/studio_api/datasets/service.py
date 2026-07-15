@@ -13,6 +13,7 @@ from studio_api.jobs.service import enqueue_job
 from studio_api.models import (
     ActorType,
     Dataset,
+    DatasetAnalysis,
     DatasetSource,
     DatasetVersion,
     UploadSession,
@@ -147,6 +148,72 @@ async def _next_version_number(session: AsyncSession, dataset_id: uuid.UUID) -> 
     return (current or 0) + 1
 
 
+async def create_splits(
+    session: AsyncSession,
+    version: DatasetVersion,
+    project_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    fractions: dict[str, float],
+    seed: int,
+) -> DatasetVersion:
+    """Versions are immutable — a split spec creates a new version over the
+    same stored data (FR-3.6, FR-3.7)."""
+    if version.status != VersionStatus.ready:
+        raise ApiError("resource.conflict", "Splits require a ready version.", 409)
+    total = sum(fractions.values())
+    if abs(total - 1.0) > 1e-6:
+        raise ApiError(
+            "validation.failed",
+            f"Split fractions must sum to 1.0 (got {total:.4f}).",
+            422,
+        )
+
+    new_version = DatasetVersion(
+        dataset_id=version.dataset_id,
+        version=await _next_version_number(session, version.dataset_id),
+        storage_prefix=version.storage_prefix,  # same data, new metadata
+        size_bytes=version.size_bytes,
+        num_samples=version.num_samples,
+        schema_info=version.schema_info,
+        splits={"seed": seed, "fractions": fractions, "strategy": "hash_by_index"},
+        status=VersionStatus.ready,
+    )
+    session.add(new_version)
+    await session.flush()
+
+    # The underlying data is identical — carry the analysis forward.
+    source_analysis = await session.scalar(
+        select(DatasetAnalysis).where(DatasetAnalysis.dataset_version_id == version.id)
+    )
+    if source_analysis is not None:
+        session.add(
+            DatasetAnalysis(
+                dataset_version_id=new_version.id,
+                summary=source_analysis.summary,
+                findings=source_analysis.findings,
+                report_md=source_analysis.report_md,
+                viz_manifest=source_analysis.viz_manifest,
+            )
+        )
+    await session.commit()
+    await session.refresh(new_version)
+
+    await emit(
+        session,
+        event="dataset.version_created",
+        project_id=project_id,
+        payload={
+            "dataset_id": str(version.dataset_id),
+            "dataset_version_id": str(new_version.id),
+            "version": new_version.version,
+            "splits": True,
+        },
+        actor_type=ActorType.user,
+        actor_id=actor_id,
+    )
+    return new_version
+
+
 async def complete_upload(
     session: AsyncSession,
     upload: UploadSession,
@@ -199,4 +266,7 @@ async def complete_upload(
         project_id=project_id,
         created_by=actor_id,
     )
+    # Reflect any state the ingest job already wrote (it completes inline in
+    # eager mode; in production this still reads back "processing").
+    await session.refresh(version)
     return version
