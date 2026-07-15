@@ -22,7 +22,11 @@ dependencies = [
     "pandas>=3.0.3",
     "pillow>=12.3.0",
     "anthropic>=0.116.0",
+    "studio-ir",
 ]
+
+[tool.uv.sources]
+studio-ir = { path = "../../packages/ir", editable = true }
 
 [dependency-groups]
 dev = [
