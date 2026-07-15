@@ -14,6 +14,7 @@ from studio_api.models.dataset import (
     VersionStatus,
 )
 from studio_api.models.job import Job, JobStatus
+from studio_api.models.mlmodel import MlModel, ModelTask, ModelVersion, VersionAuthor
 from studio_api.models.project import Invitation, Project, ProjectMember, Role
 from studio_api.models.user import RefreshToken, User
 
@@ -29,7 +30,11 @@ __all__ = [
     "Invitation",
     "Job",
     "JobStatus",
+    "MlModel",
     "Modality",
+    "ModelTask",
+    "ModelVersion",
+    "VersionAuthor",
     "UploadSession",
     "UploadStatus",
     "VersionStatus",
