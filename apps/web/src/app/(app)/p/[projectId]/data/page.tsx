@@ -8,6 +8,7 @@ import ReactMarkdown from "react-markdown";
 
 import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
+import { API_URL, useAuth } from "@/lib/auth-store";
 import { uploadDatasetFile } from "@/lib/upload";
 import { studioSocket } from "@/lib/ws";
 
@@ -351,6 +352,13 @@ function VersionDetail({
 
       <SchemaCard schema={version.schema_info} />
 
+      {analysis.data?.viz_manifest && (
+        <ChartsSection
+          versionId={version.id}
+          manifest={analysis.data.viz_manifest as ChartManifest}
+        />
+      )}
+
       {analysis.data?.report_md && (
         <Card className="p-5">
           <h3 className="mb-3 text-sm font-medium text-primary">AI analysis</h3>
@@ -359,6 +367,107 @@ function VersionDetail({
           </div>
         </Card>
       )}
+    </div>
+  );
+}
+
+type ChartManifest = { charts: { key: string; type: string; title: string }[] };
+
+type ChartPayload = {
+  key: string;
+  type: string;
+  title: string;
+  labels?: string[];
+  values?: number[];
+  bin_edges?: number[];
+  counts?: number[];
+};
+
+function ChartsSection({
+  versionId,
+  manifest,
+}: {
+  versionId: string;
+  manifest: ChartManifest;
+}) {
+  const charts = useQuery({
+    queryKey: ["charts", versionId],
+    queryFn: async () => {
+      const token = await useAuth.getState().ensureFreshToken();
+      const loaded = await Promise.all(
+        manifest.charts.map(async (c) => {
+          // The API 307-redirects to a presigned storage URL; fetch follows.
+          const res = await fetch(
+            `${API_URL}/api/v1/dataset-versions/${versionId}/viz/${c.key}`,
+            { headers: token ? { authorization: `Bearer ${token}` } : {} },
+          );
+          if (!res.ok) return null;
+          return (await res.json()) as ChartPayload;
+        }),
+      );
+      return loaded.filter((c): c is ChartPayload => c !== null);
+    },
+  });
+
+  if (!charts.data?.length) return null;
+
+  return (
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      {charts.data.map((chart) => (
+        <Card key={chart.key} className="p-4">
+          <h3 className="mb-3 text-sm font-medium text-fg-secondary">{chart.title}</h3>
+          {chart.type === "bar" && chart.labels && chart.values && (
+            <BarList labels={chart.labels} values={chart.values} />
+          )}
+          {chart.type === "histogram" && chart.counts && chart.bin_edges && (
+            <Histogram counts={chart.counts} edges={chart.bin_edges} />
+          )}
+        </Card>
+      ))}
+    </div>
+  );
+}
+
+function BarList({ labels, values }: { labels: string[]; values: number[] }) {
+  const max = Math.max(...values, 1);
+  return (
+    <ul className="flex flex-col gap-2">
+      {labels.map((label, i) => (
+        <li key={label} className="flex items-center gap-3 text-sm">
+          <span className="w-24 truncate font-mono text-xs text-fg">{label}</span>
+          <div className="h-2 flex-1 overflow-hidden rounded-full bg-white/8">
+            <div
+              className="h-full rounded-full bg-accent/70"
+              style={{ width: `${(values[i] / max) * 100}%` }}
+            />
+          </div>
+          <span className="w-12 text-right text-xs text-fg-muted">{values[i]}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Histogram({ counts, edges }: { counts: number[]; edges: number[] }) {
+  const max = Math.max(...counts, 1);
+  const fmt = (n: number) =>
+    Math.abs(n) >= 1000 ? n.toExponential(1) : Number(n.toFixed(2)).toString();
+  return (
+    <div>
+      <div className="flex h-24 items-end gap-0.5">
+        {counts.map((count, i) => (
+          <div
+            key={i}
+            title={`${fmt(edges[i])}–${fmt(edges[i + 1])}: ${count}`}
+            className="flex-1 rounded-t bg-primary/60"
+            style={{ height: `${(count / max) * 100}%` }}
+          />
+        ))}
+      </div>
+      <div className="mt-1 flex justify-between text-[10px] text-fg-muted">
+        <span>{fmt(edges[0])}</span>
+        <span>{fmt(edges[edges.length - 1])}</span>
+      </div>
     </div>
   );
 }

@@ -1,7 +1,8 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Path, status
+from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +23,7 @@ from studio_api.db import get_session
 from studio_api.errors import ApiError
 from studio_api.models import DatasetAnalysis, DatasetVersion, Role, UploadSession
 from studio_api.projects.deps import ProjectCtx, require_project_role
+from studio_api.storage import service as storage
 
 router = APIRouter(tags=["datasets"])
 
@@ -97,6 +99,22 @@ async def get_version(
         raise ApiError("resource.not_found", "Dataset version not found.", 404)
     await resolve_dataset(session, version.dataset_id, user.id, Role.viewer)
     return VersionResponse.model_validate(version)
+
+
+@router.get("/dataset-versions/{version_id}/viz/{chart_key}")
+async def get_chart(
+    version_id: uuid.UUID,
+    chart_key: Annotated[str, Path(pattern=r"^[a-zA-Z0-9_\-]{1,80}$")],
+    user: CurrentUser,
+    session: Session,
+) -> RedirectResponse:
+    """Presigned redirect to the precomputed chart payload (FR-4.2)."""
+    version = await session.get(DatasetVersion, version_id)
+    if version is None:
+        raise ApiError("resource.not_found", "Dataset version not found.", 404)
+    await resolve_dataset(session, version.dataset_id, user.id, Role.viewer)
+    url = storage.presign_get("viz", f"{version_id}/{chart_key}.json")
+    return RedirectResponse(url, status_code=307)
 
 
 @router.post("/dataset-versions/{version_id}/splits", status_code=status.HTTP_201_CREATED)

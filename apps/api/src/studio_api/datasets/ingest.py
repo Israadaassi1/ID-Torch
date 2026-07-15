@@ -70,14 +70,30 @@ async def ingest_dataset(ctx: JobContext) -> None:
             # Deep profiling (FR-3.3/3.4). Best-effort: a profiler crash must
             # not fail an otherwise valid dataset.
             try:
-                summary, findings = profile_file(modality, local, schema_info)
+                summary, findings, charts = profile_file(modality, local, schema_info)
             except Exception:  # noqa: BLE001
-                summary, findings = {}, [
+                summary, findings, charts = {}, [
                     profilers.finding(
                         "profiling_failed", "info",
                         "Deep profiling did not complete; basic schema is available.",
                     )
-                ]
+                ], []
+
+        # Chart payloads to object storage (FR-4.2: browsers get precomputed
+        # summaries, never raw data). Best-effort like profiling.
+        viz_manifest: dict[str, Any] | None = None
+        try:
+            manifest_charts = []
+            for chart in charts:
+                key = f"{version_id}/{chart['key']}.json"
+                await storage.put_json("viz", key, chart)
+                manifest_charts.append(
+                    {"key": chart["key"], "type": chart["type"], "title": chart["title"]}
+                )
+            if manifest_charts:
+                viz_manifest = {"charts": manifest_charts}
+        except Exception:  # noqa: BLE001
+            viz_manifest = None
 
         await ctx.report_progress(0.9)
         async with sessions() as session:
@@ -94,6 +110,7 @@ async def ingest_dataset(ctx: JobContext) -> None:
                     job_id=ctx.job_id,
                     summary=summary,
                     findings=findings,
+                    viz_manifest=viz_manifest,
                 )
             )
             await session.execute(
@@ -154,17 +171,19 @@ async def _emit_status(
 
 def profile_file(
     modality: Modality, path: Path, schema_info: dict[str, Any]
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     if modality == Modality.tabular:
         return profilers.profile_tabular(path)
     if modality == Modality.image:
-        summary, findings = profilers.profile_image_zip(path)
+        summary, findings, charts = profilers.profile_image_zip(path)
         class_counts = schema_info.get("class_counts") or {}
         findings.extend(profilers.image_class_findings(class_counts))
-        return summary, findings
+        if class_counts:
+            charts.append(profilers.class_distribution_chart(class_counts))
+        return summary, findings, charts
     if modality == Modality.text:
         return profilers.profile_text_lines(path)
-    return {}, []
+    return {}, [], []
 
 
 # --- File analysis ----------------------------------------------------------

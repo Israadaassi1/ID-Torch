@@ -63,6 +63,23 @@ async def test_dirty_csv_produces_expected_findings(client: httpx.AsyncClient) -
         assert summary["numeric_stats"]["leaky"]["min"] == 2.0
         assert summary["numeric_stats"]["leaky"]["max"] == 4.0
 
+        # Precomputed charts (FR-4.1/4.2): manifest + payload via redirect.
+        chart_keys = {c["key"] for c in analysis["viz_manifest"]["charts"]}
+        assert "class_distribution" in chart_keys
+        assert "hist_leaky" in chart_keys
+
+        r = await client.get(
+            f"/api/v1/dataset-versions/{r.json()['id']}/viz/class_distribution",
+            headers=user["headers"],
+        )
+        assert r.status_code == 307
+        location = r.headers["location"]
+        async with httpx.AsyncClient() as raw:
+            payload = (await raw.get(location)).json()
+        assert payload["type"] == "bar"
+        assert payload["labels"] == ["a", "b"]
+        assert payload["values"] == [20.0, 2.0]
+
 
 async def test_image_zip_profiling_corruption_duplicates_sizes(
     client: httpx.AsyncClient,

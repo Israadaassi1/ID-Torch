@@ -27,14 +27,51 @@ def finding(kind: str, severity: str, message: str, **evidence: Any) -> Finding:
     return {"kind": kind, "severity": severity, "message": message, "evidence": evidence}
 
 
+Chart = dict[str, Any]
+MAX_HISTOGRAM_COLUMNS = 12
+HISTOGRAM_BINS = 10
+
+
+def bar_chart(key: str, title: str, labels: list[str], values: list[float]) -> Chart:
+    return {"key": key, "type": "bar", "title": title, "labels": labels, "values": values}
+
+
+def histogram_chart(key: str, title: str, values: Any) -> Chart | None:
+    """values: numeric pandas Series; returns None when there's nothing to bin."""
+    import numpy as np
+
+    clean = values.dropna()
+    if len(clean) == 0 or float(clean.min()) == float(clean.max()):
+        return None
+    counts, edges = np.histogram(clean, bins=HISTOGRAM_BINS)
+    return {
+        "key": key,
+        "type": "histogram",
+        "title": title,
+        "bin_edges": [float(e) for e in edges],
+        "counts": [int(c) for c in counts],
+    }
+
+
+def class_distribution_chart(class_counts: dict[str, int]) -> Chart:
+    items = sorted(class_counts.items(), key=lambda kv: -kv[1])
+    return bar_chart(
+        "class_distribution",
+        "Class distribution",
+        [k for k, _ in items],
+        [float(v) for _, v in items],
+    )
+
+
 # --- Tabular ----------------------------------------------------------------
 
 
-def profile_tabular(path: Path) -> tuple[dict[str, Any], list[Finding]]:
+def profile_tabular(path: Path) -> tuple[dict[str, Any], list[Finding], list[Chart]]:
     import pandas as pd
 
     frame = pd.read_csv(path)
     findings: list[Finding] = []
+    charts: list[Chart] = []
     num_rows = len(frame)
 
     # Missing values (per column).
@@ -138,6 +175,14 @@ def profile_tabular(path: Path) -> tuple[dict[str, Any], list[Finding]]:
         for col in frame.select_dtypes(include="number").columns
     }
 
+    # Chart payloads (FR-4.1/4.2): precomputed here, rendered in the browser.
+    if class_counts:
+        charts.append(class_distribution_chart(class_counts))
+    for col in list(frame.select_dtypes(include="number").columns)[:MAX_HISTOGRAM_COLUMNS]:
+        chart = histogram_chart(f"hist_{col}", f"Distribution of {col}", frame[col])
+        if chart is not None:
+            charts.append(chart)
+
     summary = {
         "num_rows": num_rows,
         "num_columns": int(frame.shape[1]),
@@ -146,7 +191,7 @@ def profile_tabular(path: Path) -> tuple[dict[str, Any], list[Finding]]:
         "class_counts": class_counts,
         "numeric_stats": numeric_stats,
     }
-    return summary, findings
+    return summary, findings, charts
 
 
 def _numeric_encoding(series: Any) -> Any | None:
@@ -175,7 +220,7 @@ def _safe_float(value: Any) -> float | None:
 # --- Images (zip archives, folder-per-class) --------------------------------
 
 
-def profile_image_zip(path: Path) -> tuple[dict[str, Any], list[Finding]]:
+def profile_image_zip(path: Path) -> tuple[dict[str, Any], list[Finding], list[Chart]]:
     from PIL import Image
 
     findings: list[Finding] = []
@@ -238,7 +283,15 @@ def profile_image_zip(path: Path) -> tuple[dict[str, Any], list[Finding]]:
         "height": _dist(heights),
         "modes": modes,
     }
-    return summary, findings
+    charts: list[Chart] = []
+    if modes:
+        charts.append(
+            bar_chart(
+                "color_modes", "Color modes",
+                list(modes.keys()), [float(v) for v in modes.values()],
+            )
+        )
+    return summary, findings, charts
 
 
 def image_class_findings(class_counts: dict[str, int]) -> list[Finding]:
@@ -270,7 +323,9 @@ def _dist(values: list[int]) -> dict[str, float | None]:
 # --- Text -------------------------------------------------------------------
 
 
-def profile_text_lines(path: Path) -> tuple[dict[str, Any], list[Finding]]:
+def profile_text_lines(path: Path) -> tuple[dict[str, Any], list[Finding], list[Chart]]:
+    import pandas as pd
+
     text = path.read_text(encoding="utf-8", errors="replace")
     lines = [line for line in text.splitlines() if line.strip()]
     findings: list[Finding] = []
@@ -292,4 +347,11 @@ def profile_text_lines(path: Path) -> tuple[dict[str, Any], list[Finding]]:
         "duplicate_lines": duplicates,
         "chars_per_line": _dist(lengths),
     }
-    return summary, findings
+    charts: list[Chart] = []
+    if lengths:
+        chart = histogram_chart(
+            "hist_line_length", "Line length (chars)", pd.Series(lengths)
+        )
+        if chart is not None:
+            charts.append(chart)
+    return summary, findings, charts

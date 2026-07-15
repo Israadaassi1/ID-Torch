@@ -385,6 +385,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/dataset-versions/{version_id}/viz/{chart_key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Chart
+         * @description Presigned redirect to the precomputed chart payload (FR-4.2).
+         */
+        get: operations["get_chart_api_v1_dataset_versions__version_id__viz__chart_key__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dataset-versions/{version_id}/splits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Splits */
+        post: operations["create_splits_api_v1_dataset_versions__version_id__splits_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/dataset-versions/{version_id}/analysis": {
         parameters: {
             query?: never;
@@ -508,6 +545,20 @@ export interface components {
             name: string;
             /** Description */
             description?: string | null;
+        };
+        /**
+         * CreateSplitsRequest
+         * @description Deterministic fractional splits (FR-3.6). Fractions must sum to 1.
+         */
+        CreateSplitsRequest: {
+            train: components["schemas"]["SplitSpec"];
+            val: components["schemas"]["SplitSpec"];
+            test: components["schemas"]["SplitSpec"];
+            /**
+             * Seed
+             * @default 42
+             */
+            seed: number;
         };
         /** DatasetResponse */
         DatasetResponse: {
@@ -690,6 +741,11 @@ export interface components {
          * @enum {string}
          */
         Role: "viewer" | "editor" | "admin" | "owner";
+        /** SplitSpec */
+        SplitSpec: {
+            /** Fraction */
+            fraction: number;
+        };
         /** StartUploadRequest */
         StartUploadRequest: {
             /** Filename */
@@ -805,6 +861,10 @@ export interface components {
             num_samples: number | null;
             /** Schema Info */
             schema_info: {
+                [key: string]: unknown;
+            } | null;
+            /** Splits */
+            splits: {
                 [key: string]: unknown;
             } | null;
             /** Error */
@@ -1696,6 +1756,73 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VersionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_chart_api_v1_dataset_versions__version_id__viz__chart_key__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                version_id: string;
+                chart_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_splits_api_v1_dataset_versions__version_id__splits_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                version_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSplitsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };

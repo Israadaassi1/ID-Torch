@@ -200,6 +200,17 @@ async def download_to(bucket: Bucket, key: str, dest_path: str) -> None:
     await asyncio.to_thread(lambda: s3().download_file(bucket, key, dest_path))
 
 
+async def put_json(bucket: Bucket, key: str, payload: object) -> None:
+    import json
+
+    body = json.dumps(payload, default=str).encode()
+    await asyncio.to_thread(
+        lambda: s3().put_object(
+            Bucket=bucket, Key=key, Body=body, ContentType="application/json"
+        )
+    )
+
+
 async def ensure_buckets() -> None:
     """Create missing buckets (dev/CI convenience; prod uses provisioning)."""
 
