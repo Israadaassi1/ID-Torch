@@ -17,7 +17,7 @@ const RAIL: readonly {
 }[] = [
   { label: "Home", icon: "◇", href: () => "/", global: true },
   { label: "Data", icon: "▤", href: (pid: string) => `/p/${pid}/data`, global: false },
-  { label: "Models", icon: "◈", href: null, global: false },
+  { label: "Models", icon: "◈", href: (pid: string) => `/p/${pid}/models`, global: false },
   { label: "Train", icon: "▲", href: null, global: false },
   { label: "Deploy", icon: "↗", href: null, global: false },
 ];
