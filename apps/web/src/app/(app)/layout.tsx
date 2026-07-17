@@ -2,8 +2,9 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
+import { AgentPanel } from "@/components/agent-panel";
 import { useAuth } from "@/lib/auth-store";
 
 /** Project-scoped items activate once the user is inside a project. */
@@ -26,6 +27,9 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
   const { user, refreshToken, logout } = useAuth();
+  const [agentOpen, setAgentOpen] = useState(true);
+  // The AI panel is project-scoped — omnipresent inside a project.
+  const projectId = pathname.match(/^\/p\/([^/]+)/)?.[1] ?? null;
   // Avoid a hydration flash: zustand-persist rehydrates after first render.
   const hydrated = useSyncExternalStore(
     (onChange) => useAuth.persist.onFinishHydration(onChange),
@@ -40,8 +44,8 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   if (!hydrated || !refreshToken) return null;
 
   return (
-    <div className="flex min-h-screen flex-col">
-      <header className="flex h-14 items-center justify-between border-b border-white/8 bg-surface/60 px-4 backdrop-blur">
+    <div className="flex h-screen flex-col">
+      <header className="flex h-14 shrink-0 items-center justify-between border-b border-white/8 bg-surface/60 px-4 backdrop-blur">
         <Link href="/" className="flex items-center gap-2">
           <span className="text-primary">◆</span>
           <span className="text-sm font-semibold tracking-wide text-fg">
@@ -49,6 +53,17 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           </span>
         </Link>
         <div className="flex items-center gap-3">
+          {projectId && (
+            <button
+              onClick={() => setAgentOpen((v) => !v)}
+              title="Toggle AI panel"
+              className={`rounded-md px-2 py-1 text-sm transition-colors ${
+                agentOpen ? "text-primary" : "text-fg-muted hover:text-fg"
+              }`}
+            >
+              ✦ AI
+            </button>
+          )}
           <span className="text-sm text-fg-secondary">{user?.name}</span>
           <button
             onClick={() => {
@@ -62,8 +77,8 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
         </div>
       </header>
 
-      <div className="flex flex-1">
-        <nav className="flex w-16 flex-col items-center gap-1 border-r border-white/8 bg-surface/40 py-4">
+      <div className="flex min-h-0 flex-1">
+        <nav className="flex w-16 shrink-0 flex-col items-center gap-1 border-r border-white/8 bg-surface/40 py-4">
           {RAIL.map((item) => {
             const projectId = pathname.match(/^\/p\/([^/]+)/)?.[1] ?? null;
             const href = item.href
@@ -105,7 +120,12 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
             );
           })}
         </nav>
-        <main className="flex-1 overflow-x-hidden p-6">{children}</main>
+        <main className="flex-1 overflow-y-auto overflow-x-hidden p-6">{children}</main>
+        {projectId && agentOpen && (
+          <aside className="w-100 shrink-0 overflow-hidden border-l border-white/8 bg-surface/40">
+            <AgentPanel projectId={projectId} />
+          </aside>
+        )}
       </div>
     </div>
   );
