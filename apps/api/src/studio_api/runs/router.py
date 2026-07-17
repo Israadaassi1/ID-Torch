@@ -17,6 +17,7 @@ from studio_api.jobs import service as jobs_service
 from studio_api.models import (
     ActorType,
     DatasetVersion,
+    Diagnosis,
     Job,
     JobStatus,
     MetricSplit,
@@ -84,6 +85,17 @@ class MetricSeries(BaseModel):
 class LogsResponse(BaseModel):
     lines: list[dict[str, Any]]
     last_seq: int
+
+
+class DiagnosisResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    run_id: uuid.UUID
+    error_class: str
+    root_cause: str
+    explanation_md: str
+    fixes: list[dict[str, Any]]
+    code_refs: list[dict[str, Any]]
 
 
 async def _resolve_run(
@@ -214,6 +226,23 @@ async def get_metrics(
             series[key] = MetricSeries(split=MetricSplit(split), name=name, points=[])
         series[key].points.append((step, value))
     return list(series.values())
+
+
+@router.get("/runs/{run_id}/diagnosis")
+async def get_diagnosis(
+    run_id: uuid.UUID, user: CurrentUser, session: Session
+) -> DiagnosisResponse:
+    await _resolve_run(session, run_id, user.id, Role.viewer)
+    diagnosis = await session.scalar(
+        select(Diagnosis).where(Diagnosis.run_id == run_id)
+    )
+    if diagnosis is None:
+        raise ApiError(
+            "resource.not_found",
+            "No diagnosis yet — the run may not have failed, or analysis is pending.",
+            404,
+        )
+    return DiagnosisResponse.model_validate(diagnosis)
 
 
 @router.get("/runs/{run_id}/logs")
