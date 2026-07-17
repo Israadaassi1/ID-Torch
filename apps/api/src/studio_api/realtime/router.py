@@ -50,16 +50,26 @@ async def _redeem_ticket(client: aioredis.Redis, token: str) -> uuid.UUID | None
 
 
 async def _authorize_channel(channel: str, user_id: uuid.UUID) -> bool:
-    """`project:{uuid}` → membership check. Unknown channel shapes are denied."""
+    """`project:{uuid}` / `conv:{uuid}` → membership check on the owning
+    project. Unknown channel shapes are denied."""
     kind, _, ident = channel.partition(":")
-    if kind != "project" or not ident:
+    if kind not in ("project", "conv") or not ident:
         return False
     try:
-        project_id = uuid.UUID(ident)
+        entity_id = uuid.UUID(ident)
     except ValueError:
         return False
     sessions = async_sessionmaker(get_engine(), expire_on_commit=False)
     async with sessions() as session:
+        if kind == "conv":
+            from studio_api.models import Conversation
+
+            conversation = await session.get(Conversation, entity_id)
+            if conversation is None:
+                return False
+            project_id = conversation.project_id
+        else:
+            project_id = entity_id
         member = await session.get(ProjectMember, (project_id, user_id))
     return member is not None
 

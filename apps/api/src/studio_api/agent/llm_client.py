@@ -12,7 +12,9 @@ Rules encoded here so no caller can get them wrong:
 import asyncio
 import uuid
 from asyncio import AbstractEventLoop
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Any
 from weakref import WeakKeyDictionary
 
 from anthropic import AsyncAnthropic
@@ -88,6 +90,64 @@ async def generate_structured[SchemaT: BaseModel](
         cache_write_tokens=response.usage.cache_creation_input_tokens or 0,
     )
     return parsed, usage
+
+
+@dataclass
+class AgentTurn:
+    """One model response in the agent loop, content blocks verbatim."""
+
+    content: list[dict[str, Any]]
+    stop_reason: str
+    usage: LlmUsage
+
+
+async def stream_agent_turn(
+    system: str,
+    tools: list[dict[str, Any]],
+    messages: list[dict[str, Any]],
+    on_text: Callable[[str], Awaitable[None]] | None = None,
+    max_tokens: int = 8192,
+    model: str = DEFAULT_MODEL,
+) -> AgentTurn:
+    """Streaming tool-loop turn (FR-2.4). Thinking blocks are preserved in
+    the returned content and must be replayed verbatim on later requests."""
+    client = get_client()
+    # Cache breakpoints: system prompt + last tool definition — the stable
+    # prefix. Volatile context arrives inside the message list after it.
+    cached_tools = [dict(t) for t in tools]
+    if cached_tools:
+        cached_tools[-1]["cache_control"] = {"type": "ephemeral"}
+    async with client.messages.stream(
+        model=model,
+        max_tokens=max_tokens,
+        thinking={"type": "adaptive"},
+        system=[
+            {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
+        ],
+        tools=cached_tools,  # type: ignore[arg-type]
+        messages=messages,  # type: ignore[arg-type]
+    ) as stream:
+        async for event in stream:
+            if (
+                on_text is not None
+                and event.type == "content_block_delta"
+                and event.delta.type == "text_delta"
+            ):
+                await on_text(event.delta.text)
+        final = await stream.get_final_message()
+
+    usage = LlmUsage(
+        model=model,
+        input_tokens=final.usage.input_tokens,
+        output_tokens=final.usage.output_tokens,
+        cache_read_tokens=final.usage.cache_read_input_tokens or 0,
+        cache_write_tokens=final.usage.cache_creation_input_tokens or 0,
+    )
+    return AgentTurn(
+        content=[block.model_dump() for block in final.content],
+        stop_reason=final.stop_reason or "end_turn",
+        usage=usage,
+    )
 
 
 async def record_usage(
