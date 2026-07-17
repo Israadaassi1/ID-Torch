@@ -1,0 +1,239 @@
+"""Run endpoints (FR-7.1–7.5, FR-8.1 partial)."""
+
+import uuid
+from datetime import datetime
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Query, status
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from studio_api.auth.deps import CurrentUser
+from studio_api.db import get_session
+from studio_api.errors import ApiError
+from studio_api.events.service import emit
+from studio_api.jobs import service as jobs_service
+from studio_api.models import (
+    ActorType,
+    DatasetVersion,
+    Job,
+    JobStatus,
+    MetricSplit,
+    ModelVersion,
+    ProjectMember,
+    Role,
+    Run,
+    RunLog,
+    RunMetric,
+    RunStatus,
+    VersionStatus,
+)
+from studio_api.models.project import ROLE_ORDER
+from studio_api.projects.deps import ProjectCtx, require_project_role
+
+router = APIRouter(tags=["runs"])
+
+Session = Annotated[AsyncSession, Depends(get_session)]
+ProjectViewer = Annotated[ProjectCtx, Depends(require_project_role(Role.viewer))]
+ProjectEditor = Annotated[ProjectCtx, Depends(require_project_role(Role.editor))]
+
+
+class RunConfig(BaseModel):
+    epochs: int = Field(default=5, ge=1, le=500)
+    lr: float = Field(default=1e-3, gt=0)
+    batch_size: int = Field(default=32, ge=1, le=4096)
+    val_fraction: float = Field(default=0.2, gt=0, lt=0.9)
+    label_column: str = Field(default="label", max_length=120)
+    task: str = Field(default="classification", pattern="^(classification|regression)$")
+
+
+class CreateRunRequest(BaseModel):
+    model_version_id: uuid.UUID
+    dataset_version_id: uuid.UUID
+    name: str | None = Field(default=None, max_length=120)
+    seed: int = 42
+    config: RunConfig = Field(default_factory=RunConfig)
+
+
+class RunResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    project_id: uuid.UUID
+    ml_model_id: uuid.UUID
+    model_version_id: uuid.UUID
+    dataset_version_id: uuid.UUID | None
+    name: str
+    seed: int
+    status: RunStatus
+    config: dict[str, Any]
+    best_metric: dict[str, Any] | None
+    failure: dict[str, Any] | None
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
+class MetricSeries(BaseModel):
+    split: MetricSplit
+    name: str
+    points: list[tuple[int, float]]
+
+
+class LogsResponse(BaseModel):
+    lines: list[dict[str, Any]]
+    last_seq: int
+
+
+async def _resolve_run(
+    session: AsyncSession, run_id: uuid.UUID, user_id: uuid.UUID, min_role: Role
+) -> Run:
+    run = await session.get(Run, run_id)
+    if run is None:
+        raise ApiError("resource.not_found", "Run not found.", 404)
+    member = await session.get(ProjectMember, (run.project_id, user_id))
+    if member is None:
+        raise ApiError("resource.not_found", "Run not found.", 404)
+    if ROLE_ORDER[Role(member.role)] < ROLE_ORDER[min_role]:
+        raise ApiError(
+            "rbac.forbidden", f"This action requires the '{min_role.value}' role or higher.", 403
+        )
+    return run
+
+
+@router.post("/projects/{project_id}/runs", status_code=status.HTTP_201_CREATED)
+async def create_run(body: CreateRunRequest, ctx: ProjectEditor) -> RunResponse:
+    version = await ctx.session.get(ModelVersion, body.model_version_id)
+    if version is None:
+        raise ApiError("resource.not_found", "Model version not found.", 404)
+    from studio_api.models import MlModel
+
+    model = await ctx.session.get(MlModel, version.ml_model_id)
+    if model is None or model.project_id != ctx.project.id:
+        raise ApiError("resource.not_found", "Model version not found.", 404)
+
+    dataset_version = await ctx.session.get(DatasetVersion, body.dataset_version_id)
+    if dataset_version is None or dataset_version.status != VersionStatus.ready:
+        raise ApiError("validation.failed", "Dataset version must exist and be ready.", 422)
+    from studio_api.models import Dataset
+
+    dataset = await ctx.session.get(Dataset, dataset_version.dataset_id)
+    if dataset is None or dataset.project_id != ctx.project.id:
+        raise ApiError("resource.not_found", "Dataset version not found.", 404)
+
+    run = Run(
+        project_id=ctx.project.id,
+        ml_model_id=model.id,
+        model_version_id=version.id,
+        dataset_version_id=dataset_version.id,
+        name=body.name or f"{model.name} v{version.version}",
+        seed=body.seed,
+        config=body.config.model_dump(),
+        created_by=ctx.user_id,
+    )
+    ctx.session.add(run)
+    await ctx.session.commit()
+    await ctx.session.refresh(run)
+
+    job = await jobs_service.enqueue_job(
+        ctx.session,
+        "training.run",
+        {"run_id": str(run.id)},
+        project_id=ctx.project.id,
+        created_by=ctx.user_id,
+    )
+    run.job_id = job.id
+    ctx.session.add(run)
+    await ctx.session.commit()
+    await ctx.session.refresh(run)
+
+    await emit(
+        ctx.session,
+        event="run.created",
+        project_id=ctx.project.id,
+        payload={"run_id": str(run.id), "name": run.name},
+        actor_type=ActorType.user,
+        actor_id=ctx.user_id,
+    )
+    return RunResponse.model_validate(run)
+
+
+@router.get("/projects/{project_id}/runs")
+async def list_runs(ctx: ProjectViewer) -> list[RunResponse]:
+    rows = await ctx.session.scalars(
+        select(Run).where(Run.project_id == ctx.project.id).order_by(Run.created_at.desc())
+    )
+    return [RunResponse.model_validate(r) for r in rows.all()]
+
+
+@router.get("/runs/{run_id}")
+async def get_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> RunResponse:
+    run = await _resolve_run(session, run_id, user.id, Role.viewer)
+    return RunResponse.model_validate(run)
+
+
+@router.post("/runs/{run_id}/stop")
+async def stop_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> RunResponse:
+    run = await _resolve_run(session, run_id, user.id, Role.editor)
+    if run.status in (RunStatus.succeeded, RunStatus.failed, RunStatus.stopped):
+        raise ApiError("run.not_pausable", f"Run already {run.status.value}.", 409)
+    # Cancelling the job flips its status; the executor observes it between
+    # polls and terminates the trainer (FR-7.3 stop path).
+    if run.job_id is not None:
+        job = await session.get(Job, run.job_id)
+        if job is not None and job.status in (JobStatus.queued, JobStatus.running):
+            await jobs_service.cancel_job(session, job)
+    if run.status == RunStatus.queued:
+        run.status = RunStatus.stopped
+        session.add(run)
+        await session.commit()
+    await session.refresh(run)
+    return RunResponse.model_validate(run)
+
+
+@router.get("/runs/{run_id}/metrics")
+async def get_metrics(
+    run_id: uuid.UUID,
+    user: CurrentUser,
+    session: Session,
+    after_step: Annotated[int, Query(ge=0)] = 0,
+) -> list[MetricSeries]:
+    await _resolve_run(session, run_id, user.id, Role.viewer)
+    rows = (
+        await session.execute(
+            select(RunMetric.split, RunMetric.name, RunMetric.step, RunMetric.value)
+            .where(RunMetric.run_id == run_id, RunMetric.step > after_step)
+            .order_by(RunMetric.step)
+        )
+    ).all()
+    series: dict[tuple[str, str], MetricSeries] = {}
+    for split, name, step, value in rows:
+        key = (str(split), str(name))
+        if key not in series:
+            series[key] = MetricSeries(split=MetricSplit(split), name=name, points=[])
+        series[key].points.append((step, value))
+    return list(series.values())
+
+
+@router.get("/runs/{run_id}/logs")
+async def get_logs(
+    run_id: uuid.UUID,
+    user: CurrentUser,
+    session: Session,
+    after_seq: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 500,
+) -> LogsResponse:
+    await _resolve_run(session, run_id, user.id, Role.viewer)
+    rows = (
+        await session.scalars(
+            select(RunLog)
+            .where(RunLog.run_id == run_id, RunLog.seq > after_seq)
+            .order_by(RunLog.seq)
+            .limit(limit)
+        )
+    ).all()
+    return LogsResponse(
+        lines=[{"seq": r.seq, "stream": r.stream, "line": r.line} for r in rows],
+        last_seq=rows[-1].seq if rows else after_seq,
+    )
