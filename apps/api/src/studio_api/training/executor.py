@@ -209,10 +209,14 @@ async def _ingest_metrics(
     path: Path,
     offset: int,
 ) -> int:
-    if not path.exists():
+    def _read_lines() -> list[str]:
+        if not path.exists():
+            return []
+        return path.read_text(encoding="utf-8").splitlines()
+
+    lines = await asyncio.to_thread(_read_lines)
+    if not lines:
         return offset
-    text = path.read_text(encoding="utf-8")
-    lines = text.splitlines()
     new = lines[offset:]
     if not new:
         return offset
