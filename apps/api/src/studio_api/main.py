@@ -6,6 +6,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from studio_api import __version__
+from studio_api.agent.router import router as agent_router
 from studio_api.api.health import router as health_router
 from studio_api.auth.router import auth_router, me_router
 from studio_api.datasets.router import router as datasets_router
@@ -77,6 +78,7 @@ def create_app() -> FastAPI:
     app.include_router(datasets_router, prefix="/api/v1")
     app.include_router(mlmodels_router, prefix="/api/v1")
     app.include_router(runs_router, prefix="/api/v1")
+    app.include_router(agent_router, prefix="/api/v1")
     return app
 
 
