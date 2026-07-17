@@ -1780,6 +1780,314 @@
      }
     }
    }
+  },
+  "/api/v1/projects/{project_id}/runs": {
+   "post": {
+    "tags": [
+     "runs"
+    ],
+    "summary": "Create Run",
+    "operationId": "create_run_api_v1_projects__project_id__runs_post",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CreateRunRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RunResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "get": {
+    "tags": [
+     "runs"
+    ],
+    "summary": "List Runs",
+    "operationId": "list_runs_api_v1_projects__project_id__runs_get",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/RunResponse"
+         },
+         "title": "Response List Runs Api V1 Projects  Project Id  Runs Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/runs/{run_id}": {
+   "get": {
+    "tags": [
+     "runs"
+    ],
+    "summary": "Get Run",
+    "operationId": "get_run_api_v1_runs__run_id__get",
+    "parameters": [
+     {
+      "name": "run_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Run Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RunResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/runs/{run_id}/stop": {
+   "post": {
+    "tags": [
+     "runs"
+    ],
+    "summary": "Stop Run",
+    "operationId": "stop_run_api_v1_runs__run_id__stop_post",
+    "parameters": [
+     {
+      "name": "run_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Run Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RunResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/runs/{run_id}/metrics": {
+   "get": {
+    "tags": [
+     "runs"
+    ],
+    "summary": "Get Metrics",
+    "operationId": "get_metrics_api_v1_runs__run_id__metrics_get",
+    "parameters": [
+     {
+      "name": "run_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Run Id"
+      }
+     },
+     {
+      "name": "after_step",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 0,
+       "default": 0,
+       "title": "After Step"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/MetricSeries"
+         },
+         "title": "Response Get Metrics Api V1 Runs  Run Id  Metrics Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/runs/{run_id}/logs": {
+   "get": {
+    "tags": [
+     "runs"
+    ],
+    "summary": "Get Logs",
+    "operationId": "get_logs_api_v1_runs__run_id__logs_get",
+    "parameters": [
+     {
+      "name": "run_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Run Id"
+      }
+     },
+     {
+      "name": "after_seq",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 0,
+       "default": 0,
+       "title": "After Seq"
+      }
+     },
+     {
+      "name": "limit",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "maximum": 1000,
+       "minimum": 1,
+       "default": 500,
+       "title": "Limit"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LogsResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
   }
  },
  "components": {
@@ -2105,6 +2413,46 @@
      "name"
     ],
     "title": "CreateProjectRequest"
+   },
+   "CreateRunRequest": {
+    "properties": {
+     "model_version_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Model Version Id"
+     },
+     "dataset_version_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Dataset Version Id"
+     },
+     "name": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 120
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Name"
+     },
+     "seed": {
+      "type": "integer",
+      "title": "Seed",
+      "default": 42
+     },
+     "config": {
+      "$ref": "#/components/schemas/RunConfig"
+     }
+    },
+    "type": "object",
+    "required": [
+     "model_version_id",
+     "dataset_version_id"
+    ],
+    "title": "CreateRunRequest"
    },
    "CreateSplitsRequest": {
     "properties": {
@@ -2434,6 +2782,28 @@
     ],
     "title": "LoginRequest"
    },
+   "LogsResponse": {
+    "properties": {
+     "lines": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "type": "array",
+      "title": "Lines"
+     },
+     "last_seq": {
+      "type": "integer",
+      "title": "Last Seq"
+     }
+    },
+    "type": "object",
+    "required": [
+     "lines",
+     "last_seq"
+    ],
+    "title": "LogsResponse"
+   },
    "MemberResponse": {
     "properties": {
      "user_id": {
@@ -2461,6 +2831,51 @@
      "role"
     ],
     "title": "MemberResponse"
+   },
+   "MetricSeries": {
+    "properties": {
+     "split": {
+      "$ref": "#/components/schemas/MetricSplit"
+     },
+     "name": {
+      "type": "string",
+      "title": "Name"
+     },
+     "points": {
+      "items": {
+       "prefixItems": [
+        {
+         "type": "integer"
+        },
+        {
+         "type": "number"
+        }
+       ],
+       "type": "array",
+       "maxItems": 2,
+       "minItems": 2
+      },
+      "type": "array",
+      "title": "Points"
+     }
+    },
+    "type": "object",
+    "required": [
+     "split",
+     "name",
+     "points"
+    ],
+    "title": "MetricSeries"
+   },
+   "MetricSplit": {
+    "type": "string",
+    "enum": [
+     "train",
+     "val",
+     "test",
+     "sys"
+    ],
+    "title": "MetricSplit"
    },
    "Modality": {
     "type": "string",
@@ -2655,6 +3070,186 @@
     ],
     "title": "Role",
     "description": "Project roles, ordered by privilege (FR-1.3)."
+   },
+   "RunConfig": {
+    "properties": {
+     "epochs": {
+      "type": "integer",
+      "maximum": 500.0,
+      "minimum": 1.0,
+      "title": "Epochs",
+      "default": 5
+     },
+     "lr": {
+      "type": "number",
+      "exclusiveMinimum": 0.0,
+      "title": "Lr",
+      "default": 0.001
+     },
+     "batch_size": {
+      "type": "integer",
+      "maximum": 4096.0,
+      "minimum": 1.0,
+      "title": "Batch Size",
+      "default": 32
+     },
+     "val_fraction": {
+      "type": "number",
+      "exclusiveMaximum": 0.9,
+      "exclusiveMinimum": 0.0,
+      "title": "Val Fraction",
+      "default": 0.2
+     },
+     "label_column": {
+      "type": "string",
+      "maxLength": 120,
+      "title": "Label Column",
+      "default": "label"
+     },
+     "task": {
+      "type": "string",
+      "pattern": "^(classification|regression)$",
+      "title": "Task",
+      "default": "classification"
+     }
+    },
+    "type": "object",
+    "title": "RunConfig"
+   },
+   "RunResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "project_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Project Id"
+     },
+     "ml_model_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Ml Model Id"
+     },
+     "model_version_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Model Version Id"
+     },
+     "dataset_version_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dataset Version Id"
+     },
+     "name": {
+      "type": "string",
+      "title": "Name"
+     },
+     "seed": {
+      "type": "integer",
+      "title": "Seed"
+     },
+     "status": {
+      "$ref": "#/components/schemas/RunStatus"
+     },
+     "config": {
+      "additionalProperties": true,
+      "type": "object",
+      "title": "Config"
+     },
+     "best_metric": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Best Metric"
+     },
+     "failure": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Failure"
+     },
+     "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Created At"
+     },
+     "started_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Started At"
+     },
+     "finished_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Finished At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "project_id",
+     "ml_model_id",
+     "model_version_id",
+     "dataset_version_id",
+     "name",
+     "seed",
+     "status",
+     "config",
+     "best_metric",
+     "failure",
+     "created_at",
+     "started_at",
+     "finished_at"
+    ],
+    "title": "RunResponse"
+   },
+   "RunStatus": {
+    "type": "string",
+    "enum": [
+     "queued",
+     "starting",
+     "running",
+     "succeeded",
+     "failed",
+     "stopped"
+    ],
+    "title": "RunStatus"
    },
    "SaveCodeRequest": {
     "properties": {

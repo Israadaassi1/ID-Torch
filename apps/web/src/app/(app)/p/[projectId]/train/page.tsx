@@ -1,0 +1,416 @@
+"use client";
+
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useParams } from "next/navigation";
+import { useEffect, useRef, useState } from "react";
+
+import { LineChart, type Series } from "@/components/line-chart";
+import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
+import { api, errorMessage } from "@/lib/api/client";
+import { studioSocket, type WsEnvelope } from "@/lib/ws";
+
+const STATUS_TONE: Record<string, "default" | "primary" | "success" | "warning" | "danger"> = {
+  queued: "default",
+  starting: "warning",
+  running: "primary",
+  succeeded: "success",
+  failed: "danger",
+  stopped: "warning",
+};
+
+export default function TrainPage() {
+  const { projectId } = useParams<{ projectId: string }>();
+  const queryClient = useQueryClient();
+  const [selectedRun, setSelectedRun] = useState<string | null>(null);
+  const [launching, setLaunching] = useState(false);
+
+  useEffect(() => {
+    return studioSocket.subscribe(`project:${projectId}`, (envelope) => {
+      if (envelope.event === "run.status" || envelope.event === "run.created") {
+        void queryClient.invalidateQueries({ queryKey: ["runs", projectId] });
+      }
+    });
+  }, [projectId, queryClient]);
+
+  const runs = useQuery({
+    queryKey: ["runs", projectId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}/runs", {
+        params: { path: { project_id: projectId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const active = runs.data?.find((r) => r.id === selectedRun) ?? runs.data?.[0] ?? null;
+
+  return (
+    <div className="mx-auto flex max-w-6xl gap-6">
+      <aside className="flex w-72 shrink-0 flex-col gap-3">
+        <div className="flex items-center justify-between">
+          <h1 className="text-sm font-semibold text-fg">Training runs</h1>
+          <Button variant="ghost" onClick={() => setLaunching((v) => !v)}>
+            {launching ? "×" : "+"}
+          </Button>
+        </div>
+        {launching && (
+          <LaunchPanel
+            projectId={projectId}
+            onLaunched={(id) => {
+              setLaunching(false);
+              setSelectedRun(id);
+              void queryClient.invalidateQueries({ queryKey: ["runs", projectId] });
+            }}
+          />
+        )}
+        <ul className="flex flex-col gap-1">
+          {runs.data?.map((run) => (
+            <li key={run.id}>
+              <button
+                onClick={() => setSelectedRun(run.id)}
+                className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                  run.id === active?.id
+                    ? "bg-primary/15 text-primary"
+                    : "text-fg-secondary hover:bg-white/5 hover:text-fg"
+                }`}
+              >
+                <span className="truncate">{run.name}</span>
+                <Badge tone={STATUS_TONE[run.status] ?? "default"}>{run.status}</Badge>
+              </button>
+            </li>
+          ))}
+          {runs.data?.length === 0 && !launching && (
+            <li className="text-sm text-fg-muted">No runs yet — launch one.</li>
+          )}
+        </ul>
+      </aside>
+      <main className="min-w-0 flex-1">
+        {active ? (
+          <RunDetail key={active.id} projectId={projectId} runId={active.id} />
+        ) : (
+          <Card className="p-10 text-center text-sm text-fg-secondary">
+            Launch a training run to watch it live.
+          </Card>
+        )}
+      </main>
+    </div>
+  );
+}
+
+function LaunchPanel({
+  projectId,
+  onLaunched,
+}: {
+  projectId: string;
+  onLaunched: (runId: string) => void;
+}) {
+  const [modelId, setModelId] = useState<string>("");
+  const [error, setError] = useState<string | null>(null);
+
+  const models = useQuery({
+    queryKey: ["models", projectId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}/models", {
+        params: { path: { project_id: projectId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const chosenModel = modelId || models.data?.[0]?.id || "";
+
+  const versions = useQuery({
+    queryKey: ["model-versions", chosenModel],
+    enabled: !!chosenModel,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/models/{model_id}/versions", {
+        params: { path: { model_id: chosenModel } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const datasets = useQuery({
+    queryKey: ["datasets", projectId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}/datasets", {
+        params: { path: { project_id: projectId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const tabular = datasets.data?.filter((d) => d.modality === "tabular") ?? [];
+  const [datasetId, setDatasetId] = useState<string>("");
+  const chosenDataset = datasetId || tabular[0]?.id || "";
+
+  const datasetVersions = useQuery({
+    queryKey: ["versions", chosenDataset],
+    enabled: !!chosenDataset,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/datasets/{dataset_id}/versions", {
+        params: { path: { dataset_id: chosenDataset } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const launch = useMutation({
+    mutationFn: async (form: FormData) => {
+      const modelVersion = versions.data?.[0];
+      const datasetVersion = datasetVersions.data?.find((v) => v.status === "ready");
+      if (!modelVersion || !datasetVersion) {
+        throw new Error("Pick a model and a ready tabular dataset first.");
+      }
+      const { data, error } = await api.POST("/api/v1/projects/{project_id}/runs", {
+        params: { path: { project_id: projectId } },
+        body: {
+          model_version_id: modelVersion.id,
+          dataset_version_id: datasetVersion.id,
+          seed: 42,
+          config: {
+            epochs: Number(form.get("epochs") ?? 5),
+            lr: Number(form.get("lr") ?? 0.001),
+            batch_size: Number(form.get("batch_size") ?? 32),
+            val_fraction: 0.2,
+            label_column: String(form.get("label_column") || "label"),
+            task: "classification",
+          },
+        },
+      });
+      if (error) throw error;
+      return data;
+    },
+    onSuccess: (run) => {
+      setError(null);
+      onLaunched(run.id);
+    },
+    onError: (err) =>
+      setError(err instanceof Error ? err.message : errorMessage(err)),
+  });
+
+  return (
+    <Card className="flex flex-col gap-2 p-3">
+      <form
+        className="flex flex-col gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          launch.mutate(new FormData(e.currentTarget));
+        }}
+      >
+        <label className="text-xs text-fg-muted">Model</label>
+        <select
+          value={chosenModel}
+          onChange={(e) => setModelId(e.target.value)}
+          className="rounded-lg border border-white/10 bg-elevated px-3 py-2 text-sm text-fg"
+        >
+          {models.data?.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.name}
+            </option>
+          ))}
+        </select>
+        <label className="text-xs text-fg-muted">Dataset (tabular)</label>
+        <select
+          value={chosenDataset}
+          onChange={(e) => setDatasetId(e.target.value)}
+          className="rounded-lg border border-white/10 bg-elevated px-3 py-2 text-sm text-fg"
+        >
+          {tabular.map((d) => (
+            <option key={d.id} value={d.id}>
+              {d.name}
+            </option>
+          ))}
+        </select>
+        <div className="grid grid-cols-3 gap-2">
+          <Input name="epochs" type="number" defaultValue={5} min={1} title="epochs" />
+          <Input name="lr" type="number" step="any" defaultValue={0.001} title="learning rate" />
+          <Input name="batch_size" type="number" defaultValue={32} min={1} title="batch size" />
+        </div>
+        <Input name="label_column" defaultValue="label" title="label column" />
+        <Button type="submit" disabled={launch.isPending}>
+          {launch.isPending ? "Launching…" : "Launch training"}
+        </Button>
+        <ErrorText>{error}</ErrorText>
+      </form>
+    </Card>
+  );
+}
+
+type MetricPoint = { step: number; split: string; name: string; value: number };
+
+function RunDetail({ projectId, runId }: { projectId: string; runId: string }) {
+  const queryClient = useQueryClient();
+  const [livePoints, setLivePoints] = useState<MetricPoint[]>([]);
+  const [liveLogs, setLiveLogs] = useState<{ seq: number; line: string }[]>([]);
+  const logsEnd = useRef<HTMLDivElement>(null);
+
+  const run = useQuery({
+    queryKey: ["run", runId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/runs/{run_id}", {
+        params: { path: { run_id: runId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const metrics = useQuery({
+    queryKey: ["run-metrics", runId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/runs/{run_id}/metrics", {
+        params: { path: { run_id: runId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const logs = useQuery({
+    queryKey: ["run-logs", runId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/runs/{run_id}/logs", {
+        params: { path: { run_id: runId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  useEffect(() => {
+    const handler = (envelope: WsEnvelope) => {
+      const data = envelope.data as Record<string, unknown>;
+      if (data.run_id !== runId) return;
+      if (envelope.event === "run.metrics") {
+        setLivePoints((prev) => [...prev, ...(data.points as MetricPoint[])]);
+      } else if (envelope.event === "run.log") {
+        setLiveLogs((prev) => [
+          ...prev,
+          { seq: data.seq as number, line: data.line as string },
+        ]);
+      } else if (envelope.event === "run.status") {
+        void queryClient.invalidateQueries({ queryKey: ["run", runId] });
+        void queryClient.invalidateQueries({ queryKey: ["run-metrics", runId] });
+        void queryClient.invalidateQueries({ queryKey: ["run-logs", runId] });
+      }
+    };
+    return studioSocket.subscribe(`project:${projectId}`, handler);
+  }, [projectId, runId, queryClient]);
+
+  useEffect(() => {
+    logsEnd.current?.scrollIntoView({ behavior: "smooth" });
+  }, [liveLogs, logs.data]);
+
+  const stop = useMutation({
+    mutationFn: async () => {
+      const { error } = await api.POST("/api/v1/runs/{run_id}/stop", {
+        params: { path: { run_id: runId } },
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["run", runId] }),
+  });
+
+  // Merge REST backfill + live WS points into chart series.
+  const merged = new Map<string, Map<number, number>>();
+  for (const s of metrics.data ?? []) {
+    const key = `${s.split}/${s.name}`;
+    const m = merged.get(key) ?? new Map<number, number>();
+    for (const [step, value] of s.points) m.set(step, value);
+    merged.set(key, m);
+  }
+  for (const p of livePoints) {
+    const key = `${p.split}/${p.name}`;
+    const m = merged.get(key) ?? new Map<number, number>();
+    m.set(p.step, p.value);
+    merged.set(key, m);
+  }
+  const seriesFor = (keys: string[]): Series[] =>
+    keys
+      .filter((k) => merged.has(k))
+      .map((k) => ({
+        label: k,
+        points: [...(merged.get(k) ?? new Map())]
+          .map(([step, value]) => [step, value] as [number, number])
+          .sort((a, b) => a[0] - b[0]),
+      }));
+
+  const lossSeries = seriesFor(["train/loss", "val/loss"]);
+  const accSeries = seriesFor(["val/accuracy", "val/mse"]);
+
+  const logLines = [
+    ...(logs.data?.lines ?? []).map((l) => ({ seq: l.seq as number, line: l.line as string })),
+    ...liveLogs,
+  ];
+  const dedupedLogs = [...new Map(logLines.map((l) => [l.seq, l])).values()].sort(
+    (a, b) => a.seq - b.seq,
+  );
+
+  const status = run.data?.status ?? "…";
+  const isActive = status === "running" || status === "starting" || status === "queued";
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex items-center gap-3">
+        <h2 className="text-lg font-semibold text-fg">{run.data?.name}</h2>
+        <Badge tone={STATUS_TONE[status] ?? "default"}>{status}</Badge>
+        {run.data?.best_metric && (
+          <span className="text-sm text-fg-secondary">
+            best {run.data.best_metric.name as string}:{" "}
+            <strong className="text-success">
+              {Number(run.data.best_metric.value).toFixed(4)}
+            </strong>
+          </span>
+        )}
+        {isActive && (
+          <Button
+            variant="danger"
+            className="ml-auto"
+            onClick={() => stop.mutate()}
+            disabled={stop.isPending}
+          >
+            Stop
+          </Button>
+        )}
+      </div>
+
+      {run.data?.failure && (
+        <Card className="border-danger/30 p-4">
+          <p className="mb-2 text-sm font-medium text-danger">Run failed</p>
+          <pre className="overflow-x-auto font-mono text-xs text-fg-secondary">
+            {(run.data.failure.tail as string[] | undefined)?.join("\n") ??
+              JSON.stringify(run.data.failure)}
+          </pre>
+        </Card>
+      )}
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <Card className="p-4">
+          <h3 className="mb-2 text-sm font-medium text-fg-secondary">Loss</h3>
+          <LineChart series={lossSeries} />
+        </Card>
+        <Card className="p-4">
+          <h3 className="mb-2 text-sm font-medium text-fg-secondary">Validation</h3>
+          <LineChart series={accSeries} />
+        </Card>
+      </div>
+
+      <Card className="p-4">
+        <h3 className="mb-2 text-sm font-medium text-fg-secondary">Logs</h3>
+        <div className="h-48 overflow-y-auto rounded-lg bg-base p-3 font-mono text-xs leading-relaxed text-fg-secondary">
+          {dedupedLogs.map((l) => (
+            <div key={l.seq}>{l.line}</div>
+          ))}
+          {dedupedLogs.length === 0 && <span className="text-fg-muted">no output yet</span>}
+          <div ref={logsEnd} />
+        </div>
+      </Card>
+    </div>
+  );
+}
