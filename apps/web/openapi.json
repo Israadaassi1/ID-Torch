@@ -2023,6 +2023,49 @@
     }
    }
   },
+  "/api/v1/runs/{run_id}/diagnosis": {
+   "get": {
+    "tags": [
+     "runs"
+    ],
+    "summary": "Get Diagnosis",
+    "operationId": "get_diagnosis_api_v1_runs__run_id__diagnosis_get",
+    "parameters": [
+     {
+      "name": "run_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Run Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DiagnosisResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/runs/{run_id}/logs": {
    "get": {
     "tags": [
@@ -2994,6 +3037,53 @@
      "confirm_name"
     ],
     "title": "DeleteProjectRequest"
+   },
+   "DiagnosisResponse": {
+    "properties": {
+     "run_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Run Id"
+     },
+     "error_class": {
+      "type": "string",
+      "title": "Error Class"
+     },
+     "root_cause": {
+      "type": "string",
+      "title": "Root Cause"
+     },
+     "explanation_md": {
+      "type": "string",
+      "title": "Explanation Md"
+     },
+     "fixes": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "type": "array",
+      "title": "Fixes"
+     },
+     "code_refs": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "type": "array",
+      "title": "Code Refs"
+     }
+    },
+    "type": "object",
+    "required": [
+     "run_id",
+     "error_class",
+     "root_cause",
+     "explanation_md",
+     "fixes",
+     "code_refs"
+    ],
+    "title": "DiagnosisResponse"
    },
    "EditStepRequest": {
     "properties": {

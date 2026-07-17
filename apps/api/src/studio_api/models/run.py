@@ -110,6 +110,22 @@ class RunLog(Base):
     )
 
 
+class Diagnosis(TimestampMixin, Base):
+    """AI diagnosis of a failed run (FR-9, docs/04-data-model.md §2.4)."""
+
+    __tablename__ = "diagnoses"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid7)
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("runs.id", ondelete="CASCADE"), unique=True
+    )
+    error_class: Mapped[str] = mapped_column(String(48))  # taxonomy slug (FR-9.2)
+    root_cause: Mapped[str] = mapped_column(Text)
+    explanation_md: Mapped[str] = mapped_column(Text)
+    fixes: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    code_refs: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+
+
 class Artifact(TimestampMixin, Base):
     __tablename__ = "artifacts"
 

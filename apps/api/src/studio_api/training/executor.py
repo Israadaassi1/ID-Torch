@@ -345,6 +345,18 @@ async def _fail(
             session.add(run)
             await session.commit()
 
+    # AI Debugger (FR-9): enqueue a diagnosis for the failure. Rule-based
+    # classification runs even without a key; the LLM explanation is gated.
+    from studio_api.jobs.service import enqueue_job
+
+    async with sessions() as session:
+        await enqueue_job(
+            session,
+            "analysis.diagnose_run",
+            {"run_id": str(run_id)},
+            project_id=ctx.project_id,
+        )
+
 
 async def get_run_failure(session: AsyncSession, run_id: uuid.UUID) -> dict[str, Any] | None:
     return await session.scalar(select(Run.failure).where(Run.id == run_id))
