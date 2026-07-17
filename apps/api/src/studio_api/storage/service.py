@@ -200,6 +200,21 @@ async def download_to(bucket: Bucket, key: str, dest_path: str) -> None:
     await asyncio.to_thread(lambda: s3().download_file(bucket, key, dest_path))
 
 
+async def list_keys(bucket: Bucket, prefix: str) -> list[str]:
+    def _list() -> list[str]:
+        keys: list[str] = []
+        paginator = s3().get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+            keys.extend(obj["Key"] for obj in page.get("Contents", []) if "Key" in obj)
+        return keys
+
+    return await asyncio.to_thread(_list)
+
+
+async def upload_file(bucket: Bucket, key: str, path: str) -> None:
+    await asyncio.to_thread(lambda: s3().upload_file(path, bucket, key))
+
+
 async def put_json(bucket: Bucket, key: str, payload: object) -> None:
     import json
 

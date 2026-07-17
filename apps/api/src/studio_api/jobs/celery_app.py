@@ -28,5 +28,5 @@ celery_app.conf.update(
     broker_connection_retry_on_startup=True,
     # Modules imported by workers so job handlers register (studio_api.datasets
     # imports its ingest module; add future handler packages here).
-    imports=("studio_api.jobs.tasks", "studio_api.datasets"),
+    imports=("studio_api.jobs.tasks", "studio_api.datasets", "studio_api.training"),
 )

@@ -16,13 +16,20 @@ from studio_api.models.dataset import (
 from studio_api.models.job import Job, JobStatus
 from studio_api.models.mlmodel import MlModel, ModelTask, ModelVersion, VersionAuthor
 from studio_api.models.project import Invitation, Project, ProjectMember, Role
+from studio_api.models.run import Artifact, MetricSplit, Run, RunLog, RunMetric, RunStatus
 from studio_api.models.user import RefreshToken, User
 
 __all__ = [
     "ActivityEvent",
     "ActorType",
     "AiUsage",
+    "Artifact",
     "AuditLog",
+    "MetricSplit",
+    "Run",
+    "RunLog",
+    "RunMetric",
+    "RunStatus",
     "Dataset",
     "DatasetAnalysis",
     "DatasetSource",
