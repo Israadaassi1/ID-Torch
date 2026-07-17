@@ -2088,6 +2088,394 @@
      }
     }
    }
+  },
+  "/api/v1/projects/{project_id}/conversations": {
+   "post": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "Create Conversation",
+    "operationId": "create_conversation_api_v1_projects__project_id__conversations_post",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ConversationResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "get": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "List Conversations",
+    "operationId": "list_conversations_api_v1_projects__project_id__conversations_get",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/ConversationResponse"
+         },
+         "title": "Response List Conversations Api V1 Projects  Project Id  Conversations Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/conversations/{conversation_id}/messages": {
+   "get": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "List Messages",
+    "operationId": "list_messages_api_v1_conversations__conversation_id__messages_get",
+    "parameters": [
+     {
+      "name": "conversation_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Conversation Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/MessageResponse"
+         },
+         "title": "Response List Messages Api V1 Conversations  Conversation Id  Messages Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "Send Message",
+    "operationId": "send_message_api_v1_conversations__conversation_id__messages_post",
+    "parameters": [
+     {
+      "name": "conversation_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Conversation Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/SendMessageRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TurnResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/plans/{plan_id}": {
+   "get": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "Get Plan",
+    "operationId": "get_plan_api_v1_plans__plan_id__get",
+    "parameters": [
+     {
+      "name": "plan_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Plan Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/PlanResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/plans/{plan_id}/approve": {
+   "post": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "Approve Plan",
+    "operationId": "approve_plan_api_v1_plans__plan_id__approve_post",
+    "parameters": [
+     {
+      "name": "plan_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Plan Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ApproveRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TurnResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/plans/{plan_id}/reject": {
+   "post": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "Reject Plan",
+    "operationId": "reject_plan_api_v1_plans__plan_id__reject_post",
+    "parameters": [
+     {
+      "name": "plan_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Plan Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TurnResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/plans/{plan_id}/steps/{step_id}": {
+   "patch": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "Edit Step",
+    "operationId": "edit_step_api_v1_plans__plan_id__steps__step_id__patch",
+    "parameters": [
+     {
+      "name": "plan_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Plan Id"
+      }
+     },
+     {
+      "name": "step_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Step Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/EditStepRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/StepResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
   }
  },
  "components": {
@@ -2249,6 +2637,27 @@
     ],
     "title": "AnalysisResponse"
    },
+   "ApproveRequest": {
+    "properties": {
+     "step_ids": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string",
+         "format": "uuid"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Step Ids"
+     }
+    },
+    "type": "object",
+    "title": "ApproveRequest"
+   },
    "CompleteUploadRequest": {
     "properties": {
      "parts": {
@@ -2283,6 +2692,43 @@
      "etag"
     ],
     "title": "CompletedPart"
+   },
+   "ConversationResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "project_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Project Id"
+     },
+     "title": {
+      "type": "string",
+      "title": "Title"
+     },
+     "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Created At"
+     },
+     "updated_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Updated At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "project_id",
+     "title",
+     "created_at",
+     "updated_at"
+    ],
+    "title": "ConversationResponse"
    },
    "CreateDatasetRequest": {
     "properties": {
@@ -2548,6 +2994,20 @@
      "confirm_name"
     ],
     "title": "DeleteProjectRequest"
+   },
+   "EditStepRequest": {
+    "properties": {
+     "tool_args": {
+      "additionalProperties": true,
+      "type": "object",
+      "title": "Tool Args"
+     }
+    },
+    "type": "object",
+    "required": [
+     "tool_args"
+    ],
+    "title": "EditStepRequest"
    },
    "FileEntry": {
     "properties": {
@@ -2832,6 +3292,47 @@
     ],
     "title": "MemberResponse"
    },
+   "MessageResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "role": {
+      "$ref": "#/components/schemas/MessageRole"
+     },
+     "content": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "type": "array",
+      "title": "Content"
+     },
+     "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Created At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "role",
+     "content",
+     "created_at"
+    ],
+    "title": "MessageResponse"
+   },
+   "MessageRole": {
+    "type": "string",
+    "enum": [
+     "user",
+     "assistant"
+    ],
+    "title": "MessageRole"
+   },
    "MetricSeries": {
     "properties": {
      "split": {
@@ -2938,6 +3439,59 @@
      "custom"
     ],
     "title": "ModelTask"
+   },
+   "PlanResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "conversation_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Conversation Id"
+     },
+     "title": {
+      "type": "string",
+      "title": "Title"
+     },
+     "status": {
+      "$ref": "#/components/schemas/PlanStatus"
+     },
+     "auto_approved": {
+      "type": "boolean",
+      "title": "Auto Approved"
+     },
+     "steps": {
+      "items": {
+       "$ref": "#/components/schemas/StepResponse"
+      },
+      "type": "array",
+      "title": "Steps"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "conversation_id",
+     "title",
+     "status",
+     "auto_approved",
+     "steps"
+    ],
+    "title": "PlanResponse"
+   },
+   "PlanStatus": {
+    "type": "string",
+    "enum": [
+     "awaiting_approval",
+     "executing",
+     "completed",
+     "failed",
+     "rejected"
+    ],
+    "title": "PlanStatus"
    },
    "ProjectResponse": {
     "properties": {
@@ -3282,6 +3836,21 @@
     ],
     "title": "SaveIrRequest"
    },
+   "SendMessageRequest": {
+    "properties": {
+     "content": {
+      "type": "string",
+      "maxLength": 20000,
+      "minLength": 1,
+      "title": "Content"
+     }
+    },
+    "type": "object",
+    "required": [
+     "content"
+    ],
+    "title": "SendMessageRequest"
+   },
    "SplitSpec": {
     "properties": {
      "fraction": {
@@ -3351,6 +3920,99 @@
     ],
     "title": "StartUploadResponse"
    },
+   "StepResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "ordinal": {
+      "type": "integer",
+      "title": "Ordinal"
+     },
+     "title": {
+      "type": "string",
+      "title": "Title"
+     },
+     "tool_name": {
+      "type": "string",
+      "title": "Tool Name"
+     },
+     "tool_args": {
+      "additionalProperties": true,
+      "type": "object",
+      "title": "Tool Args"
+     },
+     "mutating": {
+      "type": "boolean",
+      "title": "Mutating"
+     },
+     "status": {
+      "$ref": "#/components/schemas/StepStatus"
+     },
+     "result_summary": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Result Summary"
+     },
+     "result_refs": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Result Refs"
+     },
+     "error": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Error"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "ordinal",
+     "title",
+     "tool_name",
+     "tool_args",
+     "mutating",
+     "status",
+     "result_summary",
+     "result_refs",
+     "error"
+    ],
+    "title": "StepResponse"
+   },
+   "StepStatus": {
+    "type": "string",
+    "enum": [
+     "pending",
+     "running",
+     "succeeded",
+     "failed",
+     "skipped",
+     "rejected"
+    ],
+    "title": "StepStatus"
+   },
    "TemplatesResponse": {
     "properties": {
      "templates": {
@@ -3394,6 +4056,29 @@
      "expires_in"
     ],
     "title": "TokenPairResponse"
+   },
+   "TurnResponse": {
+    "properties": {
+     "status": {
+      "type": "string",
+      "title": "Status"
+     },
+     "plan": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/PlanResponse"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "type": "object",
+    "required": [
+     "status"
+    ],
+    "title": "TurnResponse"
    },
    "UpdateMeRequest": {
     "properties": {
