@@ -1922,6 +1922,50 @@
     }
    }
   },
+  "/api/v1/runs/{run_id}/reproduce": {
+   "post": {
+    "tags": [
+     "runs"
+    ],
+    "summary": "Reproduce Run",
+    "description": "Re-launch with the identical model version, dataset version, config,\nand seed (FR-8.5). Model versions are immutable, so pinning the same\nversion_id reproduces the exact code snapshot.",
+    "operationId": "reproduce_run_api_v1_runs__run_id__reproduce_post",
+    "parameters": [
+     {
+      "name": "run_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Run Id"
+      }
+     }
+    ],
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RunResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/runs/{run_id}/stop": {
    "post": {
     "tags": [
@@ -2115,6 +2159,112 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/LogsResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/projects/{project_id}/runs/compare": {
+   "post": {
+    "tags": [
+     "experiments"
+    ],
+    "summary": "Compare Runs",
+    "operationId": "compare_runs_api_v1_projects__project_id__runs_compare_post",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CompareRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ComparisonResult"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/projects/{project_id}/nl-search": {
+   "post": {
+    "tags": [
+     "experiments"
+    ],
+    "summary": "Nl Search",
+    "operationId": "nl_search_api_v1_projects__project_id__nl_search_post",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/NlSearchRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/NlSearchResponse"
         }
        }
       }
@@ -2701,6 +2851,98 @@
     "type": "object",
     "title": "ApproveRequest"
    },
+   "CompareRequest": {
+    "properties": {
+     "run_ids": {
+      "items": {
+       "type": "string",
+       "format": "uuid"
+      },
+      "type": "array",
+      "maxItems": 8,
+      "minItems": 2,
+      "title": "Run Ids"
+     }
+    },
+    "type": "object",
+    "required": [
+     "run_ids"
+    ],
+    "title": "CompareRequest"
+   },
+   "ComparisonNarrative": {
+    "properties": {
+     "summary": {
+      "type": "string",
+      "title": "Summary",
+      "description": "2-3 sentences: which run performed better and the most likely reason, grounded in the diffs and deltas"
+     },
+     "changed_hyperparameters": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Changed Hyperparameters",
+      "description": "The config keys that differ across the runs"
+     },
+     "overfitting_notes": {
+      "type": "string",
+      "title": "Overfitting Notes",
+      "description": "Assessment of train/val gaps per run, or 'not enough data'"
+     }
+    },
+    "type": "object",
+    "required": [
+     "summary",
+     "changed_hyperparameters",
+     "overfitting_notes"
+    ],
+    "title": "ComparisonNarrative"
+   },
+   "ComparisonResult": {
+    "properties": {
+     "run_ids": {
+      "items": {
+       "type": "string",
+       "format": "uuid"
+      },
+      "type": "array",
+      "title": "Run Ids"
+     },
+     "config_diff": {
+      "items": {
+       "$ref": "#/components/schemas/ConfigDiff"
+      },
+      "type": "array",
+      "title": "Config Diff"
+     },
+     "metric_deltas": {
+      "items": {
+       "$ref": "#/components/schemas/MetricDelta"
+      },
+      "type": "array",
+      "title": "Metric Deltas"
+     },
+     "narrative": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/ComparisonNarrative"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "type": "object",
+    "required": [
+     "run_ids",
+     "config_diff",
+     "metric_deltas",
+     "narrative"
+    ],
+    "title": "ComparisonResult"
+   },
    "CompleteUploadRequest": {
     "properties": {
      "parts": {
@@ -2735,6 +2977,56 @@
      "etag"
     ],
     "title": "CompletedPart"
+   },
+   "Condition": {
+    "properties": {
+     "field": {
+      "type": "string",
+      "title": "Field",
+      "description": "One of: status, name, best_value, or config.<key> where key is one of lr, epochs, batch_size, val_fraction, task"
+     },
+     "op": {
+      "type": "string",
+      "enum": [
+       "eq",
+       "ne",
+       "lt",
+       "lte",
+       "gt",
+       "gte"
+      ],
+      "title": "Op"
+     },
+     "value": {
+      "title": "Value"
+     }
+    },
+    "type": "object",
+    "required": [
+     "field",
+     "op",
+     "value"
+    ],
+    "title": "Condition"
+   },
+   "ConfigDiff": {
+    "properties": {
+     "key": {
+      "type": "string",
+      "title": "Key"
+     },
+     "values": {
+      "additionalProperties": true,
+      "type": "object",
+      "title": "Values"
+     }
+    },
+    "type": "object",
+    "required": [
+     "key",
+     "values"
+    ],
+    "title": "ConfigDiff"
    },
    "ConversationResponse": {
     "properties": {
@@ -3423,6 +3715,27 @@
     ],
     "title": "MessageRole"
    },
+   "MetricDelta": {
+    "properties": {
+     "key": {
+      "type": "string",
+      "title": "Key"
+     },
+     "finals": {
+      "additionalProperties": {
+       "type": "number"
+      },
+      "type": "object",
+      "title": "Finals"
+     }
+    },
+    "type": "object",
+    "required": [
+     "key",
+     "finals"
+    ],
+    "title": "MetricDelta"
+   },
    "MetricSeries": {
     "properties": {
      "split": {
@@ -3529,6 +3842,45 @@
      "custom"
     ],
     "title": "ModelTask"
+   },
+   "NlSearchRequest": {
+    "properties": {
+     "question": {
+      "type": "string",
+      "maxLength": 500,
+      "minLength": 1,
+      "title": "Question"
+     }
+    },
+    "type": "object",
+    "required": [
+     "question"
+    ],
+    "title": "NlSearchRequest"
+   },
+   "NlSearchResponse": {
+    "properties": {
+     "conditions": {
+      "items": {
+       "$ref": "#/components/schemas/Condition"
+      },
+      "type": "array",
+      "title": "Conditions"
+     },
+     "runs": {
+      "items": {
+       "$ref": "#/components/schemas/RunResponse"
+      },
+      "type": "array",
+      "title": "Runs"
+     }
+    },
+    "type": "object",
+    "required": [
+     "conditions",
+     "runs"
+    ],
+    "title": "NlSearchResponse"
    },
    "PlanResponse": {
     "properties": {

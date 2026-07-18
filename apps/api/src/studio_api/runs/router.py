@@ -185,6 +185,49 @@ async def get_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> Run
     return RunResponse.model_validate(run)
 
 
+@router.post("/runs/{run_id}/reproduce", status_code=status.HTTP_201_CREATED)
+async def reproduce_run(
+    run_id: uuid.UUID, user: CurrentUser, session: Session
+) -> RunResponse:
+    """Re-launch with the identical model version, dataset version, config,
+    and seed (FR-8.5). Model versions are immutable, so pinning the same
+    version_id reproduces the exact code snapshot."""
+    source = await _resolve_run(session, run_id, user.id, Role.editor)
+    run = Run(
+        project_id=source.project_id,
+        ml_model_id=source.ml_model_id,
+        model_version_id=source.model_version_id,
+        dataset_version_id=source.dataset_version_id,
+        name=f"{source.name} (reproduce)",
+        seed=source.seed,
+        config=dict(source.config),
+        created_by=user.id,
+    )
+    session.add(run)
+    await session.commit()
+    await session.refresh(run)
+    job = await jobs_service.enqueue_job(
+        session,
+        "training.run",
+        {"run_id": str(run.id)},
+        project_id=source.project_id,
+        created_by=user.id,
+    )
+    run.job_id = job.id
+    session.add(run)
+    await session.commit()
+    await session.refresh(run)
+    await emit(
+        session,
+        event="run.created",
+        project_id=source.project_id,
+        payload={"run_id": str(run.id), "name": run.name, "reproduced_from": str(run_id)},
+        actor_type=ActorType.user,
+        actor_id=user.id,
+    )
+    return RunResponse.model_validate(run)
+
+
 @router.post("/runs/{run_id}/stop")
 async def stop_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> RunResponse:
     run = await _resolve_run(session, run_id, user.id, Role.editor)

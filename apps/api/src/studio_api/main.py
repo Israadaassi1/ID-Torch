@@ -13,6 +13,7 @@ from studio_api.datasets.router import router as datasets_router
 from studio_api.db import dispose_engine
 from studio_api.errors import register_error_handlers
 from studio_api.events.router import router as activity_router
+from studio_api.experiments.router import router as experiments_router
 from studio_api.jobs.router import router as jobs_router
 from studio_api.logging import configure_logging, new_request_id, request_id_var
 from studio_api.mlmodels.router import router as mlmodels_router
@@ -78,6 +79,7 @@ def create_app() -> FastAPI:
     app.include_router(datasets_router, prefix="/api/v1")
     app.include_router(mlmodels_router, prefix="/api/v1")
     app.include_router(runs_router, prefix="/api/v1")
+    app.include_router(experiments_router, prefix="/api/v1")
     app.include_router(agent_router, prefix="/api/v1")
     return app
 
