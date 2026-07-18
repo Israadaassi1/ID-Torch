@@ -1,35 +1,35 @@
 # PyTorch Studio AI — Technology Stack
 
-| Field | Value |
-|---|---|
-| Document | Tech Stack |
-| Version | 1.0 |
-| Date | 2026-07-12 |
-| Rule | Versions below are minimums pinned at project start; upgrade deliberately, never silently. |
-| Related | [02-architecture.md](02-architecture.md), [10-devops-deployment.md](10-devops-deployment.md) |
+| Field    | Value                                                                                         |
+|----------|-----------------------------------------------------------------------------------------------|
+| Document | Tech Stack                                                                                    |
+| Version  | 1.0                                                                                           |
+| Date     | 2026-07-12                                                                                    |
+| Rule     | Versions below are minimums pinned at project start; upgrade deliberately, never silently.    |
+| Related  | [02-architecture.md](02-architecture.md), [10-devops-deployment.md](10-devops-deployment.md)  |
 
 ---
 
 ## 1. Frontend
 
-| Concern | Choice | Version | Rationale |
-|---|---|---|---|
-| Framework | **Next.js (App Router)** + React | 15.x / 19.x | Streaming SSR for landing/auth, SPA workspace, best-in-class DX |
-| Language | TypeScript (strict) | 5.x | Type safety end-to-end |
-| Styling | Tailwind CSS | 4.x | Utility-first, design tokens via CSS variables |
-| Component base | shadcn/ui (Radix primitives) | latest | Accessible primitives, fully ownable code |
-| Motion | Framer Motion (`motion`) | 12.x | The UX spec demands pervasive, performant animation |
-| Server state | TanStack Query | 5.x | Cache + WS-driven invalidation pattern (see architecture §2.1) |
-| Client state | Zustand | 5.x | Simple stores for layout/selection/editor state |
-| Code editor | Monaco Editor (`@monaco-editor/react`) | latest | VS Code-grade editing, diagnostics markers |
-| Visual builder | React Flow (`@xyflow/react`) | 12.x | Node graph editing for the model IR |
-| Charts | Recharts for standard charts; **uPlot** for high-frequency training curves | latest | Recharts = DX; uPlot = 60fps streaming of thousands of points |
-| Tables | TanStack Table | 8.x | Experiment/dataset grids |
-| Forms/validation | react-hook-form + Zod | latest | Shared schema validation with API types |
-| Markdown/LaTeX | react-markdown + KaTeX + Shiki | latest | AI output, learning-mode math, code highlighting |
-| API client | openapi-typescript + openapi-fetch | latest | Types generated from FastAPI OpenAPI schema — single source of truth |
-| Testing | Vitest + React Testing Library + Playwright | latest | Unit / component / E2E |
-| Lint/format | ESLint 9 (flat config) + Prettier | latest | |
+| Concern                           | Choice                                 | Version     | Rationale |
+|-----------------------------------|----------------------------------------|-------------|---|
+| Framework                         | **Next.js (App Router)** + React       | 15.x / 19.x | Streaming SSR for landing/auth, SPA workspace, best-in-class DX |
+| Language                          | TypeScript (strict)                    | 5.x         | Type safety end-to-end |
+| Styling                           | Tailwind CSS                           | 4.x         | Utility-first, design tokens via CSS variables |
+| Component base                    | shadcn/ui (Radix primitives)           | latest      | Accessible primitives, fully ownable code |
+| Motion | Framer Motion (`motion`) | 12.x                                   | The UX spec demands pervasive, performant animation |
+| Server state                      | TanStack Query                         | 5.x         | Cache + WS-driven invalidation pattern (see architecture §2.1) |
+| Client state                      | Zustand                                | 5.x         | Simple stores for layout/selection/editor state |
+| Code editor                       | Monaco Editor (`@monaco-editor/react`) | latest      | VS Code-grade editing, diagnostics markers |
+| Visual builder                    | React Flow (`@xyflow/react`)           | 12.x        | Node graph editing for the model IR |
+| Charts                            | Recharts for standard charts; **uPlot** for high-frequency training curves | latest | Recharts = DX; uPlot = 60fps streaming of thousands of points |
+| Tables                            | TanStack Table                         | 8.x         | Experiment/dataset grids |
+| Forms/validation                  | react-hook-form + Zod                  | latest      | Shared schema validation with API types |
+| Markdown/LaTeX                    | react-markdown + KaTeX + Shiki         | latest      | AI output, learning-mode math, code highlighting |
+| API client                        | openapi-typescript + openapi-fetch     | latest      | Types generated from FastAPI OpenAPI schema — single source of truth |
+| Testing                           | Vitest + React Testing Library + Playwright | latest | Unit / component / E2E |
+| Lint/format                       | ESLint 9 (flat config) + Prettier      | latest      | |
 
 ## 2. Backend (Core API + Realtime Gateway)
 

@@ -611,6 +611,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/runs/{run_id}/reproduce": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reproduce Run
+         * @description Re-launch with the identical model version, dataset version, config,
+         *     and seed (FR-8.5). Model versions are immutable, so pinning the same
+         *     version_id reproduces the exact code snapshot.
+         */
+        post: operations["reproduce_run_api_v1_runs__run_id__reproduce_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/runs/{run_id}/stop": {
         parameters: {
             query?: never;
@@ -673,6 +695,40 @@ export interface paths {
         get: operations["get_logs_api_v1_runs__run_id__logs_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/runs/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compare Runs */
+        post: operations["compare_runs_api_v1_projects__project_id__runs_compare_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/nl-search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Nl Search */
+        post: operations["nl_search_api_v1_projects__project_id__nl_search_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -857,6 +913,39 @@ export interface components {
             /** Step Ids */
             step_ids?: string[] | null;
         };
+        /** CompareRequest */
+        CompareRequest: {
+            /** Run Ids */
+            run_ids: string[];
+        };
+        /** ComparisonNarrative */
+        ComparisonNarrative: {
+            /**
+             * Summary
+             * @description 2-3 sentences: which run performed better and the most likely reason, grounded in the diffs and deltas
+             */
+            summary: string;
+            /**
+             * Changed Hyperparameters
+             * @description The config keys that differ across the runs
+             */
+            changed_hyperparameters: string[];
+            /**
+             * Overfitting Notes
+             * @description Assessment of train/val gaps per run, or 'not enough data'
+             */
+            overfitting_notes: string;
+        };
+        /** ComparisonResult */
+        ComparisonResult: {
+            /** Run Ids */
+            run_ids: string[];
+            /** Config Diff */
+            config_diff: components["schemas"]["ConfigDiff"][];
+            /** Metric Deltas */
+            metric_deltas: components["schemas"]["MetricDelta"][];
+            narrative: components["schemas"]["ComparisonNarrative"] | null;
+        };
         /** CompleteUploadRequest */
         CompleteUploadRequest: {
             /** Parts */
@@ -868,6 +957,30 @@ export interface components {
             part_number: number;
             /** Etag */
             etag: string;
+        };
+        /** Condition */
+        Condition: {
+            /**
+             * Field
+             * @description One of: status, name, best_value, or config.<key> where key is one of lr, epochs, batch_size, val_fraction, task
+             */
+            field: string;
+            /**
+             * Op
+             * @enum {string}
+             */
+            op: "eq" | "ne" | "lt" | "lte" | "gt" | "gte";
+            /** Value */
+            value: unknown;
+        };
+        /** ConfigDiff */
+        ConfigDiff: {
+            /** Key */
+            key: string;
+            /** Values */
+            values: {
+                [key: string]: unknown;
+            };
         };
         /** ConversationResponse */
         ConversationResponse: {
@@ -1165,6 +1278,15 @@ export interface components {
          * @enum {string}
          */
         MessageRole: "user" | "assistant";
+        /** MetricDelta */
+        MetricDelta: {
+            /** Key */
+            key: string;
+            /** Finals */
+            finals: {
+                [key: string]: number;
+            };
+        };
         /** MetricSeries */
         MetricSeries: {
             split: components["schemas"]["MetricSplit"];
@@ -1212,6 +1334,18 @@ export interface components {
          * @enum {string}
          */
         ModelTask: "image_classification" | "object_detection" | "segmentation" | "text_classification" | "seq2seq" | "tabular_classification" | "tabular_regression" | "audio_classification" | "custom";
+        /** NlSearchRequest */
+        NlSearchRequest: {
+            /** Question */
+            question: string;
+        };
+        /** NlSearchResponse */
+        NlSearchResponse: {
+            /** Conditions */
+            conditions: components["schemas"]["Condition"][];
+            /** Runs */
+            runs: components["schemas"]["RunResponse"][];
+        };
         /** PlanResponse */
         PlanResponse: {
             /**
@@ -2986,6 +3120,37 @@ export interface operations {
             };
         };
     };
+    reproduce_run_api_v1_runs__run_id__reproduce_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     stop_run_api_v1_runs__run_id__stop_post: {
         parameters: {
             query?: never;
@@ -3102,6 +3267,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LogsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    compare_runs_api_v1_projects__project_id__runs_compare_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CompareRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComparisonResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    nl_search_api_v1_projects__project_id__nl_search_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NlSearchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NlSearchResponse"];
                 };
             };
             /** @description Validation Error */
