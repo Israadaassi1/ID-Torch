@@ -25,6 +25,7 @@ from studio_api.models.dataset import (
 from studio_api.models.job import Job, JobStatus
 from studio_api.models.mlmodel import MlModel, ModelTask, ModelVersion, VersionAuthor
 from studio_api.models.project import Invitation, Project, ProjectMember, Role
+from studio_api.models.registry import RegistryModel, RegistryVersion, Stage
 from studio_api.models.run import (
     Artifact,
     Diagnosis,
@@ -73,6 +74,9 @@ __all__ = [
     "Project",
     "ProjectMember",
     "RefreshToken",
+    "RegistryModel",
+    "RegistryVersion",
     "Role",
+    "Stage",
     "User",
 ]
