@@ -33,34 +33,34 @@
 
 ## 2. Backend (Core API + Realtime Gateway)
 
-| Concern | Choice | Version | Rationale |
-|---|---|---|---|
-| Language | Python | 3.12 | Shared with ML workers |
-| Framework | **FastAPI** | 0.115+ | Async, Pydantic-native, OpenAPI generation |
-| Server | uvicorn (uvloop) | latest | |
-| Validation/settings | Pydantic v2 + pydantic-settings | 2.x | |
-| ORM | SQLAlchemy 2.0 (async) + Alembic | 2.x | Mature, typed, async |
-| AuthN | JWT via `pyjwt`, `argon2-cffi` hashing, `authlib` for OAuth | latest | |
-| Jobs | **Celery** | 5.x | Queue-per-fleet worker model |
-| Realtime | FastAPI WebSockets + Redis pub/sub (`redis-py` asyncio) | latest | |
-| HTTP client | httpx | latest | |
-| Lint/type | ruff + mypy (strict on new code) | latest | |
-| Testing | pytest + pytest-asyncio + testcontainers | latest | |
+| Concern             | Choice                                                      | Version | Rationale                                  |
+|---------------------|-------------------------------------------------------------|---------|--------------------------------------------|
+| Language            | Python                                                      | 3.12    | Shared with ML workers                     |
+| Framework           | **FastAPI**                                                 | 0.115+  | Async, Pydantic-native, OpenAPI generation |
+| Server              | uvicorn (uvloop)                                            | latest  |                                            |
+| Validation/settings | Pydantic v2 + pydantic-settings                             | 2.x     |                                            |
+| ORM                 | SQLAlchemy 2.0 (async) + Alembic                            | 2.x     | Mature, typed, async                       |
+| AuthN               | JWT via `pyjwt`, `argon2-cffi` hashing, `authlib` for OAuth | latest  |                                            |
+| Jobs                | **Celery**                                                  | 5.x     | Queue-per-fleet worker model               |
+| Realtime            | FastAPI WebSockets + Redis pub/sub (`redis-py` asyncio)     | latest  |                                            |
+| HTTP client         | httpx                                                       | latest  |                                            |
+| Lint/type           | ruff + mypy (strict on new code)                            | latest  |                                            |
+| Testing             | pytest + pytest-asyncio + testcontainers                    | latest  |                                            |
 
 ## 3. AI Layer
 
-| Concern | Choice | Notes |
-|---|---|---|
-| Provider/SDK | **Anthropic Claude API**, official `anthropic` Python SDK | Called only server-side; provider abstraction seam kept thin (one client module) |
-| Primary agent model | `claude-opus-4-8` | Planning, code generation, debugging, experiment analysis. 1M context, adaptive thinking |
-| Lightweight tasks | `claude-haiku-4-5` (configurable) | Title generation, short classifications, notification copy — never for codegen or plans |
-| Thinking | `thinking: {"type": "adaptive"}` | Adaptive thinking; control depth with `output_config.effort` (`high` default; `xhigh` for hard codegen/debug) — never `budget_tokens` (removed on Opus 4.8) |
-| Agent loop | SDK **Tool Runner** (`client.beta.messages.tool_runner` with `@beta_tool`) | Per-turn hooks give us the plan-approval gate and result interception without a hand-rolled loop |
-| Streaming | Always (`messages.stream` / streaming runner) | First-token latency + timeout safety |
+| Concern            | Choice | Notes |
+|--------------------|---|---|
+| Provider/SDK       | **Anthropic Claude API**, official `anthropic` Python SDK | Called only server-side; provider abstraction seam kept thin (one client module) |
+| Primary agent model| `claude-opus-4-8`                                         | Planning, code generation, debugging, experiment analysis. 1M context, adaptive thinking |
+| Lightweight tasks  | `claude-haiku-4-5` (configurable)                         | Title generation, short classifications, notification copy — never for codegen or plans |
+| Thinking           | `thinking: {"type": "adaptive"}`                          | Adaptive thinking; control depth with `output_config.effort` (`high` default; `xhigh` for hard codegen/debug) — never `budget_tokens` (removed on Opus 4.8) |
+| Agent loop         | SDK **Tool Runner** (`client.beta.messages.tool_runner` with `@beta_tool`) | Per-turn hooks give us the plan-approval gate and result interception without a hand-rolled loop |
+| Streaming          | Always (`messages.stream` / streaming runner) | First-token latency + timeout safety |
 | Structured outputs | `client.messages.parse` with Pydantic schemas | Plans, dataset reports, diagnoses are schema-validated |
-| Prompt caching | `cache_control` breakpoints on stable system prompt + tool defs | Volatile project context injected late in the message list; verify via `usage.cache_read_input_tokens` |
+| Prompt caching     | `cache_control` breakpoints on stable system prompt + tool defs | Volatile project context injected late in the message list; verify via `usage.cache_read_input_tokens` |
 | Long conversations | Server-side compaction (beta `compact-2026-01-12`) | Preserve compaction blocks in stored history (FR-2.8) |
-| Cost control | Token accounting per request → `ai_usage` table; per-user daily quotas (NFR-7) | `count_tokens` for pre-flight checks on large contexts |
+| Cost control       | Token accounting per request → `ai_usage` table; per-user daily quotas (NFR-7) | `count_tokens` for pre-flight checks on large contexts |
 
 Reference pricing (planning input): Opus 4.8 $5/$25 per MTok in/out; Haiku 4.5 $1/$5. Cache reads ≈ 0.1× input price.
 
