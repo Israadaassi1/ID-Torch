@@ -1,0 +1,121 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// The socket pulls a ticket from the API and reads API_URL; stub both so the
+// unit under test is just the socket's own multiplexing/heartbeat logic.
+vi.mock("@/lib/api/client", () => ({
+  api: { GET: vi.fn(async () => ({ data: { ticket: "test-ticket" } })) },
+}));
+vi.mock("@/lib/auth-store", () => ({ API_URL: "http://localhost:8000" }));
+
+import { StudioSocket } from "@/lib/ws";
+
+/** Minimal WebSocket double: records sent frames, opens on next microtask. */
+class FakeWebSocket {
+  static OPEN = 1;
+  static instances: FakeWebSocket[] = [];
+  readyState = 0;
+  sent: string[] = [];
+  onopen: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  onmessage: ((e: { data: string }) => void) | null = null;
+
+  constructor(public url: string) {
+    FakeWebSocket.instances.push(this);
+    queueMicrotask(() => {
+      this.readyState = FakeWebSocket.OPEN;
+      this.onopen?.();
+    });
+  }
+  send(data: string) {
+    this.sent.push(data);
+  }
+  close() {
+    this.readyState = 3;
+    this.onclose?.();
+  }
+  get frames() {
+    return this.sent.map((s) => JSON.parse(s));
+  }
+}
+
+function ops(ws: FakeWebSocket): string[] {
+  return ws.frames.map((f) => f.op);
+}
+
+beforeEach(() => {
+  FakeWebSocket.instances = [];
+  vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe("StudioSocket", () => {
+  it("connects once and sends a subscribe frame for a new channel", async () => {
+    const socket = new StudioSocket();
+    socket.subscribe("project:a", () => {});
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0];
+
+    await vi.waitFor(() =>
+      expect(ws.frames).toContainEqual({ op: "subscribe", channels: ["project:a"] }),
+    );
+    expect(ws.url).toContain("ticket=test-ticket");
+  });
+
+  it("dedups handlers on one channel and only unsubscribes on the last", async () => {
+    const socket = new StudioSocket();
+    const off1 = socket.subscribe("project:a", () => {});
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0];
+    await vi.waitFor(() =>
+      expect(ws.frames).toContainEqual({ op: "subscribe", channels: ["project:a"] }),
+    );
+
+    // Second handler on the same channel → no second subscribe frame.
+    const off2 = socket.subscribe("project:a", () => {});
+    expect(ops(ws).filter((o) => o === "subscribe")).toHaveLength(1);
+
+    // First handler off → still subscribed, no unsubscribe yet.
+    off1();
+    expect(ops(ws)).not.toContain("unsubscribe");
+
+    // Last handler off → unsubscribe frame sent.
+    off2();
+    await vi.waitFor(() =>
+      expect(ws.frames).toContainEqual({ op: "unsubscribe", channels: ["project:a"] }),
+    );
+  });
+
+  it("routes an envelope only to handlers of its channel", async () => {
+    const socket = new StudioSocket();
+    const a = vi.fn();
+    const b = vi.fn();
+    socket.subscribe("project:a", a);
+    socket.subscribe("project:b", b);
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0];
+
+    const envelope = { channel: "project:a", event: "x", data: {}, ts: "t" };
+    ws.onmessage?.({ data: JSON.stringify(envelope) });
+
+    expect(a).toHaveBeenCalledWith(envelope);
+    expect(b).not.toHaveBeenCalled();
+  });
+
+  it("emits heartbeat pings on an interval while connected", async () => {
+    vi.useFakeTimers();
+    const socket = new StudioSocket();
+    socket.subscribe("project:a", () => {});
+    // Flush the async connect (ticket fetch + onopen microtask).
+    await vi.advanceTimersByTimeAsync(0);
+    const ws = FakeWebSocket.instances[0];
+    expect(ws).toBeDefined();
+
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(ops(ws)).toContain("ping");
+  });
+});

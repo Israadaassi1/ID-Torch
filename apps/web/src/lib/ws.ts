@@ -20,7 +20,7 @@ type Handler = (envelope: WsEnvelope) => void;
 /** Heartbeat cadence — must stay below the server presence TTL (30s). */
 const HEARTBEAT_MS = 12_000;
 
-class StudioSocket {
+export class StudioSocket {
   private ws: WebSocket | null = null;
   private handlers = new Map<string, Set<Handler>>();
   private connecting = false;
