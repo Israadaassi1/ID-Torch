@@ -22,6 +22,7 @@ const RAIL: readonly {
   { label: "Train", icon: "▲", href: (pid: string) => `/p/${pid}/train`, global: false },
   { label: "Runs", icon: "≣", href: (pid: string) => `/p/${pid}/experiments`, global: false },
   { label: "Deploy", icon: "↗", href: (pid: string) => `/p/${pid}/deploy`, global: false },
+  { label: "Docs", icon: "❒", href: (pid: string) => `/p/${pid}/docs`, global: false },
 ];
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {

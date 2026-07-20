@@ -30,6 +30,7 @@ from studio_api.models.deploy import (
     DeployTarget,
     EndpointKey,
 )
+from studio_api.models.docs import DocKind, Document
 from studio_api.models.job import Job, JobStatus
 from studio_api.models.mlmodel import MlModel, ModelTask, ModelVersion, VersionAuthor
 from studio_api.models.monitor import (
@@ -82,6 +83,8 @@ __all__ = [
     "DeployStatus",
     "DeployTarget",
     "EndpointKey",
+    "DocKind",
+    "Document",
     "Invitation",
     "Job",
     "JobStatus",
