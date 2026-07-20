@@ -12,6 +12,7 @@ from studio_api.models.agent import (
 )
 from studio_api.models.ai import AiUsage
 from studio_api.models.audit import AuditLog
+from studio_api.models.comment import Comment, CommentTarget
 from studio_api.models.dataset import (
     Dataset,
     DatasetAnalysis,
@@ -90,6 +91,8 @@ __all__ = [
     "DeployStatus",
     "DeployTarget",
     "EndpointKey",
+    "Comment",
+    "CommentTarget",
     "DocKind",
     "Document",
     "Explanation",

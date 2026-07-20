@@ -9,6 +9,7 @@ from studio_api import __version__
 from studio_api.agent.router import router as agent_router
 from studio_api.api.health import router as health_router
 from studio_api.auth.router import auth_router, me_router
+from studio_api.collab.router import router as collab_router
 from studio_api.datasets.router import router as datasets_router
 from studio_api.db import dispose_engine
 from studio_api.deploy.router import router as deploy_router
@@ -95,6 +96,7 @@ def create_app() -> FastAPI:
     app.include_router(hpo_router, prefix="/api/v1")
     app.include_router(explain_router, prefix="/api/v1")
     app.include_router(agent_router, prefix="/api/v1")
+    app.include_router(collab_router, prefix="/api/v1")
     return app
 
 

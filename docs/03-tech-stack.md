@@ -112,22 +112,22 @@ pytorch-studio-ai/            # monorepo
 └─ .github/workflows/         # CI
 ```
 
-| Concern            | Choice |
-|--------------------|---|
-| JS package manager | pnpm (workspaces) |
-| Python env         | uv (lockfiles per app/package) |
+| Concern            | Choice                                                   |
+|--------------------|----------------------------------------------------------|
+| JS package manager | pnpm (workspaces)                                        |
+| Python env         | uv (lockfiles per app/package)                           |
 | Task runner        | Turborepo (JS) + Makefile/justfile (cross-cutting)       |
-| CI/CD              | GitHub Actions |
+| CI/CD              | GitHub Actions                                           |
 | Pre-commit         | ruff, mypy, eslint, prettier, tsc via pre-commit + husky |
-| Secrets (dev)      | `.env` files (gitignored) + `.env.example` |
+| Secrets (dev)      | `.env` files (gitignored) + `.env.example`               |
 
 ## 7. Explicitly Rejected Alternatives
 
-| Rejected | In favor of | Reason |
-|---|---|---|
-| Node/NestJS backend | FastAPI | ML ecosystem is Python; one language across API and workers |
-| Microservices day one | Modular monolith | Team velocity; extraction paths documented in ADRs |
-| MLflow/W&B as embedded tracker | Own schema | Experiment intelligence needs deep, queryable integration with the agent |
-| Kubernetes for v1.0 | Docker Compose + systemd hosts | Operational simplicity; K8s is the documented scale-up path |
-| GraphQL | REST + WS events | OpenAPI codegen gives type safety with less complexity |
-| InfluxDB/Timescale for metrics | Partitioned Postgres | One fewer system at v1.0 scale (ADR-5) |
+| Rejected                       | In favor of                    | Reason                                                                   |
+|--------------------------------|--------------------------------|--------------------------------------------------------------------------|
+| Node/NestJS backend            | FastAPI                        | ML ecosystem is Python; one language across API and workers              |
+| Microservices day one          | Modular monolith               | Team velocity; extraction paths documented in ADRs                       |
+| MLflow/W&B as embedded tracker | Own schema                     | Experiment intelligence needs deep, queryable integration with the agent |
+| Kubernetes for v1.0            | Docker Compose + systemd hosts | Operational simplicity; K8s is the documented scale-up path              |
+| GraphQL                        | REST + WS events               | OpenAPI codegen gives type safety with less complexity                   |
+| InfluxDB/Timescale for metrics | Partitioned Postgres           | One fewer system at v1.0 scale (ADR-5)                                   |

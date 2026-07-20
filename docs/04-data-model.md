@@ -1,12 +1,12 @@
 # PyTorch Studio AI — Data Model
 
-| Field | Value |
-|---|---|
-| Document | Data Model (PostgreSQL 16 + object storage layout) |
-| Version | 1.0 |
-| Date | 2026-07-12 |
+| Field       | Value                                                                                                                                                                                 |
+|-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Document    | Data Model (PostgreSQL 16 + object storage layout)                                                                                                                                    |
+| Version     | 1.0                                                                                                                                                                                   |
+| Date        | 2026-07-12                                                                                                                                                                            |
 | Conventions | All tables: `id UUID PK (uuidv7)`, `created_at`, `updated_at` timestamptz. Soft delete via `deleted_at` where noted. FKs `ON DELETE CASCADE` within a project aggregate unless noted. |
-| Related | [02-architecture.md](02-architecture.md), [05-api-spec.md](05-api-spec.md) |
+| Related     | [02-architecture.md](02-architecture.md), [05-api-spec.md](05-api-spec.md)                                                                                                            |
 
 ---
 
@@ -261,11 +261,11 @@ Bucket policies: private by default; browser access only via presigned URLs mint
 
 ## 5. Data Lifecycle & Retention
 
-| Data | Retention |
-|---|---|
-| Soft-deleted projects | Purged after 30 days |
-| `run_logs` in Postgres | 90 days → archived to object storage |
-| Prediction logs | 180 days (configurable per deployment) |
-| Refresh tokens | Deleted on expiry/revocation |
-| `ai_usage`, `audit_log`, `activity_events` | Append-only, retained indefinitely (v1.0) |
-| Dataset/registry versions | Immutable; deletable only with project or explicit admin action |
+| Data                                       | Retention |
+|--------------------------------------------|---|
+| Soft-deleted projects                      | Purged after 30 days |
+| `run_logs` in Postgres                     | 90 days → archived to object storage |
+| Prediction logs                            | 180 days (configurable per deployment) |
+| Refresh tokens                             | Deleted on expiry/revocation                                    |
+| `ai_usage`, `audit_log`, `activity_events` | Append-only, retained indefinitely (v1.0)                       |
+| Dataset/registry versions                  | Immutable; deletable only with project or explicit admin action |
