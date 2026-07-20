@@ -29,9 +29,31 @@ from studio_api.ratelimit.middleware import rate_limit_request
 from studio_api.realtime.router import router as realtime_router
 from studio_api.registry.router import router as registry_router
 from studio_api.runs.router import router as runs_router
-from studio_api.settings import get_settings
+from studio_api.settings import Settings, get_settings
 
 logger = logging.getLogger("studio.api")
+
+# Swagger UI (/docs) needs inline scripts/styles; the API's JSON responses do
+# not. A page rendered from an API response should never execute anything.
+_JSON_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+
+
+def _apply_security_headers(response: Response, request: Request, settings: Settings) -> None:
+    """Baseline hardening headers on every response (NFR-4 / security §10)."""
+    headers = response.headers
+    headers.setdefault("X-Content-Type-Options", "nosniff")
+    headers.setdefault("X-Frame-Options", "DENY")
+    headers.setdefault("Referrer-Policy", "no-referrer")
+    headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    # A strict CSP is safe for JSON/error responses but would break Swagger UI.
+    if not request.url.path.startswith("/docs"):
+        headers.setdefault("Content-Security-Policy", _JSON_CSP)
+    # HSTS only makes sense over TLS; in local HTTP dev browsers ignore it, but
+    # we gate it on non-debug to avoid pinning during development.
+    if not settings.debug:
+        headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
 
 
 @asynccontextmanager
@@ -71,9 +93,11 @@ def create_app() -> FastAPI:
         limited = await rate_limit_request(request)
         if limited is not None:
             limited.headers["x-request-id"] = request_id
+            _apply_security_headers(limited, request, settings)
             return limited
         response = await call_next(request)
         response.headers["x-request-id"] = request_id
+        _apply_security_headers(response, request, settings)
         return response
 
     register_error_handlers(app)
