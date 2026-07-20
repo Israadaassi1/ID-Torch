@@ -49,35 +49,35 @@
 
 ## 3. AI Layer
 
-| Concern            | Choice | Notes |
-|--------------------|---|---|
-| Provider/SDK       | **Anthropic Claude API**, official `anthropic` Python SDK | Called only server-side; provider abstraction seam kept thin (one client module) |
-| Primary agent model| `claude-opus-4-8`                                         | Planning, code generation, debugging, experiment analysis. 1M context, adaptive thinking |
-| Lightweight tasks  | `claude-haiku-4-5` (configurable)                         | Title generation, short classifications, notification copy — never for codegen or plans |
-| Thinking           | `thinking: {"type": "adaptive"}`                          | Adaptive thinking; control depth with `output_config.effort` (`high` default; `xhigh` for hard codegen/debug) — never `budget_tokens` (removed on Opus 4.8) |
-| Agent loop         | SDK **Tool Runner** (`client.beta.messages.tool_runner` with `@beta_tool`) | Per-turn hooks give us the plan-approval gate and result interception without a hand-rolled loop |
-| Streaming          | Always (`messages.stream` / streaming runner) | First-token latency + timeout safety |
-| Structured outputs | `client.messages.parse` with Pydantic schemas | Plans, dataset reports, diagnoses are schema-validated |
-| Prompt caching     | `cache_control` breakpoints on stable system prompt + tool defs | Volatile project context injected late in the message list; verify via `usage.cache_read_input_tokens` |
-| Long conversations | Server-side compaction (beta `compact-2026-01-12`) | Preserve compaction blocks in stored history (FR-2.8) |
-| Cost control       | Token accounting per request → `ai_usage` table; per-user daily quotas (NFR-7) | `count_tokens` for pre-flight checks on large contexts |
+| Concern            | Choice                                                                         | Notes                                                                                                                                                       |
+|--------------------|--------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Provider/SDK       | **Anthropic Claude API**, official `anthropic` Python SDK                      | Called only server-side; provider abstraction seam kept thin (one client module)                                                                            |
+| Primary agent model| `claude-opus-4-8`                                                              | Planning, code generation, debugging, experiment analysis. 1M context, adaptive thinking                                                                    |
+| Lightweight tasks  | `claude-haiku-4-5` (configurable)                                              | Title generation, short classifications, notification copy — never for codegen or plans                                                                     |
+| Thinking           | `thinking: {"type": "adaptive"}`                                               | Adaptive thinking; control depth with `output_config.effort` (`high` default; `xhigh` for hard codegen/debug) — never `budget_tokens` (removed on Opus 4.8) |
+| Agent loop         | SDK **Tool Runner** (`client.beta.messages.tool_runner` with `@beta_tool`)     | Per-turn hooks give us the plan-approval gate and result interception without a hand-rolled loop                                                            |
+| Streaming          | Always (`messages.stream` / streaming runner)                                  | First-token latency + timeout safety                                                                                                                        |
+| Structured outputs | `client.messages.parse` with Pydantic schemas                                  | Plans, dataset reports, diagnoses are schema-validated                                                                                                      |
+| Prompt caching     | `cache_control` breakpoints on stable system prompt + tool defs                | Volatile project context injected late in the message list; verify via `usage.cache_read_input_tokens`                                                      |
+| Long conversations | Server-side compaction (beta `compact-2026-01-12`)                             | Preserve compaction blocks in stored history (FR-2.8)                                                                                                       |
+| Cost control       | Token accounting per request → `ai_usage` table; per-user daily quotas (NFR-7) | `count_tokens` for pre-flight checks on large contexts                                                                                                      |
 
 Reference pricing (planning input): Opus 4.8 $5/$25 per MTok in/out; Haiku 4.5 $1/$5. Cache reads ≈ 0.1× input price.
 
 ## 4. ML / Workers
 
-| Concern | Choice | Version |
-|---|---|---|
-| Framework | PyTorch (+ torchvision, torchaudio) | ≥ 2.4, CUDA 12.x |
-| Pretrained | timm, Hugging Face `transformers` + `datasets` | latest |
-| Metrics | torchmetrics | latest |
-| Tabular/analysis | pandas, pyarrow, scikit-learn | latest |
-| HPO | **Optuna** (TPE, ASHA pruner) | 4.x |
-| Explainability | captum (Grad-CAM, saliency), shap | latest |
-| Embedding projection | umap-learn, scikit-learn t-SNE | latest |
-| Drift | evidently | latest |
-| Export | torch.onnx + onnxruntime (parity checks), TorchScript, TensorRT (optional), TorchServe config bundles | latest |
-| Data profiling | custom profilers per modality (built on pandas/PIL/torchaudio) | — |
+| Concern              | Choice                                                                                                | Version          |
+|----------------------|-------------------------------------------------------------------------------------------------------|------------------|
+| Framework            | PyTorch (+ torchvision, torchaudio)                                                                   | ≥ 2.4, CUDA 12.x |
+| Pretrained           | timm, Hugging Face `transformers` + `datasets`                                                        | latest           |
+| Metrics              | torchmetrics                                                                                          | latest           |
+| Tabular/analysis     | pandas, pyarrow, scikit-learn                                                                         | latest           |
+| HPO                  | **Optuna** (TPE, ASHA pruner)                                                                         | 4.x              |
+| Explainability       | captum (Grad-CAM, saliency), shap                                                                     | latest           |
+| Embedding projection | umap-learn, scikit-learn t-SNE                                                                        | latest           |
+| Drift                | evidently                                                                                             | latest           |
+| Export               | torch.onnx + onnxruntime (parity checks), TorchScript, TensorRT (optional), TorchServe config bundles | latest           |
+| Data profiling       | custom profilers per modality (built on pandas/PIL/torchaudio)                                        | —                |
 
 ## 5. Data & Infrastructure
 
