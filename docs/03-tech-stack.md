@@ -112,14 +112,14 @@ pytorch-studio-ai/            # monorepo
 └─ .github/workflows/         # CI
 ```
 
-| Concern | Choice |
-|---|---|
+| Concern            | Choice |
+|--------------------|---|
 | JS package manager | pnpm (workspaces) |
-| Python env | uv (lockfiles per app/package) |
-| Task runner | Turborepo (JS) + Makefile/justfile (cross-cutting) |
-| CI/CD | GitHub Actions |
-| Pre-commit | ruff, mypy, eslint, prettier, tsc via pre-commit + husky |
-| Secrets (dev) | `.env` files (gitignored) + `.env.example` |
+| Python env         | uv (lockfiles per app/package) |
+| Task runner        | Turborepo (JS) + Makefile/justfile (cross-cutting)       |
+| CI/CD              | GitHub Actions |
+| Pre-commit         | ruff, mypy, eslint, prettier, tsc via pre-commit + husky |
+| Secrets (dev)      | `.env` files (gitignored) + `.env.example` |
 
 ## 7. Explicitly Rejected Alternatives
 

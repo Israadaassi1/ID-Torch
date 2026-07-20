@@ -95,11 +95,11 @@ Thin FastAPI WebSocket app (deployable as part of the API or separately). Authen
 ### 2.4 Workers
 Celery workers on Redis broker, split into queues so fleets scale independently:
 
-| Queue | Hardware | Jobs |
-|---|---|---|
-| `training` | GPU nodes | training runs, HPO trials, XAI computations (Grad-CAM, SHAP), embedding projections |
-| `analysis` | CPU nodes | dataset profiling, visualization precompute, drift detection, doc generation rendering |
-| `build` | CPU (docker-in-docker or kaniko) | inference image builds, ONNX/TorchScript/TensorRT exports, sandbox test execution |
+| Queue      | Hardware                         | Jobs                                                                                   |
+|------------|----------------------------------|----------------------------------------------------------------------------------------|
+| `training` | GPU nodes                        | training runs, HPO trials, XAI computations (Grad-CAM, SHAP), embedding projections    |
+| `analysis` | CPU nodes                        | dataset profiling, visualization precompute, drift detection, doc generation rendering |
+| `build`    | CPU (docker-in-docker or kaniko) | inference image builds, ONNX/TorchScript/TensorRT exports, sandbox test execution      |
 
 **Training job anatomy**: worker materializes the code snapshot + config + dataset mount, launches the **sandbox container** (see §4), tails a metrics socket from the training process (a thin `studio_sdk` shim inside the sandbox emits JSON metric events), persists metrics to Postgres (batched) and publishes to Redis pub/sub for live UI. On exit: uploads checkpoints/artifacts to object storage, records final status; on failure triggers the AI Debugger pipeline (FR-9).
 
@@ -154,12 +154,12 @@ Full policy: [08-security.md](08-security.md).
 
 ## 6. Scaling Path & Later Extraction
 
-| Pressure point | First response | Extraction path |
-|---|---|---|
-| AI traffic | More API replicas (agent is I/O-bound) | Extract `agent` module into its own service |
-| Training demand | Add GPU worker nodes (queue-based, trivial) | Kubernetes + Kueue/Volcano for gang scheduling; multi-node DDP |
+| Pressure point  | First response                                               | Extraction path                                                |
+|-----------------|--------------------------------------------------------------|----------------------------------------------------------------|
+| AI traffic      | More API replicas (agent is I/O-bound)                       | Extract `agent` module into its own service                    |
+| Training demand | Add GPU worker nodes (queue-based, trivial)                  | Kubernetes + Kueue/Volcano for gang scheduling; multi-node DDP |
 | Realtime fanout | More gateway replicas | Dedicated WS service + Redis Streams |
-| Serving plane | More serving hosts | K8s per-endpoint Deployments + KEDA autoscaling |
+| Serving plane   | More serving hosts                                           | K8s per-endpoint Deployments + KEDA autoscaling                |
 
 Decisions deliberately deferred: multi-region, multi-node training, event sourcing, service mesh.
 
@@ -167,13 +167,13 @@ Decisions deliberately deferred: multi-region, multi-node training, event sourci
 
 ## 7. Architecture Decision Records (summary)
 
-| ADR | Decision | Why |
-|---|---|---|
-| ADR-1 | Modular monolith over microservices | Team size, iteration speed; boundaries enforced in-code |
-| ADR-2 | FastAPI/Python backend | Native PyTorch ecosystem, shared language with workers, first-class async |
-| ADR-3 | Celery + Redis for jobs | Mature, queue-per-fleet, good Windows-dev story via WSL/containers |
-| ADR-4 | Typed model IR as canonical representation | Only reliable way to keep code/diagram/NL in sync (FR-5.4) |
+| ADR   | Decision                                                   | Why                                                                           |
+|-------|------------------------------------------------------------|-------------------------------------------------------------------------------|
+| ADR-1 | Modular monolith over microservices                        | Team size, iteration speed; boundaries enforced in-code                       |
+| ADR-2 | FastAPI/Python backend                                     | Native PyTorch ecosystem, shared language with workers, first-class async     |
+| ADR-3 | Celery + Redis for jobs                                    | Mature, queue-per-fleet, good Windows-dev story via WSL/containers            |
+| ADR-4 | Typed model IR as canonical representation                 | Only reliable way to keep code/diagram/NL in sync (FR-5.4)                    |
 | ADR-5 | Postgres for metrics time series (partitioned) over a TSDB | One fewer system; volumes at v1.0 scale fit comfortably; revisit at >10⁹ rows |
-| ADR-6 | Claude API with tool-use loop, orchestrated server-side | Model quality for planning/codegen; keys never client-side |
-| ADR-7 | Per-endpoint containers over shared multi-model server | Isolation, simple blue/green, per-tenant limits |
-| ADR-8 | MinIO (S3 API) for all binary artifacts | Local-dev parity with cloud S3 |
+| ADR-6 | Claude API with tool-use loop, orchestrated server-side    | Model quality for planning/codegen; keys never client-side                    |
+| ADR-7 | Per-endpoint containers over shared multi-model server     | Isolation, simple blue/green, per-tenant limits                               |
+| ADR-8 | MinIO (S3 API) for all binary artifacts                    | Local-dev parity with cloud S3                                                |

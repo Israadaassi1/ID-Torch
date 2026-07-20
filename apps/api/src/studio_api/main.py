@@ -17,6 +17,7 @@ from studio_api.docs.router import router as docs_router
 from studio_api.errors import register_error_handlers
 from studio_api.events.router import router as activity_router
 from studio_api.experiments.router import router as experiments_router
+from studio_api.explain.router import router as explain_router
 from studio_api.hpo.router import router as hpo_router
 from studio_api.jobs.router import router as jobs_router
 from studio_api.logging import configure_logging, new_request_id, request_id_var
@@ -92,6 +93,7 @@ def create_app() -> FastAPI:
     app.include_router(monitor_router, prefix="/api/v1")
     app.include_router(docs_router, prefix="/api/v1")
     app.include_router(hpo_router, prefix="/api/v1")
+    app.include_router(explain_router, prefix="/api/v1")
     app.include_router(agent_router, prefix="/api/v1")
     return app
 

@@ -3666,6 +3666,96 @@
     }
    }
   },
+  "/api/v1/registry-versions/{version_id}/explain": {
+   "post": {
+    "tags": [
+     "explainability"
+    ],
+    "summary": "Create Explanation",
+    "operationId": "create_explanation_api_v1_registry_versions__version_id__explain_post",
+    "parameters": [
+     {
+      "name": "version_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Version Id"
+      }
+     }
+    ],
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ExplanationResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/registry-versions/{version_id}/explanations": {
+   "get": {
+    "tags": [
+     "explainability"
+    ],
+    "summary": "List Explanations",
+    "operationId": "list_explanations_api_v1_registry_versions__version_id__explanations_get",
+    "parameters": [
+     {
+      "name": "version_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Version Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/ExplanationResponse"
+         },
+         "title": "Response List Explanations Api V1 Registry Versions  Version Id  Explanations Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/projects/{project_id}/conversations": {
    "post": {
     "tags": [
@@ -5214,6 +5304,75 @@
      "tool_args"
     ],
     "title": "EditStepRequest"
+   },
+   "ExplanationResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "registry_version_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Registry Version Id"
+     },
+     "method": {
+      "type": "string",
+      "title": "Method"
+     },
+     "status": {
+      "$ref": "#/components/schemas/ExplanationStatus"
+     },
+     "result": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Result"
+     },
+     "error": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Error"
+     },
+     "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Created At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "registry_version_id",
+     "method",
+     "status",
+     "result",
+     "error",
+     "created_at"
+    ],
+    "title": "ExplanationResponse"
+   },
+   "ExplanationStatus": {
+    "type": "string",
+    "enum": [
+     "running",
+     "ready",
+     "failed"
+    ],
+    "title": "ExplanationStatus"
    },
    "FileEntry": {
     "properties": {
