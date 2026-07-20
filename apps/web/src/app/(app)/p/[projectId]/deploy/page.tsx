@@ -1,0 +1,439 @@
+"use client";
+
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { motion } from "motion/react";
+import { useParams } from "next/navigation";
+import { useEffect, useState } from "react";
+
+import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
+import { api, errorMessage } from "@/lib/api/client";
+import { API_URL } from "@/lib/auth-store";
+import { studioSocket } from "@/lib/ws";
+
+const STAGE_TONE: Record<string, "default" | "primary" | "success" | "warning"> = {
+  none: "default",
+  staging: "warning",
+  production: "success",
+  archived: "default",
+};
+
+const DEPLOY_TONE: Record<string, "default" | "primary" | "success" | "warning" | "danger"> = {
+  building: "warning",
+  deploying: "warning",
+  healthy: "success",
+  degraded: "warning",
+  stopped: "default",
+  failed: "danger",
+};
+
+export default function DeployPage() {
+  const { projectId } = useParams<{ projectId: string }>();
+  const queryClient = useQueryClient();
+
+  useEffect(() => {
+    return studioSocket.subscribe(`project:${projectId}`, (envelope) => {
+      if (
+        envelope.event.startsWith("registry.") ||
+        envelope.event.startsWith("deployment.")
+      ) {
+        void queryClient.invalidateQueries({ queryKey: ["registry", projectId] });
+        void queryClient.invalidateQueries({ queryKey: ["deployments", projectId] });
+        void queryClient.invalidateQueries({ queryKey: ["registry-versions"] });
+      }
+    });
+  }, [projectId, queryClient]);
+
+  return (
+    <div className="mx-auto flex max-w-5xl flex-col gap-8">
+      <div>
+        <h1 className="mb-1 text-xl font-semibold text-fg">Registry & Deployments</h1>
+        <p className="text-sm text-fg-secondary">
+          Register trained models, promote versions, and serve them behind an API.
+        </p>
+      </div>
+      <RegistrySection projectId={projectId} />
+      <DeploymentsSection projectId={projectId} />
+    </div>
+  );
+}
+
+function RegistrySection({ projectId }: { projectId: string }) {
+  const queryClient = useQueryClient();
+  const [creating, setCreating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const models = useQuery({
+    queryKey: ["registry", projectId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}/registry", {
+        params: { path: { project_id: projectId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const create = useMutation({
+    mutationFn: async (name: string) => {
+      const { error } = await api.POST("/api/v1/projects/{project_id}/registry", {
+        params: { path: { project_id: projectId } },
+        body: { name },
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      setCreating(false);
+      setError(null);
+      void queryClient.invalidateQueries({ queryKey: ["registry", projectId] });
+    },
+    onError: (e) => setError(errorMessage(e)),
+  });
+
+  return (
+    <section>
+      <div className="mb-3 flex items-center justify-between">
+        <h2 className="text-sm font-medium text-fg-secondary">Model Registry</h2>
+        <Button variant="ghost" onClick={() => setCreating((v) => !v)}>
+          {creating ? "Cancel" : "New model"}
+        </Button>
+      </div>
+      {creating && (
+        <Card className="mb-3 p-4">
+          <form
+            className="flex gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              create.mutate(String(new FormData(e.currentTarget).get("name")));
+            }}
+          >
+            <Input name="name" placeholder="e.g. iris-classifier" required autoFocus />
+            <Button type="submit" disabled={create.isPending}>
+              Create
+            </Button>
+          </form>
+          <ErrorText>{error}</ErrorText>
+        </Card>
+      )}
+      {models.data?.length === 0 && (
+        <Card className="p-6 text-center text-sm text-fg-secondary">
+          No registered models yet. Register a succeeded run to version it.
+        </Card>
+      )}
+      <div className="flex flex-col gap-3">
+        {models.data?.map((m) => (
+          <RegistryModelCard key={m.id} projectId={projectId} model={m} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function RegistryModelCard({
+  projectId,
+  model,
+}: {
+  projectId: string;
+  model: { id: string; name: string; description: string | null };
+}) {
+  const queryClient = useQueryClient();
+  const [error, setError] = useState<string | null>(null);
+
+  const versions = useQuery({
+    queryKey: ["registry-versions", model.id],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/registry/{model_id}/versions", {
+        params: { path: { model_id: model.id } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const runs = useQuery({
+    queryKey: ["succeeded-runs", projectId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}/runs", {
+        params: { path: { project_id: projectId } },
+      });
+      if (error) throw error;
+      return data.filter((r) => r.status === "succeeded");
+    },
+  });
+
+  const register = useMutation({
+    mutationFn: async (runId: string) => {
+      const { error } = await api.POST("/api/v1/registry/{model_id}/versions", {
+        params: { path: { model_id: model.id } },
+        body: { run_id: runId },
+      });
+      if (error) throw error;
+    },
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: ["registry-versions", model.id] }),
+    onError: (e) => setError(errorMessage(e)),
+  });
+
+  const setStage = useMutation({
+    mutationFn: async (args: { versionId: string; stage: string }) => {
+      const { error } = await api.POST("/api/v1/registry-versions/{version_id}/stage", {
+        params: { path: { version_id: args.versionId } },
+        body: { stage: args.stage as "none" | "staging" | "production" | "archived" },
+      });
+      if (error) throw error;
+    },
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: ["registry-versions", model.id] }),
+    onError: (e) => setError(errorMessage(e)),
+  });
+
+  const deploy = useMutation({
+    mutationFn: async (versionId: string) => {
+      const { error } = await api.POST("/api/v1/projects/{project_id}/deployments", {
+        params: { path: { project_id: projectId } },
+        body: { registry_version_id: versionId, name: model.name },
+      });
+      if (error) throw error;
+    },
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: ["deployments", projectId] }),
+    onError: (e) => setError(errorMessage(e)),
+  });
+
+  return (
+    <Card className="p-4">
+      <div className="mb-3 flex items-center justify-between">
+        <h3 className="font-medium text-fg">{model.name}</h3>
+        <select
+          className="rounded-md border border-white/10 bg-elevated px-2 py-1 text-xs text-fg-secondary"
+          defaultValue=""
+          onChange={(e) => {
+            if (e.target.value) register.mutate(e.target.value);
+            e.target.value = "";
+          }}
+        >
+          <option value="" disabled>
+            Register a run…
+          </option>
+          {runs.data?.map((r) => (
+            <option key={r.id} value={r.id}>
+              {r.name}
+            </option>
+          ))}
+        </select>
+      </div>
+      <ErrorText>{error}</ErrorText>
+      <ul className="flex flex-col gap-2">
+        {versions.data?.length === 0 && (
+          <li className="text-xs text-fg-muted">No versions yet.</li>
+        )}
+        {versions.data?.map((v) => (
+          <li
+            key={v.id}
+            className="flex items-center justify-between rounded-lg bg-elevated px-3 py-2"
+          >
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-xs text-fg">v{v.version}</span>
+              <Badge tone={STAGE_TONE[v.stage] ?? "default"}>{v.stage}</Badge>
+              {v.metrics?.value != null && (
+                <span className="text-xs text-fg-muted">
+                  {typeof v.metrics.value === "number"
+                    ? v.metrics.value.toFixed(3)
+                    : String(v.metrics.value)}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              {v.stage !== "production" && (
+                <button
+                  className="rounded px-2 py-0.5 text-xs text-success hover:bg-white/5"
+                  onClick={() => setStage.mutate({ versionId: v.id, stage: "production" })}
+                >
+                  Promote
+                </button>
+              )}
+              <button
+                className="rounded px-2 py-0.5 text-xs text-primary hover:bg-white/5"
+                onClick={() => deploy.mutate(v.id)}
+              >
+                Deploy
+              </button>
+              <a
+                className="rounded px-2 py-0.5 text-xs text-fg-secondary hover:bg-white/5"
+                href={`${API_URL}/api/v1/registry-versions/${v.id}/download`}
+              >
+                ↓
+              </a>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </Card>
+  );
+}
+
+function DeploymentsSection({ projectId }: { projectId: string }) {
+  const deployments = useQuery({
+    queryKey: ["deployments", projectId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}/deployments", {
+        params: { path: { project_id: projectId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  return (
+    <section>
+      <h2 className="mb-3 text-sm font-medium text-fg-secondary">Endpoints</h2>
+      {deployments.data?.length === 0 && (
+        <Card className="p-6 text-center text-sm text-fg-secondary">
+          No endpoints yet. Deploy a registry version to serve it.
+        </Card>
+      )}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        {deployments.data?.map((d) => (
+          <DeploymentCard key={d.id} deployment={d} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function DeploymentCard({
+  deployment,
+}: {
+  deployment: {
+    id: string;
+    slug: string;
+    status: string;
+    previous_build_id: string | null;
+  };
+}) {
+  const queryClient = useQueryClient();
+  const [key, setKey] = useState<string | null>(null);
+  const [tryOut, setTryOut] = useState(false);
+
+  const rollback = useMutation({
+    mutationFn: async () => {
+      const { error } = await api.POST("/api/v1/deployments/{deployment_id}/rollback", {
+        params: { path: { deployment_id: deployment.id } },
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["deployments"] }),
+  });
+
+  const stop = useMutation({
+    mutationFn: async () => {
+      const { error } = await api.POST("/api/v1/deployments/{deployment_id}/stop", {
+        params: { path: { deployment_id: deployment.id } },
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["deployments"] }),
+  });
+
+  const mintKey = useMutation({
+    mutationFn: async () => {
+      const { data, error } = await api.POST("/api/v1/deployments/{deployment_id}/keys", {
+        params: { path: { deployment_id: deployment.id } },
+        body: { name: "console" },
+      });
+      if (error) throw error;
+      return data;
+    },
+    onSuccess: (data) => setKey(data.key),
+  });
+
+  return (
+    <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}>
+      <Card className="p-4">
+        <div className="mb-2 flex items-center justify-between">
+          <span className="font-mono text-xs text-fg">{deployment.slug}</span>
+          <Badge tone={DEPLOY_TONE[deployment.status] ?? "default"}>
+            {deployment.status}
+          </Badge>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            className="rounded px-2 py-0.5 text-xs text-primary hover:bg-white/5 disabled:opacity-40"
+            disabled={!deployment.previous_build_id || rollback.isPending}
+            onClick={() => rollback.mutate()}
+          >
+            Rollback
+          </button>
+          <button
+            className="rounded px-2 py-0.5 text-xs text-danger hover:bg-white/5"
+            onClick={() => stop.mutate()}
+          >
+            Stop
+          </button>
+          <button
+            className="rounded px-2 py-0.5 text-xs text-fg-secondary hover:bg-white/5"
+            onClick={() => mintKey.mutate()}
+          >
+            New key
+          </button>
+          {deployment.status === "healthy" && (
+            <button
+              className="rounded px-2 py-0.5 text-xs text-accent hover:bg-white/5"
+              onClick={() => setTryOut((v) => !v)}
+            >
+              Try it
+            </button>
+          )}
+        </div>
+        {key && (
+          <p className="mt-2 break-all rounded bg-elevated px-2 py-1 font-mono text-[11px] text-warning">
+            {key}
+            <span className="block text-fg-muted">Copy now — shown once.</span>
+          </p>
+        )}
+        {tryOut && <TryEndpoint slug={deployment.slug} apiKey={key} />}
+      </Card>
+    </motion.div>
+  );
+}
+
+function TryEndpoint({ slug, apiKey }: { slug: string; apiKey: string | null }) {
+  const [input, setInput] = useState("[0.0, 0.0]");
+  const [result, setResult] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function run() {
+    setError(null);
+    setResult(null);
+    if (!apiKey) {
+      setError("Mint an endpoint key first.");
+      return;
+    }
+    try {
+      const res = await fetch(`${API_URL}/api/v1/endpoints/${slug}/predict`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-endpoint-key": apiKey },
+        body: JSON.stringify({ inputs: JSON.parse(input) }),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body?.error?.message ?? `HTTP ${res.status}`);
+      setResult(JSON.stringify(body, null, 1));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Request failed.");
+    }
+  }
+
+  return (
+    <div className="mt-3 flex flex-col gap-2 border-t border-white/8 pt-3">
+      <div className="flex gap-2">
+        <Input value={input} onChange={(e) => setInput(e.target.value)} />
+        <Button onClick={run}>Predict</Button>
+      </div>
+      <ErrorText>{error}</ErrorText>
+      {result && (
+        <pre className="overflow-x-auto rounded bg-elevated p-2 font-mono text-[11px] text-fg-secondary">
+          {result}
+        </pre>
+      )}
+    </div>
+  );
+}
