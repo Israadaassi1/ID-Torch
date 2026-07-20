@@ -1,0 +1,19 @@
+# Both image build contexts are the repo root — keep them lean and avoid
+# leaking local venvs / node_modules / build output into the image.
+**/.venv
+**/node_modules
+**/.next
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.mypy_ruff_cache
+**/.mypy_cache
+**/.ruff_cache
+.git
+.github
+**/.env
+**/.env.*
+scratchpad
+load
+docs
+*.md
