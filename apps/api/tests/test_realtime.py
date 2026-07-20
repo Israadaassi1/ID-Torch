@@ -116,6 +116,43 @@ def test_websocket_subscribe_authz_and_delivery() -> None:
             assert ws.receive_json() == {"op": "unsubscribed", "channels": [channel]}
 
 
+def test_presence_tracks_subscribed_users() -> None:
+    app = create_app()
+    with TestClient(app) as tc:
+        user = _sync_user(tc, "present")
+        r = tc.post("/api/v1/projects", json={"name": "P"}, headers=user["headers"])
+        pid = r.json()["id"]
+        channel = f"project:{pid}"
+
+        # Nobody present before anyone connects.
+        r = tc.get(f"/api/v1/projects/{pid}/presence", headers=user["headers"])
+        assert r.status_code == 200 and r.json() == []
+
+        ticket = tc.get("/api/v1/ws/ticket", headers=user["headers"]).json()["ticket"]
+        with tc.websocket_connect(f"/api/v1/ws?ticket={ticket}") as ws:
+            ws.send_json({"op": "subscribe", "channels": [channel]})
+            ws.receive_json()  # subscribed ack → presence marked
+
+            r = tc.get(f"/api/v1/projects/{pid}/presence", headers=user["headers"])
+            assert r.status_code == 200
+            present = r.json()
+            assert len(present) == 1
+            assert present[0]["name"] == "present"
+
+
+def test_presence_requires_membership() -> None:
+    app = create_app()
+    with TestClient(app) as tc:
+        owner = _sync_user(tc, "owner")
+        outsider = _sync_user(tc, "outsider")
+        pid = tc.post("/api/v1/projects", json={"name": "P"}, headers=owner["headers"]).json()[
+            "id"
+        ]
+        # Outsider cannot read presence — existence is not leaked.
+        r = tc.get(f"/api/v1/projects/{pid}/presence", headers=outsider["headers"])
+        assert r.status_code == 404
+
+
 def test_websocket_ticket_is_single_use_and_required() -> None:
     app = create_app()
     with TestClient(app) as tc:

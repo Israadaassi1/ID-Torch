@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { AgentPanel } from "@/components/agent-panel";
+import { PresenceDots } from "@/components/presence";
 import { useAuth } from "@/lib/auth-store";
 
 /** Project-scoped items activate once the user is inside a project. */
@@ -56,6 +57,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           </span>
         </Link>
         <div className="flex items-center gap-3">
+          {projectId && <PresenceDots projectId={projectId} />}
           {projectId && (
             <button
               onClick={() => setAgentOpen((v) => !v)}

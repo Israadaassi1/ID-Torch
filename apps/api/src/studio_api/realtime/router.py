@@ -15,14 +15,18 @@ import contextlib
 import logging
 import secrets
 import uuid
+from typing import Annotated
 
 import redis.asyncio as aioredis
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from studio_api.auth.deps import CurrentUser
 from studio_api.db import get_engine
-from studio_api.models import ProjectMember
+from studio_api.models import ProjectMember, Role, User
+from studio_api.projects.deps import ProjectCtx, require_project_role
+from studio_api.realtime import presence
 from studio_api.redis import get_redis
 from studio_api.settings import get_settings
 
@@ -74,6 +78,29 @@ async def _authorize_channel(channel: str, user_id: uuid.UUID) -> bool:
     return member is not None
 
 
+def _project_channel_id(channel: str) -> uuid.UUID | None:
+    """Return the project id for a `project:{uuid}` channel, else None."""
+    kind, _, ident = channel.partition(":")
+    if kind != "project" or not ident:
+        return None
+    try:
+        return uuid.UUID(ident)
+    except ValueError:
+        return None
+
+
+@router.get("/projects/{project_id}/presence")
+async def get_presence(
+    ctx: Annotated[ProjectCtx, Depends(require_project_role(Role.viewer))],
+) -> list[dict[str, str]]:
+    """Users currently active in the project (FR-16.6)."""
+    user_ids = await presence.active_user_ids(get_redis(), ctx.project.id)
+    if not user_ids:
+        return []
+    rows = await ctx.session.scalars(select(User).where(User.id.in_(user_ids)))
+    return [{"id": str(u.id), "name": u.name} for u in rows.all()]
+
+
 @router.websocket("/ws")
 async def websocket_gateway(websocket: WebSocket) -> None:
     await websocket.accept()
@@ -99,16 +126,25 @@ async def websocket_gateway(websocket: WebSocket) -> None:
 
         forward_task = asyncio.create_task(forward())
 
+        # Projects this socket is present in; refreshed on every heartbeat.
+        present_in: set[uuid.UUID] = set()
+
         while True:
             frame = await websocket.receive_json()
             op = frame.get("op")
             if op == "ping":
+                for project_id in present_in:
+                    await presence.mark_present(redis, project_id, user_id)
                 await websocket.send_json({"op": "pong"})
             elif op in ("subscribe", "unsubscribe"):
                 requested = [c for c in frame.get("channels", []) if isinstance(c, str)]
                 if op == "unsubscribe":
                     if requested:
                         await pubsub.unsubscribe(*requested)
+                    for channel in requested:
+                        pid = _project_channel_id(channel)
+                        if pid is not None:
+                            present_in.discard(pid)
                     await websocket.send_json({"op": "unsubscribed", "channels": requested})
                     continue
                 granted: list[str] = []
@@ -117,6 +153,10 @@ async def websocket_gateway(websocket: WebSocket) -> None:
                     if await _authorize_channel(channel, user_id):
                         await pubsub.subscribe(channel)
                         granted.append(channel)
+                        pid = _project_channel_id(channel)
+                        if pid is not None:
+                            present_in.add(pid)
+                            await presence.mark_present(redis, pid, user_id)
                     else:
                         denied.append(channel)
                 await websocket.send_json(

@@ -1,10 +1,10 @@
 # PyTorch Studio AI — AI Agent Specification
 
-| Field    | Value |
+| Field    | Value,                                                                                                                    |
 |----------|---------------------------------------------------------------------------------------------------------------------------|
 | Document | AI Assistant / Agent Layer                                                                                                |
-| Version  | 1.0 |
-| Date     | 2026-07-12 |
+| Version  | 1.0                                                                                                                       |
+| Date     | 2026-07-12                                                                                                                |
 | Related  | [02-architecture.md](02-architecture.md) §2.5, [05-api-spec.md](05-api-spec.md) §2.8/§3, [08-security.md](08-security.md) |
 
 ---
@@ -19,10 +19,10 @@
 
 ## 2. Model Policy
 
-| Task class | Model | Config |
-|---|---|---|
-| Planning, code generation, debugging, experiment analysis, doc generation, NL→query | `claude-opus-4-8` | adaptive thinking (`thinking: {"type": "adaptive"}`); `output_config.effort: "high"` default, `"xhigh"` for codegen/debugging steps; streaming always |
-| Micro-tasks (conversation titles, alert copy, classification of user intent) | `claude-haiku-4-5` | no thinking; low max_tokens |
+| Task class                                                                          | Model              | Config                                                                                                                                                |
+|-------------------------------------------------------------------------------------|--------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Planning, code generation, debugging, experiment analysis, doc generation, NL→query | `claude-opus-4-8`  | adaptive thinking (`thinking: {"type": "adaptive"}`); `output_config.effort: "high"` default, `"xhigh"` for codegen/debugging steps; streaming always |
+| Micro-tasks (conversation titles, alert copy, classification of user intent)        | `claude-haiku-4-5` | no thinking; low max_tokens                                                                                                                           |
 
 Rules baked into `llm_client`:
 - Never send `temperature`/`top_p`/`top_k` or `budget_tokens` (removed on Opus 4.8 — 400).
@@ -59,14 +59,14 @@ Key mechanics:
 
 The **project context block** is rebuilt each turn by `context_builder` and injected late in the message list (after the cached prefix, so it never invalidates the cache):
 
-| Source | Content | Budget |
-|---|---|---|
-| Project | name, task types, settings, member roles | small |
-| Datasets | per active dataset version: schema, sample counts, class balance, top findings | ≤2k tokens |
-| Models | active model IR summary + shape report digest | ≤2k tokens |
-| Runs | last N runs: status, key config, best metrics; current live runs with latest metrics | ≤3k tokens |
-| Registry/deploys | versions, stages, endpoint health | ≤1k tokens |
-| Recent activity | last 20 activity events | ≤1k tokens |
+| Source           | Content                                                                              | Budget     |
+|------------------|--------------------------------------------------------------------------------------|------------|
+| Project          | name, task types, settings, member roles                                             | small      |
+| Datasets         | per active dataset version: schema, sample counts, class balance, top findings       | ≤2k tokens |
+| Models           | active model IR summary + shape report digest                                        | ≤2k tokens |
+| Runs             | last N runs: status, key config, best metrics; current live runs with latest metrics | ≤3k tokens |
+| Registry/deploys | versions, stages, endpoint health                                                    | ≤1k tokens |
+| Recent activity  | last 20 activity events                                                              | ≤1k tokens |
 
 Anything deeper the model fetches itself via read tools (keeps the standing context small and the cache stable). Digests are precomputed and cached in Redis, invalidated by domain events.
 
@@ -75,38 +75,38 @@ Anything deeper the model fetches itself via read tools (keeps the standing cont
 All tools are Pydantic-typed; **read-only** tools execute immediately, **mutating** tools go through the plan gate. Tools call internal service interfaces — never raw SQL, never shell.
 
 ### Read-only
-| Tool | Purpose |
-|---|---|
-| `get_dataset_summary(dataset_version_id)` | schema, stats, findings |
-| `get_dataset_samples(version_id, split, n)` | sample previews (text/meta only) |
-| `get_model(model_version_id)` | IR + shape report |
-| `read_code(model_version_id, path?)` | code files |
-| `list_runs(filters)` / `get_run(run_id)` | experiment queries |
-| `get_run_metrics(run_id, names, downsample)` | metric series |
-| `get_run_logs_tail(run_id, n)` | recent logs |
-| `compare_runs(run_ids)` | config diff + metric deltas (raw, for narration) |
-| `get_hpo_study(study_id)` | trials + importances |
-| `get_registry(...)` / `get_deployment(...)` / `get_drift_report(...)` | serving state |
-| `get_hardware_profile()` | available GPUs/VRAM/queues |
-| `search_project(q)` | unified search |
-| `get_layer_explainer(layer_type)` | learning-mode content |
+| Tool                                                                  | Purpose                                          |
+|-----------------------------------------------------------------------|--------------------------------------------------|
+| `get_dataset_summary(dataset_version_id)`                             | schema, stats, findings                          |
+| `get_dataset_samples(version_id, split, n)`                           | sample previews (text/meta only)                 |
+| `get_model(model_version_id)`                                         | IR + shape report                                |
+| `read_code(model_version_id, path?)`                                  | code files                                       |
+| `list_runs(filters)` / `get_run(run_id)`                              | experiment queries                               |
+| `get_run_metrics(run_id, names, downsample)`                          | metric series                                    |
+| `get_run_logs_tail(run_id, n)`                                        | recent logs                                      |
+| `compare_runs(run_ids)`                                               | config diff + metric deltas (raw, for narration) |
+| `get_hpo_study(study_id)`                                             | trials + importances                             |
+| `get_registry(...)` / `get_deployment(...)` / `get_drift_report(...)` | serving state                                    |
+| `get_hardware_profile()`                                              | available GPUs/VRAM/queues                       |
+| `search_project(q)`                                                   | unified search                                   |
+| `get_layer_explainer(layer_type)`                                     | learning-mode content                            |
 
 ### Mutating (plan-gated)
-| Tool | Purpose |
-|---|---|
-| `create_dataset_splits(version_id, spec)` | new split version |
-| `create_model(name, task, template?)` | new model |
-| `update_model_ir(model_id, ir)` | IR edit → codegen |
-| `write_code(model_id, files)` | code edit → IR extraction |
-| `generate_code(model_id, instruction, dataset_version_id)` | full codegen (runs sub-generation + sandbox lint/tests per FR-6.4) |
-| `create_training_run(model_version_id, dataset_version_id, config)` | launch training |
-| `stop_run(run_id)` / `pause_run` / `resume_run` | run control |
-| `create_hpo_study(...)` / `promote_best_trial(study_id)` | HPO |
-| `run_explanation(method, ...)` | XAI job |
+| Tool                                                                  | Purpose                                          |
+|-----------------------------------------------------------------------|--------------------------------------------------|
+| `create_dataset_splits(version_id, spec)`                             | new split version                                |
+| `create_model(name, task, template?)`                                 | new model                                        |
+| `update_model_ir(model_id, ir)`                                       | IR edit → codegen                                |
+| `write_code(model_id, files)`                                         | code edit → IR extraction                        |
+| `generate_code(model_id, instruction, dataset_version_id)`            | full codegen (runs sub-generation + sandbox lint/tests per FR-6.4) |
+| `create_training_run(model_version_id, dataset_version_id, config)`   | launch training |
+| `stop_run(run_id)` / `pause_run` / `resume_run`                       | run control |
+| `create_hpo_study(...)` / `promote_best_trial(study_id)`              | HPO |
+| `run_explanation(method, ...)`                                        | XAI job |
 | `register_model(run_id, checkpoint)` / `set_stage(version_id, stage)` | registry |
-| `create_deployment(...)` / `rollback_deployment(id)` | deploy |
-| `generate_document(kind, target_id)` | docs |
-| `run_sandbox(code, inputs)` | scratch computation in sandbox (analysis snippets); network-isolated, resource-capped |
+| `create_deployment(...)` / `rollback_deployment(id)`                  | deploy |
+| `generate_document(kind, target_id)`                                  | docs |
+| `run_sandbox(code, inputs)`                                           | scratch computation in sandbox (analysis snippets); network-isolated, resource-capped |
 
 Tool results are summarized before entering context when large (e.g., metric series are downsampled + statistically summarized).
 
