@@ -3108,6 +3108,235 @@
     }
    }
   },
+  "/api/v1/deployments/{deployment_id}/metrics": {
+   "get": {
+    "tags": [
+     "monitoring"
+    ],
+    "summary": "Endpoint Metrics",
+    "operationId": "endpoint_metrics_api_v1_deployments__deployment_id__metrics_get",
+    "parameters": [
+     {
+      "name": "deployment_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Deployment Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": true,
+         "title": "Response Endpoint Metrics Api V1 Deployments  Deployment Id  Metrics Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/deployments/{deployment_id}/drift-check": {
+   "post": {
+    "tags": [
+     "monitoring"
+    ],
+    "summary": "Trigger Drift",
+    "operationId": "trigger_drift_api_v1_deployments__deployment_id__drift_check_post",
+    "parameters": [
+     {
+      "name": "deployment_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Deployment Id"
+      }
+     }
+    ],
+    "responses": {
+     "202": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": {
+          "type": "string"
+         },
+         "title": "Response Trigger Drift Api V1 Deployments  Deployment Id  Drift Check Post"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/deployments/{deployment_id}/drift-reports": {
+   "get": {
+    "tags": [
+     "monitoring"
+    ],
+    "summary": "List Drift Reports",
+    "operationId": "list_drift_reports_api_v1_deployments__deployment_id__drift_reports_get",
+    "parameters": [
+     {
+      "name": "deployment_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Deployment Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/DriftReportResponse"
+         },
+         "title": "Response List Drift Reports Api V1 Deployments  Deployment Id  Drift Reports Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/projects/{project_id}/alerts": {
+   "get": {
+    "tags": [
+     "monitoring"
+    ],
+    "summary": "List Alerts",
+    "operationId": "list_alerts_api_v1_projects__project_id__alerts_get",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/AlertResponse"
+         },
+         "title": "Response List Alerts Api V1 Projects  Project Id  Alerts Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/alerts/{alert_id}/ack": {
+   "post": {
+    "tags": [
+     "monitoring"
+    ],
+    "summary": "Acknowledge Alert",
+    "operationId": "acknowledge_alert_api_v1_alerts__alert_id__ack_post",
+    "parameters": [
+     {
+      "name": "alert_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Alert Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/AlertResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/projects/{project_id}/conversations": {
    "post": {
     "tags": [
@@ -3601,6 +3830,87 @@
      "system"
     ],
     "title": "ActorType"
+   },
+   "AlertResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "deployment_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Deployment Id"
+     },
+     "severity": {
+      "$ref": "#/components/schemas/AlertSeverity"
+     },
+     "title": {
+      "type": "string",
+      "title": "Title"
+     },
+     "body_md": {
+      "type": "string",
+      "title": "Body Md"
+     },
+     "ai_recommendation_md": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Ai Recommendation Md"
+     },
+     "acknowledged_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Acknowledged At"
+     },
+     "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Created At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "deployment_id",
+     "severity",
+     "title",
+     "body_md",
+     "ai_recommendation_md",
+     "acknowledged_at",
+     "created_at"
+    ],
+    "title": "AlertResponse"
+   },
+   "AlertSeverity": {
+    "type": "string",
+    "enum": [
+     "info",
+     "warning",
+     "critical"
+    ],
+    "title": "AlertSeverity"
    },
    "AnalysisResponse": {
     "properties": {
@@ -4344,6 +4654,69 @@
      "code_refs"
     ],
     "title": "DiagnosisResponse"
+   },
+   "DriftReportResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "deployment_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Deployment Id"
+     },
+     "window": {
+      "additionalProperties": true,
+      "type": "object",
+      "title": "Window"
+     },
+     "input_drift": {
+      "additionalProperties": true,
+      "type": "object",
+      "title": "Input Drift"
+     },
+     "severity": {
+      "$ref": "#/components/schemas/DriftSeverity"
+     },
+     "narrative_md": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Narrative Md"
+     },
+     "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Created At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "deployment_id",
+     "window",
+     "input_drift",
+     "severity",
+     "narrative_md",
+     "created_at"
+    ],
+    "title": "DriftReportResponse"
+   },
+   "DriftSeverity": {
+    "type": "string",
+    "enum": [
+     "ok",
+     "warning",
+     "critical"
+    ],
+    "title": "DriftSeverity"
    },
    "EditStepRequest": {
     "properties": {

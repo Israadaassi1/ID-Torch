@@ -208,10 +208,28 @@ async def endpoint_predict(
     session: Session,
     x_endpoint_key: Annotated[str | None, Header()] = None,
 ) -> dict[str, Any]:
+    import time
+
+    from studio_api.monitor.service import log_prediction
+
     deployment, build = await _load_active(session, slug)
     if x_endpoint_key is None or not await deploy_service.authenticate_endpoint(
         session, deployment.id, x_endpoint_key
     ):
         raise ApiError("auth.invalid_credentials", "A valid X-Endpoint-Key is required.", 401)
     assert build.torchscript_key is not None
-    return await inference.predict(build.id, build.torchscript_key, body.inputs)
+
+    started = time.perf_counter()
+    is_error = False
+    result: dict[str, Any] = {}
+    try:
+        result = await inference.predict(build.id, build.torchscript_key, body.inputs)
+    except Exception:  # noqa: BLE001 — record the error before surfacing
+        is_error = True
+        raise
+    finally:
+        latency_ms = (time.perf_counter() - started) * 1000
+        await log_prediction(
+            session, deployment.id, body.inputs, result, latency_ms, is_error
+        )
+    return result
