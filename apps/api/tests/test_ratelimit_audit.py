@@ -76,6 +76,20 @@ async def test_auth_routes_return_429_when_hammered(
         assert r.status_code == 200
 
 
+async def test_security_headers_present(client: httpx.AsyncClient) -> None:
+    async with client:
+        r = await client.get("/api/v1/health")
+        assert r.status_code == 200
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert r.headers["x-frame-options"] == "DENY"
+        assert r.headers["referrer-policy"] == "no-referrer"
+        assert r.headers["cross-origin-opener-policy"] == "same-origin"
+        assert "default-src 'none'" in r.headers["content-security-policy"]
+        # Swagger UI keeps a relaxed CSP so its inline assets load.
+        r = await client.get("/docs")
+        assert "content-security-policy" not in r.headers
+
+
 # --- Audit trail --------------------------------------------------------------
 
 
