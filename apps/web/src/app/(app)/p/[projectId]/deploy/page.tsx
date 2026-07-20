@@ -5,6 +5,7 @@ import { motion } from "motion/react";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 
+import { CommentsThread } from "@/components/comments";
 import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { API_URL } from "@/lib/auth-store";
@@ -282,47 +283,200 @@ function RegistryModelCard({
           <li className="text-xs text-fg-muted">No versions yet.</li>
         )}
         {versions.data?.map((v) => (
-          <li
+          <VersionRow
             key={v.id}
-            className="flex items-center justify-between rounded-lg bg-elevated px-3 py-2"
-          >
-            <div className="flex items-center gap-2">
-              <span className="font-mono text-xs text-fg">v{v.version}</span>
-              <Badge tone={STAGE_TONE[v.stage] ?? "default"}>{v.stage}</Badge>
-              {v.metrics?.value != null && (
-                <span className="text-xs text-fg-muted">
-                  {typeof v.metrics.value === "number"
-                    ? v.metrics.value.toFixed(3)
-                    : String(v.metrics.value)}
-                </span>
-              )}
-            </div>
-            <div className="flex items-center gap-1.5">
-              {v.stage !== "production" && (
-                <button
-                  className="rounded px-2 py-0.5 text-xs text-success hover:bg-white/5"
-                  onClick={() => setStage.mutate({ versionId: v.id, stage: "production" })}
-                >
-                  Promote
-                </button>
-              )}
-              <button
-                className="rounded px-2 py-0.5 text-xs text-primary hover:bg-white/5"
-                onClick={() => deploy.mutate(v.id)}
-              >
-                Deploy
-              </button>
-              <a
-                className="rounded px-2 py-0.5 text-xs text-fg-secondary hover:bg-white/5"
-                href={`${API_URL}/api/v1/registry-versions/${v.id}/download`}
-              >
-                ↓
-              </a>
-            </div>
-          </li>
+            projectId={projectId}
+            version={v}
+            onPromote={() => setStage.mutate({ versionId: v.id, stage: "production" })}
+            onDeploy={() => deploy.mutate(v.id)}
+          />
         ))}
       </ul>
     </Card>
+  );
+}
+
+type Version = {
+  id: string;
+  version: number;
+  stage: string;
+  metrics: { value?: number } | null;
+};
+
+function VersionRow({
+  projectId,
+  version,
+  onPromote,
+  onDeploy,
+}: {
+  projectId: string;
+  version: Version;
+  onPromote: () => void;
+  onDeploy: () => void;
+}) {
+  const [explainOpen, setExplainOpen] = useState(false);
+  const [discussOpen, setDiscussOpen] = useState(false);
+
+  return (
+    <li className="rounded-lg bg-elevated px-3 py-2">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <span className="font-mono text-xs text-fg">v{version.version}</span>
+          <Badge tone={STAGE_TONE[version.stage] ?? "default"}>{version.stage}</Badge>
+          {version.metrics?.value != null && (
+            <span className="text-xs text-fg-muted">
+              {typeof version.metrics.value === "number"
+                ? version.metrics.value.toFixed(3)
+                : String(version.metrics.value)}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            className={`rounded px-2 py-0.5 text-xs hover:bg-white/5 ${
+              discussOpen ? "text-accent" : "text-fg-secondary"
+            }`}
+            onClick={() => setDiscussOpen((v) => !v)}
+          >
+            Discuss
+          </button>
+          <button
+            className={`rounded px-2 py-0.5 text-xs hover:bg-white/5 ${
+              explainOpen ? "text-accent" : "text-fg-secondary"
+            }`}
+            onClick={() => setExplainOpen((v) => !v)}
+          >
+            Explain
+          </button>
+          {version.stage !== "production" && (
+            <button
+              className="rounded px-2 py-0.5 text-xs text-success hover:bg-white/5"
+              onClick={onPromote}
+            >
+              Promote
+            </button>
+          )}
+          <button
+            className="rounded px-2 py-0.5 text-xs text-primary hover:bg-white/5"
+            onClick={onDeploy}
+          >
+            Deploy
+          </button>
+          <a
+            className="rounded px-2 py-0.5 text-xs text-fg-secondary hover:bg-white/5"
+            href={`${API_URL}/api/v1/registry-versions/${version.id}/download`}
+          >
+            ↓
+          </a>
+        </div>
+      </div>
+      {explainOpen && <ExplainPanel versionId={version.id} />}
+      {discussOpen && (
+        <CommentsThread
+          projectId={projectId}
+          targetType="registry_version"
+          targetId={version.id}
+        />
+      )}
+    </li>
+  );
+}
+
+type Explanation = {
+  id: string;
+  status: string;
+  error: string | null;
+  result: {
+    baseline_accuracy?: number;
+    features?: { feature: string; importance: number }[];
+  } | null;
+};
+
+function ExplainPanel({ versionId }: { versionId: string }) {
+  const queryClient = useQueryClient();
+  const [error, setError] = useState<string | null>(null);
+
+  const explanations = useQuery({
+    queryKey: ["explanations", versionId],
+    queryFn: async () => {
+      const { data, error } = await api.GET(
+        "/api/v1/registry-versions/{version_id}/explanations",
+        { params: { path: { version_id: versionId } } },
+      );
+      if (error) throw error;
+      return data as Explanation[];
+    },
+    refetchInterval: (q) =>
+      (q.state.data ?? []).some((e) => e.status === "running") ? 2000 : false,
+  });
+
+  const explain = useMutation({
+    mutationFn: async () => {
+      const { error } = await api.POST("/api/v1/registry-versions/{version_id}/explain", {
+        params: { path: { version_id: versionId } },
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      setError(null);
+      void queryClient.invalidateQueries({ queryKey: ["explanations", versionId] });
+    },
+    onError: (e) => setError(errorMessage(e)),
+  });
+
+  const latest = explanations.data?.[0];
+  const features = latest?.result?.features ?? [];
+  const maxImportance = Math.max(0.0001, ...features.map((f) => f.importance));
+
+  return (
+    <div className="mt-2 border-t border-white/8 pt-2">
+      <div className="mb-2 flex items-center justify-between">
+        <span className="text-xs text-fg-muted">
+          Permutation feature importance
+          {latest?.result?.baseline_accuracy != null &&
+            ` · baseline acc ${latest.result.baseline_accuracy.toFixed(3)}`}
+        </span>
+        <button
+          className="rounded px-2 py-0.5 text-xs text-primary hover:bg-white/5 disabled:opacity-40"
+          disabled={explain.isPending || latest?.status === "running"}
+          onClick={() => explain.mutate()}
+        >
+          {latest ? "Recompute" : "Compute"}
+        </button>
+      </div>
+      <ErrorText>{error}</ErrorText>
+      {latest?.status === "failed" && (
+        <p className="text-xs text-danger">{latest.error ?? "Explanation failed."}</p>
+      )}
+      {latest && latest.status !== "ready" && latest.status !== "failed" && (
+        <p className="text-xs text-fg-muted">Computing…</p>
+      )}
+      {features.length > 0 && (
+        <div className="flex flex-col gap-1">
+          {features.map((f) => (
+            <div key={f.feature} className="flex items-center gap-2">
+              <span className="w-24 shrink-0 truncate font-mono text-[11px] text-fg-secondary">
+                {f.feature}
+              </span>
+              <div className="h-3 flex-1 overflow-hidden rounded bg-white/5">
+                <div
+                  className="h-full rounded bg-accent/70"
+                  style={{ width: `${Math.max(2, (f.importance / maxImportance) * 100)}%` }}
+                />
+              </div>
+              <span className="w-12 shrink-0 text-right font-mono text-[11px] text-accent">
+                {f.importance.toFixed(3)}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      {!latest && (
+        <p className="text-xs text-fg-muted">
+          No explanation yet — compute one to rank which features drive predictions.
+        </p>
+      )}
+    </div>
   );
 }
 

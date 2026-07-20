@@ -29,6 +29,7 @@ from studio_api.projects.deps import ProjectCtx, require_project_role
 router = APIRouter(tags=["hpo"])
 
 Session = Annotated[AsyncSession, Depends(get_session)]
+ProjectViewer = Annotated[ProjectCtx, Depends(require_project_role(Role.viewer))]
 ProjectEditor = Annotated[ProjectCtx, Depends(require_project_role(Role.editor))]
 
 
@@ -116,6 +117,16 @@ async def create_study(body: CreateStudyRequest, ctx: ProjectEditor) -> StudyRes
     await ctx.session.commit()
     await ctx.session.refresh(study)
     return StudyResponse.model_validate(study)
+
+
+@router.get("/projects/{project_id}/hpo-studies")
+async def list_studies(ctx: ProjectViewer) -> list[StudyResponse]:
+    rows = await ctx.session.scalars(
+        select(HpoStudy)
+        .where(HpoStudy.project_id == ctx.project.id)
+        .order_by(HpoStudy.created_at.desc())
+    )
+    return [StudyResponse.model_validate(s) for s in rows.all()]
 
 
 @router.get("/hpo-studies/{study_id}")

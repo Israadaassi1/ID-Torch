@@ -21,6 +21,7 @@ const RAIL: readonly {
   { label: "Models", icon: "◈", href: (pid: string) => `/p/${pid}/models`, global: false },
   { label: "Train", icon: "▲", href: (pid: string) => `/p/${pid}/train`, global: false },
   { label: "Runs", icon: "≣", href: (pid: string) => `/p/${pid}/experiments`, global: false },
+  { label: "Tune", icon: "⚙", href: (pid: string) => `/p/${pid}/tune`, global: false },
   { label: "Deploy", icon: "↗", href: (pid: string) => `/p/${pid}/deploy`, global: false },
   { label: "Docs", icon: "❒", href: (pid: string) => `/p/${pid}/docs`, global: false },
 ];

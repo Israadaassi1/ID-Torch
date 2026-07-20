@@ -261,11 +261,11 @@ Bucket policies: private by default; browser access only via presigned URLs mint
 
 ## 5. Data Lifecycle & Retention
 
-| Data                                       | Retention |
-|--------------------------------------------|---|
-| Soft-deleted projects                      | Purged after 30 days |
-| `run_logs` in Postgres                     | 90 days → archived to object storage |
-| Prediction logs                            | 180 days (configurable per deployment) |
+| Data                                       | Retention                                                       |
+|--------------------------------------------|-----------------------------------------------------------------|
+| Soft-deleted projects                      | Purged after 30 days                                            |
+| `run_logs` in Postgres                     | 90 days → archived to object storage                            |
+| Prediction logs                            | 180 days (configurable per deployment)                          |
 | Refresh tokens                             | Deleted on expiry/revocation                                    |
 | `ai_usage`, `audit_log`, `activity_events` | Append-only, retained indefinitely (v1.0)                       |
 | Dataset/registry versions                  | Immutable; deletable only with project or explicit admin action |

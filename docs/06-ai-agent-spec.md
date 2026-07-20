@@ -1,11 +1,11 @@
 # PyTorch Studio AI — AI Agent Specification
 
-| Field | Value |
-|---|---|
-| Document | AI Assistant / Agent Layer |
-| Version | 1.0 |
-| Date | 2026-07-12 |
-| Related | [02-architecture.md](02-architecture.md) §2.5, [05-api-spec.md](05-api-spec.md) §2.8/§3, [08-security.md](08-security.md) |
+| Field    | Value |
+|----------|---------------------------------------------------------------------------------------------------------------------------|
+| Document | AI Assistant / Agent Layer                                                                                                |
+| Version  | 1.0 |
+| Date     | 2026-07-12 |
+| Related  | [02-architecture.md](02-architecture.md) §2.5, [05-api-spec.md](05-api-spec.md) §2.8/§3, [08-security.md](08-security.md) |
 
 ---
 

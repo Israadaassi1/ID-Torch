@@ -3574,6 +3574,51 @@
       }
      }
     }
+   },
+   "get": {
+    "tags": [
+     "hpo"
+    ],
+    "summary": "List Studies",
+    "operationId": "list_studies_api_v1_projects__project_id__hpo_studies_get",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/StudyResponse"
+         },
+         "title": "Response List Studies Api V1 Projects  Project Id  Hpo Studies Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
    }
   },
   "/api/v1/hpo-studies/{study_id}": {
@@ -4143,6 +4188,242 @@
      }
     }
    }
+  },
+  "/api/v1/projects/{project_id}/comments": {
+   "post": {
+    "tags": [
+     "collaboration"
+    ],
+    "summary": "Create Comment",
+    "operationId": "create_comment_api_v1_projects__project_id__comments_post",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CreateCommentRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/CommentResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "get": {
+    "tags": [
+     "collaboration"
+    ],
+    "summary": "List Comments",
+    "operationId": "list_comments_api_v1_projects__project_id__comments_get",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     },
+     {
+      "name": "target_type",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "$ref": "#/components/schemas/CommentTarget"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Target Type"
+      }
+     },
+     {
+      "name": "target_id",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string",
+         "format": "uuid"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Target Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/CommentResponse"
+         },
+         "title": "Response List Comments Api V1 Projects  Project Id  Comments Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/comments/{comment_id}/resolve": {
+   "post": {
+    "tags": [
+     "collaboration"
+    ],
+    "summary": "Resolve Comment",
+    "operationId": "resolve_comment_api_v1_comments__comment_id__resolve_post",
+    "parameters": [
+     {
+      "name": "comment_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Comment Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/CommentResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/projects/{project_id}/comments/summarize": {
+   "post": {
+    "tags": [
+     "collaboration"
+    ],
+    "summary": "Summarize Thread",
+    "description": "Summarize a comment thread and extract action items (FR-16.5).",
+    "operationId": "summarize_thread_api_v1_projects__project_id__comments_summarize_post",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     },
+     {
+      "name": "target_type",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "$ref": "#/components/schemas/CommentTarget"
+      }
+     },
+     {
+      "name": "target_id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Target Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ThreadSummaryResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
   }
  },
  "components": {
@@ -4406,6 +4687,114 @@
     "type": "object",
     "title": "ApproveRequest"
    },
+   "CommentResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "author_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Author Id"
+     },
+     "author_name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Author Name"
+     },
+     "target_type": {
+      "$ref": "#/components/schemas/CommentTarget"
+     },
+     "target_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Target Id"
+     },
+     "anchor": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Anchor"
+     },
+     "body_md": {
+      "type": "string",
+      "title": "Body Md"
+     },
+     "parent_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Parent Id"
+     },
+     "resolved_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Resolved At"
+     },
+     "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Created At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "author_id",
+     "target_type",
+     "target_id",
+     "anchor",
+     "body_md",
+     "parent_id",
+     "resolved_at",
+     "created_at"
+    ],
+    "title": "CommentResponse"
+   },
+   "CommentTarget": {
+    "type": "string",
+    "enum": [
+     "run",
+     "registry_version",
+     "dataset",
+     "code_file"
+    ],
+    "title": "CommentTarget"
+   },
    "CompareRequest": {
     "properties": {
      "run_ids": {
@@ -4619,6 +5008,55 @@
      "updated_at"
     ],
     "title": "ConversationResponse"
+   },
+   "CreateCommentRequest": {
+    "properties": {
+     "target_type": {
+      "$ref": "#/components/schemas/CommentTarget"
+     },
+     "target_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Target Id"
+     },
+     "body_md": {
+      "type": "string",
+      "maxLength": 10000,
+      "minLength": 1,
+      "title": "Body Md"
+     },
+     "anchor": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Anchor"
+     },
+     "parent_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Parent Id"
+     }
+    },
+    "type": "object",
+    "required": [
+     "target_type",
+     "target_id",
+     "body_md"
+    ],
+    "title": "CreateCommentRequest"
    },
    "CreateDatasetRequest": {
     "properties": {
@@ -6879,6 +7317,27 @@
      "templates"
     ],
     "title": "TemplatesResponse"
+   },
+   "ThreadSummaryResponse": {
+    "properties": {
+     "summary_md": {
+      "type": "string",
+      "title": "Summary Md"
+     },
+     "action_items": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Action Items"
+     }
+    },
+    "type": "object",
+    "required": [
+     "summary_md",
+     "action_items"
+    ],
+    "title": "ThreadSummaryResponse"
    },
    "TokenPairResponse": {
     "properties": {

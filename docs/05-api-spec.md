@@ -1,13 +1,13 @@
 # PyTorch Studio AI — API Specification
 
-| Field | Value |
-|---|---|
-| Document | REST + WebSocket API |
-| Version | 1.0 |
-| Base URL | `/api/v1` |
-| Auth | `Authorization: Bearer <JWT access token>` or `X-API-Key` |
+| Field           | Value                                                                                                     |
+|-----------------|-----------------------------------------------------------------------------------------------------------|
+| Document        | REST + WebSocket API                                                                                      |
+| Version         | 1.0                                                                                                       |
+| Base URL        | `/api/v1`                                                                                                 |
+| Auth            | `Authorization: Bearer <JWT access token>` or `X-API-Key`                                                 |
 | Source of truth | FastAPI OpenAPI schema (this doc defines the contract shape; generated schema wins on field-level detail) |
-| Related | [04-data-model.md](04-data-model.md), [06-ai-agent-spec.md](06-ai-agent-spec.md) |
+| Related         | [04-data-model.md](04-data-model.md), [06-ai-agent-spec.md](06-ai-agent-spec.md)                          |
 
 ---
 
@@ -171,29 +171,29 @@ Client → server frames:
 
 Server → client frames — all share the envelope `{ "channel": "...", "event": "...", "data": {...}, "ts": "..." }`.
 
-| Channel | Events (`event`) | `data` payload |
-|---|---|---|
-| `project:{id}` | `activity`, `entity.updated`, `presence`, `alert` | activity row; `{entity, id, patch?}` for TanStack cache sync; presence list |
-| `run:{id}` | `metrics`, `log`, `status`, `diagnosis` | `{step, split, values:{loss:…, acc:…}}` batched ≤1 Hz; log lines; status transitions |
-| `conv:{id}` | `message.start`, `message.delta`, `message.tool_use`, `message.done`, `plan.created`, `plan.step_update` | deltas carry `{text}`; tool_use carries `{tool, summary}`; plan events carry plan/step snapshots |
-| `endpoint:{id}` | `metrics`, `status`, `drift` | rolled-up serving metrics; health transitions |
+| Channel         | Events (`event`)                                                                                         | `data` payload                                                                                   |
+|-----------------|----------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------|
+| `project:{id}`  | `activity`, `entity.updated`, `presence`, `alert`                                                        | activity row; `{entity, id, patch?}` for TanStack cache sync; presence list                      |
+| `run:{id}`      | `metrics`, `log`, `status`, `diagnosis`                                                                  | `{step, split, values:{loss:…, acc:…}}` batched ≤1 Hz; log lines; status transitions             |
+| `conv:{id}`     | `message.start`, `message.delta`, `message.tool_use`, `message.done`, `plan.created`, `plan.step_update` | deltas carry `{text}`; tool_use carries `{tool, summary}`; plan events carry plan/step snapshots |
+| `endpoint:{id}` | `metrics`, `status`, `drift`                                                                             | rolled-up serving metrics; health transitions                                                    |
 
 Reconnect contract: client resubscribes, then backfills via REST (`after_step`, `after_seq`, `cursor`) — events are fire-and-forget, REST is the source of truth.
 
 ## 4. Error Codes (stable subset)
 
-| Code | HTTP | Meaning |
-|---|---|---|
-| `auth.invalid_credentials` | 401 | |
-| `auth.token_expired` | 401 | refresh flow |
-| `rbac.forbidden` | 403 | role insufficient |
-| `quota.exceeded` | 402 | storage / gpu_hours / ai_tokens; details name the quota |
-| `resource.not_found` | 404 | |
-| `resource.conflict` | 409 | version conflicts, duplicate names |
-| `validation.failed` | 422 | Pydantic detail passthrough |
-| `plan.not_approved` | 409 | execution attempted on unapproved plan |
-| `run.not_pausable` | 409 | invalid state transition |
-| `sandbox.failed` | 502 | sandbox infrastructure error (vs. user code error, reported in run.failure) |
-| `ai.overloaded` | 503 | upstream AI provider throttling; retryable |
-| `rate.limited` | 429 | with `Retry-After` |
+| Code                       | HTTP| Meaning                                                                     |
+|----------------------------|-----|-----------------------------------------------------------------------------|
+| `auth.invalid_credentials` | 401 |                                                                             |
+| `auth.token_expired`       | 401 | refresh flow                                                                |
+| `rbac.forbidden`           | 403 | role insufficient                                                           |
+| `quota.exceeded`           | 402 | storage / gpu_hours / ai_tokens; details name the quota                     |
+| `resource.not_found`       | 404 |                                                                             |
+| `resource.conflict`        | 409 | version conflicts, duplicate names                                          |
+| `validation.failed`        | 422 | Pydantic detail passthrough                                                 |
+| `plan.not_approved`        | 409 | execution attempted on unapproved plan                                      |
+| `run.not_pausable`         | 409 | invalid state transition                                                    |
+| `sandbox.failed`           | 502 | sandbox infrastructure error (vs. user code error, reported in run.failure) |
+| `ai.overloaded`            | 503 | upstream AI provider throttling; retryable                                  |
+| `rate.limited`             | 429 | with `Retry-After`                                                          |
 ```

@@ -105,6 +105,35 @@ async def test_hpo_summary_with_stubbed_llm(
         assert "converged fastest" in study["summary_md"]
 
 
+async def test_list_studies_scoped_to_project(client: httpx.AsyncClient) -> None:
+    async with client:
+        user = await make_user(client, "lister")
+        outsider = await make_user(client, "peeker")
+        pid = await make_project(client, user)
+        dsv = await _dataset(client, user, pid)
+
+        r = await client.post(
+            f"/api/v1/projects/{pid}/hpo-studies",
+            json={"name": "sweep-a", "dataset_version_id": dsv, "max_trials": 2},
+            headers=user["headers"],
+        )
+        assert r.status_code == 201, r.text
+
+        r = await client.get(
+            f"/api/v1/projects/{pid}/hpo-studies", headers=user["headers"]
+        )
+        assert r.status_code == 200
+        studies = r.json()
+        assert len(studies) == 1
+        assert studies[0]["name"] == "sweep-a"
+
+        # Outsider cannot list — project existence is not leaked.
+        r = await client.get(
+            f"/api/v1/projects/{pid}/hpo-studies", headers=outsider["headers"]
+        )
+        assert r.status_code == 404
+
+
 async def test_hpo_requires_ready_dataset(client: httpx.AsyncClient) -> None:
     import uuid
 

@@ -1136,7 +1136,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** List Studies */
+        get: operations["list_studies_api_v1_projects__project_id__hpo_studies_get"];
         put?: never;
         /** Create Study */
         post: operations["create_study_api_v1_projects__project_id__hpo_studies_post"];
@@ -1318,6 +1319,61 @@ export interface paths {
         patch: operations["edit_step_api_v1_plans__plan_id__steps__step_id__patch"];
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/comments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Comments */
+        get: operations["list_comments_api_v1_projects__project_id__comments_get"];
+        put?: never;
+        /** Create Comment */
+        post: operations["create_comment_api_v1_projects__project_id__comments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/comments/{comment_id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resolve Comment */
+        post: operations["resolve_comment_api_v1_comments__comment_id__resolve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/comments/summarize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Summarize Thread
+         * @description Summarize a comment thread and extract action items (FR-16.5).
+         */
+        post: operations["summarize_thread_api_v1_projects__project_id__comments_summarize_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1421,6 +1477,44 @@ export interface components {
             /** Step Ids */
             step_ids?: string[] | null;
         };
+        /** CommentResponse */
+        CommentResponse: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Author Id */
+            author_id: string | null;
+            /** Author Name */
+            author_name?: string | null;
+            target_type: components["schemas"]["CommentTarget"];
+            /**
+             * Target Id
+             * Format: uuid
+             */
+            target_id: string;
+            /** Anchor */
+            anchor: {
+                [key: string]: unknown;
+            } | null;
+            /** Body Md */
+            body_md: string;
+            /** Parent Id */
+            parent_id: string | null;
+            /** Resolved At */
+            resolved_at: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+        };
+        /**
+         * CommentTarget
+         * @enum {string}
+         */
+        CommentTarget: "run" | "registry_version" | "dataset" | "code_file";
         /** CompareRequest */
         CompareRequest: {
             /** Run Ids */
@@ -1514,6 +1608,23 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+        };
+        /** CreateCommentRequest */
+        CreateCommentRequest: {
+            target_type: components["schemas"]["CommentTarget"];
+            /**
+             * Target Id
+             * Format: uuid
+             */
+            target_id: string;
+            /** Body Md */
+            body_md: string;
+            /** Anchor */
+            anchor?: {
+                [key: string]: unknown;
+            } | null;
+            /** Parent Id */
+            parent_id?: string | null;
         };
         /** CreateDatasetRequest */
         CreateDatasetRequest: {
@@ -2478,6 +2589,13 @@ export interface components {
         TemplatesResponse: {
             /** Templates */
             templates: string[];
+        };
+        /** ThreadSummaryResponse */
+        ThreadSummaryResponse: {
+            /** Summary Md */
+            summary_md: string;
+            /** Action Items */
+            action_items: string[];
         };
         /** TokenPairResponse */
         TokenPairResponse: {
@@ -5093,6 +5211,37 @@ export interface operations {
             };
         };
     };
+    list_studies_api_v1_projects__project_id__hpo_studies_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudyResponse"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     create_study_api_v1_projects__project_id__hpo_studies_post: {
         parameters: {
             query?: never;
@@ -5500,6 +5649,140 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StepResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_comments_api_v1_projects__project_id__comments_get: {
+        parameters: {
+            query?: {
+                target_type?: components["schemas"]["CommentTarget"] | null;
+                target_id?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommentResponse"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_comment_api_v1_projects__project_id__comments_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateCommentRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommentResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resolve_comment_api_v1_comments__comment_id__resolve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                comment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommentResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    summarize_thread_api_v1_projects__project_id__comments_summarize_post: {
+        parameters: {
+            query: {
+                target_type: components["schemas"]["CommentTarget"];
+                target_id: string;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadSummaryResponse"];
                 };
             };
             /** @description Validation Error */
