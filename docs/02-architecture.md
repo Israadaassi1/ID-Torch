@@ -72,20 +72,20 @@ Key decisions:
 ### 2.2 Core API (apps/api)
 FastAPI modular monolith. Internal modules (Python packages with enforced import boundaries):
 
-| Module | Owns |
-|---|---|
-| `auth` | users, sessions, OAuth, API keys, RBAC |
-| `projects` | projects, members, activity feed, comments |
+| Module     | Owns                                                |
+|------------|-----------------------------------------------------|
+| `auth`     | users, sessions, OAuth, API keys, RBAC              |
+| `projects` | projects, members, activity feed, comments          |
 | `datasets` | upload sessions, versions, splits, analysis results |
-| `models` | model IR, code files, codegen requests, templates |
-| `runs` | training runs, metrics ingest, logs, HPO studies |
-| `registry` | registered models, versions, stages |
-| `deploy` | endpoints, builds, rollouts, endpoint keys |
-| `monitor` | endpoint metrics, drift reports, alerts |
-| `docsgen` | generated documents, pins |
-| `agent` | conversations, plans, tool registry, Claude client |
-| `jobs` | Celery task definitions + dispatch, job records |
-| `events` | domain event bus → Redis pub/sub → realtime gateway |
+| `models`   | model IR, code files, codegen requests, templates   |
+| `runs`     | training runs, metrics ingest, logs, HPO studies    |
+| `registry` | registered models, versions, stages                 |
+| `deploy`   | endpoints, builds, rollouts, endpoint keys          |
+| `monitor`  | endpoint metrics, drift reports, alerts             |
+| `docsgen`  | generated documents, pins                           |
+| `agent`    | conversations, plans, tool registry, Claude client  |
+| `jobs`     | Celery task definitions + dispatch, job records     |
+| `events`   | domain event bus → Redis pub/sub → realtime gateway |
 
 Rule: modules communicate through service interfaces and **domain events**, never by reaching into each other's tables.
 

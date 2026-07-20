@@ -31,6 +31,12 @@ from studio_api.models.deploy import (
     EndpointKey,
 )
 from studio_api.models.docs import DocKind, Document
+from studio_api.models.hpo import (
+    HpoStudy,
+    HpoTrial,
+    StudyStatus,
+    TrialState,
+)
 from studio_api.models.job import Job, JobStatus
 from studio_api.models.mlmodel import MlModel, ModelTask, ModelVersion, VersionAuthor
 from studio_api.models.monitor import (
@@ -85,6 +91,10 @@ __all__ = [
     "EndpointKey",
     "DocKind",
     "Document",
+    "HpoStudy",
+    "HpoTrial",
+    "StudyStatus",
+    "TrialState",
     "Invitation",
     "Job",
     "JobStatus",
