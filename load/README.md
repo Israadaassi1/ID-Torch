@@ -35,8 +35,30 @@ The run fails (non-zero exit) if any threshold is breached, so it can gate a
 release pipeline. `setup()` provisions one user + project; every virtual user
 reuses that token and hits weighted CRUD reads plus the activity feed.
 
+## WebSocket capacity (`k6/ws-fanout.js`)
+
+Validates the NFR-2 gateway scale claim: **200 concurrent telemetry streams per
+API node with < 2 s latency**. Each VU opens one socket, subscribes to a project
+channel, and measures ping/pong round-trip latency while `STREAMS` sockets are
+held concurrently.
+
+| Metric | Budget |
+|---|---|
+| `ws_ping_rtt` p95 | < 2 s |
+| `ws_errors` | 0 |
+| handshake success | > 99% |
+
+```bash
+# Smoke (local, 25 streams)
+k6 run -e BASE_URL=http://localhost:8000 load/k6/ws-fanout.js
+# Full NFR-2 gate (reference host, 200 streams)
+k6 run -e BASE_URL=https://staging.example.com -e STREAMS=200 -e DURATION=2m load/k6/ws-fanout.js
+```
+
+Because every VU subscribes to the same channel, this also fans one channel out
+to `STREAMS` subscribers through Redis pub/sub.
+
 ## Still to author (operational, run outside this repo's CI)
 
-- **WS fanout** (NFR-2): 200 concurrent telemetry streams per gateway node with
-  < 2 s latency — needs a k6 `ws` scenario or a dedicated harness.
-- **Metrics ingestion**: 100 concurrent runs × 1 Hz batches without DB lag.
+- **Metrics ingestion**: 100 concurrent runs × 1 Hz batches without DB lag —
+  needs a scenario that drives the training-telemetry ingest path.
