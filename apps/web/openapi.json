@@ -3337,6 +3337,192 @@
     }
    }
   },
+  "/api/v1/projects/{project_id}/documents/generate": {
+   "post": {
+    "tags": [
+     "docs"
+    ],
+    "summary": "Generate Document",
+    "operationId": "generate_document_api_v1_projects__project_id__documents_generate_post",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/GenerateDocRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DocumentResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/projects/{project_id}/documents": {
+   "get": {
+    "tags": [
+     "docs"
+    ],
+    "summary": "List Documents",
+    "operationId": "list_documents_api_v1_projects__project_id__documents_get",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/DocumentSummary"
+         },
+         "title": "Response List Documents Api V1 Projects  Project Id  Documents Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/documents/{document_id}": {
+   "get": {
+    "tags": [
+     "docs"
+    ],
+    "summary": "Get Document",
+    "operationId": "get_document_api_v1_documents__document_id__get",
+    "parameters": [
+     {
+      "name": "document_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Document Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DocumentResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/layer-explainers/{layer_type}": {
+   "get": {
+    "tags": [
+     "docs"
+    ],
+    "summary": "Get Layer Explainer",
+    "operationId": "get_layer_explainer_api_v1_layer_explainers__layer_type__get",
+    "parameters": [
+     {
+      "name": "layer_type",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9_]{1,40}$",
+       "title": "Layer Type"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LayerExplainerResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/projects/{project_id}/conversations": {
    "post": {
     "tags": [
@@ -4655,6 +4841,102 @@
     ],
     "title": "DiagnosisResponse"
    },
+   "DocKind": {
+    "type": "string",
+    "enum": [
+     "readme",
+     "model_card",
+     "experiment_report",
+     "deploy_guide"
+    ],
+    "title": "DocKind"
+   },
+   "DocumentResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "kind": {
+      "$ref": "#/components/schemas/DocKind"
+     },
+     "target_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Target Id"
+     },
+     "title": {
+      "type": "string",
+      "title": "Title"
+     },
+     "content_md": {
+      "type": "string",
+      "title": "Content Md"
+     },
+     "version": {
+      "type": "integer",
+      "title": "Version"
+     },
+     "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Created At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "kind",
+     "target_id",
+     "title",
+     "content_md",
+     "version",
+     "created_at"
+    ],
+    "title": "DocumentResponse"
+   },
+   "DocumentSummary": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "kind": {
+      "$ref": "#/components/schemas/DocKind"
+     },
+     "title": {
+      "type": "string",
+      "title": "Title"
+     },
+     "version": {
+      "type": "integer",
+      "title": "Version"
+     },
+     "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Created At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "kind",
+     "title",
+     "version",
+     "created_at"
+    ],
+    "title": "DocumentSummary"
+   },
    "DriftReportResponse": {
     "properties": {
      "id": {
@@ -4767,6 +5049,30 @@
      "files"
     ],
     "title": "FilesResponse"
+   },
+   "GenerateDocRequest": {
+    "properties": {
+     "kind": {
+      "$ref": "#/components/schemas/DocKind"
+     },
+     "target_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Target Id"
+     }
+    },
+    "type": "object",
+    "required": [
+     "kind"
+    ],
+    "title": "GenerateDocRequest"
    },
    "HTTPValidationError": {
     "properties": {
@@ -4969,6 +5275,72 @@
      "key"
     ],
     "title": "KeyResponse"
+   },
+   "LayerExplainerResponse": {
+    "properties": {
+     "layer_type": {
+      "type": "string",
+      "title": "Layer Type"
+     },
+     "purpose": {
+      "type": "string",
+      "title": "Purpose"
+     },
+     "operation": {
+      "type": "string",
+      "title": "Operation"
+     },
+     "operation_latex": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Operation Latex"
+     },
+     "computational_cost": {
+      "type": "string",
+      "title": "Computational Cost"
+     },
+     "alternatives": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Alternatives"
+     },
+     "best_practices": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Best Practices"
+     },
+     "docs_url": {
+      "type": "string",
+      "title": "Docs Url"
+     },
+     "source": {
+      "type": "string",
+      "title": "Source"
+     }
+    },
+    "type": "object",
+    "required": [
+     "layer_type",
+     "purpose",
+     "operation",
+     "operation_latex",
+     "computational_cost",
+     "alternatives",
+     "best_practices",
+     "docs_url",
+     "source"
+    ],
+    "title": "LayerExplainerResponse"
    },
    "LoginRequest": {
     "properties": {
