@@ -39,6 +39,7 @@ export default function DeployPage() {
         void queryClient.invalidateQueries({ queryKey: ["registry", projectId] });
         void queryClient.invalidateQueries({ queryKey: ["deployments", projectId] });
         void queryClient.invalidateQueries({ queryKey: ["registry-versions"] });
+        void queryClient.invalidateQueries({ queryKey: ["alerts", projectId] });
       }
     });
   }, [projectId, queryClient]);
@@ -51,9 +52,63 @@ export default function DeployPage() {
           Register trained models, promote versions, and serve them behind an API.
         </p>
       </div>
+      <AlertsSection projectId={projectId} />
       <RegistrySection projectId={projectId} />
       <DeploymentsSection projectId={projectId} />
     </div>
+  );
+}
+
+function AlertsSection({ projectId }: { projectId: string }) {
+  const queryClient = useQueryClient();
+  const alerts = useQuery({
+    queryKey: ["alerts", projectId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}/alerts", {
+        params: { path: { project_id: projectId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const ack = useMutation({
+    mutationFn: async (id: string) => {
+      const { error } = await api.POST("/api/v1/alerts/{alert_id}/ack", {
+        params: { path: { alert_id: id } },
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["alerts", projectId] }),
+  });
+
+  if (!alerts.data?.length) return null;
+
+  return (
+    <section>
+      <h2 className="mb-3 text-sm font-medium text-warning">Alerts</h2>
+      <div className="flex flex-col gap-2">
+        {alerts.data.map((a) => (
+          <Card key={a.id} className="border-warning/30 p-3">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-sm font-medium text-fg">{a.title}</p>
+                <p className="text-xs text-fg-secondary">{a.body_md}</p>
+                {a.ai_recommendation_md && (
+                  <p className="mt-1 text-xs text-accent">💡 {a.ai_recommendation_md}</p>
+                )}
+              </div>
+              <button
+                className="shrink-0 rounded px-2 py-0.5 text-xs text-fg-secondary hover:bg-white/5"
+                onClick={() => ack.mutate(a.id)}
+              >
+                Dismiss
+              </button>
+            </div>
+          </Card>
+        ))}
+      </div>
+    </section>
   );
 }
 
@@ -346,6 +401,29 @@ function DeploymentCard({
     onSuccess: (data) => setKey(data.key),
   });
 
+  const metrics = useQuery({
+    queryKey: ["endpoint-metrics", deployment.id],
+    enabled: deployment.status === "healthy",
+    refetchInterval: 5000,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/deployments/{deployment_id}/metrics", {
+        params: { path: { deployment_id: deployment.id } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const driftCheck = useMutation({
+    mutationFn: async () => {
+      const { error } = await api.POST(
+        "/api/v1/deployments/{deployment_id}/drift-check",
+        { params: { path: { deployment_id: deployment.id } } },
+      );
+      if (error) throw error;
+    },
+  });
+
   return (
     <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}>
       <Card className="p-4">
@@ -376,14 +454,23 @@ function DeploymentCard({
             New key
           </button>
           {deployment.status === "healthy" && (
-            <button
-              className="rounded px-2 py-0.5 text-xs text-accent hover:bg-white/5"
-              onClick={() => setTryOut((v) => !v)}
-            >
-              Try it
-            </button>
+            <>
+              <button
+                className="rounded px-2 py-0.5 text-xs text-accent hover:bg-white/5"
+                onClick={() => setTryOut((v) => !v)}
+              >
+                Try it
+              </button>
+              <button
+                className="rounded px-2 py-0.5 text-xs text-fg-secondary hover:bg-white/5"
+                onClick={() => driftCheck.mutate()}
+              >
+                Check drift
+              </button>
+            </>
           )}
         </div>
+        {metrics.data && <MetricsRow metrics={metrics.data as Record<string, number>} />}
         {key && (
           <p className="mt-2 break-all rounded bg-elevated px-2 py-1 font-mono text-[11px] text-warning">
             {key}
@@ -393,6 +480,20 @@ function DeploymentCard({
         {tryOut && <TryEndpoint slug={deployment.slug} apiKey={key} />}
       </Card>
     </motion.div>
+  );
+}
+
+function MetricsRow({ metrics }: { metrics: Record<string, number> }) {
+  if ((metrics.total_predictions ?? 0) === 0) return null;
+  return (
+    <div className="mt-2 flex flex-wrap gap-3 text-[11px] text-fg-muted">
+      <span>{metrics.total_predictions} preds</span>
+      <span>p50 {metrics.p50_ms}ms</span>
+      <span>p95 {metrics.p95_ms}ms</span>
+      {(metrics.errors_window ?? 0) > 0 && (
+        <span className="text-danger">{metrics.errors_window} err</span>
+      )}
+    </div>
   );
 }
 

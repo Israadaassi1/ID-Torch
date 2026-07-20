@@ -33,5 +33,6 @@ celery_app.conf.update(
         "studio_api.datasets",
         "studio_api.training",
         "studio_api.deploy",
+        "studio_api.monitor",
     ),
 )

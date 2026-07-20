@@ -32,6 +32,14 @@ from studio_api.models.deploy import (
 )
 from studio_api.models.job import Job, JobStatus
 from studio_api.models.mlmodel import MlModel, ModelTask, ModelVersion, VersionAuthor
+from studio_api.models.monitor import (
+    Alert,
+    AlertSeverity,
+    DriftReport,
+    DriftSeverity,
+    EndpointMetricRollup,
+    PredictionLog,
+)
 from studio_api.models.project import Invitation, Project, ProjectMember, Role
 from studio_api.models.registry import RegistryModel, RegistryVersion, Stage
 from studio_api.models.run import (
@@ -77,6 +85,12 @@ __all__ = [
     "Invitation",
     "Job",
     "JobStatus",
+    "Alert",
+    "AlertSeverity",
+    "DriftReport",
+    "DriftSeverity",
+    "EndpointMetricRollup",
+    "PredictionLog",
     "MlModel",
     "Modality",
     "ModelTask",
