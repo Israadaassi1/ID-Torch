@@ -35,5 +35,6 @@ celery_app.conf.update(
         "studio_api.deploy",
         "studio_api.monitor",
         "studio_api.hpo",
+        "studio_api.explain",
     ),
 )

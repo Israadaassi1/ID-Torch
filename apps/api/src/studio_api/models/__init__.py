@@ -31,6 +31,7 @@ from studio_api.models.deploy import (
     EndpointKey,
 )
 from studio_api.models.docs import DocKind, Document
+from studio_api.models.explain import Explanation, ExplanationStatus
 from studio_api.models.hpo import (
     HpoStudy,
     HpoTrial,
@@ -91,6 +92,8 @@ __all__ = [
     "EndpointKey",
     "DocKind",
     "Document",
+    "Explanation",
+    "ExplanationStatus",
     "HpoStudy",
     "HpoTrial",
     "StudyStatus",
