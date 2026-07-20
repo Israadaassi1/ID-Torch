@@ -24,6 +24,8 @@ dependencies = [
     "anthropic>=0.116.0",
     "studio-ir",
     "torch>=2.13.0",
+    "optuna>=4.9.0",
+    "scikit-learn>=1.9.0",
 ]
 
 [tool.uv.sources]
@@ -65,7 +67,7 @@ packages = ["studio_api"]
 
 [[tool.mypy.overrides]]
 # Celery ships no type stubs; keep its blast radius to the two files that use it.
-module = ["celery", "celery.*"]
+module = ["celery", "celery.*", "sklearn.*", "optuna.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

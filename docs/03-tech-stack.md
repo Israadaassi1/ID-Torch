@@ -81,18 +81,18 @@ Reference pricing (planning input): Opus 4.8 $5/$25 per MTok in/out; Haiku 4.5 $
 
 ## 5. Data & Infrastructure
 
-| Concern | Choice | Version | Notes |
-|---|---|---|---|
-| Primary DB | **PostgreSQL** | 16 | `run_metrics` partitioned by run created-month |
-| Cache / queues / pub-sub | **Redis** | 7.x | Celery broker + result backend, WS fanout, rate limits |
-| Object storage | **MinIO** (S3 API) | latest | Datasets, checkpoints, artifacts, prediction logs; swap for real S3 in cloud |
-| Containers | Docker + Compose (dev), image builds via BuildKit/kaniko | latest | |
-| Sandbox hardening | gVisor `runsc` where host allows; strict Docker flags otherwise | — | See [08-security.md](08-security.md) |
-| Reverse proxy | nginx | latest | TLS, routing, serving-plane routes |
-| Metrics/monitoring | Prometheus + Grafana | latest | |
-| Tracing | OpenTelemetry → Tempo/Jaeger | latest | |
-| Errors | Sentry (frontend + backend) | latest | |
-| Email | SMTP abstraction (dev: Mailpit; prod: SES/Resend) | — | |
+| Concern                  | Choice                                                          | Version| Notes                                                                        |
+|--------------------------|-----------------------------------------------------------------|--------|------------------------------------------------------------------------------|
+| Primary DB               | **PostgreSQL**                                                  | 16     | `run_metrics` partitioned by run created-month                               |
+| Cache / queues / pub-sub | **Redis**                                                       | 7.x    | Celery broker + result backend, WS fanout, rate limits                       |
+| Object storage           | **MinIO** (S3 API)                                              | latest | Datasets, checkpoints, artifacts, prediction logs; swap for real S3 in cloud |
+| Containers               | Docker + Compose (dev), image builds via BuildKit/kaniko        | latest |                                                                              |
+| Sandbox hardening        | gVisor `runsc` where host allows; strict Docker flags otherwise | —      | See [08-security.md](08-security.md)                                         |
+| Reverse proxy            | nginx                                                           | latest | TLS, routing, serving-plane routes                                           |
+| Metrics/monitoring       | Prometheus + Grafana                                            | latest |                                                                              |
+| Tracing                  | OpenTelemetry → Tempo/Jaeger                                    | latest |                                                                              |
+| Errors                   | Sentry (frontend + backend)                                     | latest |                                                                              |
+| Email                    | SMTP abstraction (dev: Mailpit; prod: SES/Resend)               | —      |                                                                              |
 
 ## 6. Repository & Tooling
 
