@@ -22,6 +22,14 @@ from studio_api.models.dataset import (
     UploadStatus,
     VersionStatus,
 )
+from studio_api.models.deploy import (
+    BuildStatus,
+    Deployment,
+    DeploymentBuild,
+    DeployStatus,
+    DeployTarget,
+    EndpointKey,
+)
 from studio_api.models.job import Job, JobStatus
 from studio_api.models.mlmodel import MlModel, ModelTask, ModelVersion, VersionAuthor
 from studio_api.models.project import Invitation, Project, ProjectMember, Role
@@ -60,6 +68,12 @@ __all__ = [
     "DatasetAnalysis",
     "DatasetSource",
     "DatasetVersion",
+    "BuildStatus",
+    "Deployment",
+    "DeploymentBuild",
+    "DeployStatus",
+    "DeployTarget",
+    "EndpointKey",
     "Invitation",
     "Job",
     "JobStatus",

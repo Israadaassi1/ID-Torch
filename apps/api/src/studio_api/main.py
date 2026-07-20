@@ -11,6 +11,8 @@ from studio_api.api.health import router as health_router
 from studio_api.auth.router import auth_router, me_router
 from studio_api.datasets.router import router as datasets_router
 from studio_api.db import dispose_engine
+from studio_api.deploy.router import router as deploy_router
+from studio_api.deploy.router import serving as serving_router
 from studio_api.errors import register_error_handlers
 from studio_api.events.router import router as activity_router
 from studio_api.experiments.router import router as experiments_router
@@ -82,6 +84,8 @@ def create_app() -> FastAPI:
     app.include_router(runs_router, prefix="/api/v1")
     app.include_router(experiments_router, prefix="/api/v1")
     app.include_router(registry_router, prefix="/api/v1")
+    app.include_router(deploy_router, prefix="/api/v1")
+    app.include_router(serving_router, prefix="/api/v1")
     app.include_router(agent_router, prefix="/api/v1")
     return app
 

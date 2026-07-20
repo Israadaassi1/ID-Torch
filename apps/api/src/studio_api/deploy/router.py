@@ -1,0 +1,217 @@
+"""Deployment endpoints (FR-13). Two groups:
+  /projects/... and /deployments/...  — control plane (JWT + RBAC)
+  /endpoints/{slug}/...               — serving plane (endpoint-key auth)
+"""
+
+import uuid
+from datetime import datetime
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Header, status
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from studio_api.auth.deps import CurrentUser
+from studio_api.db import get_session
+from studio_api.deploy import inference
+from studio_api.deploy import service as deploy_service
+from studio_api.errors import ApiError
+from studio_api.models import (
+    Deployment,
+    DeploymentBuild,
+    DeployStatus,
+    ProjectMember,
+    RegistryModel,
+    RegistryVersion,
+    Role,
+)
+from studio_api.models.project import ROLE_ORDER
+from studio_api.projects.deps import ProjectCtx, require_project_role
+
+router = APIRouter(tags=["deployments"])
+serving = APIRouter(tags=["serving"])
+
+Session = Annotated[AsyncSession, Depends(get_session)]
+ProjectViewer = Annotated[ProjectCtx, Depends(require_project_role(Role.viewer))]
+ProjectEditor = Annotated[ProjectCtx, Depends(require_project_role(Role.editor))]
+
+
+class CreateDeploymentRequest(BaseModel):
+    registry_version_id: uuid.UUID
+    name: str = Field(min_length=1, max_length=80)
+
+
+class RedeployRequest(BaseModel):
+    registry_version_id: uuid.UUID
+
+
+class DeploymentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    project_id: uuid.UUID
+    registry_version_id: uuid.UUID
+    slug: str
+    status: DeployStatus
+    active_build_id: uuid.UUID | None
+    previous_build_id: uuid.UUID | None
+    created_at: datetime
+
+
+class CreateKeyRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class KeyResponse(BaseModel):
+    id: uuid.UUID
+    name: str
+    key: str  # returned once at creation
+
+
+class PredictRequest(BaseModel):
+    inputs: list[list[float]] | list[float]
+
+
+async def _resolve_deployment(
+    session: AsyncSession, deployment_id: uuid.UUID, user_id: uuid.UUID, min_role: Role
+) -> Deployment:
+    deployment = await session.get(Deployment, deployment_id)
+    if deployment is None:
+        raise ApiError("resource.not_found", "Deployment not found.", 404)
+    member = await session.get(ProjectMember, (deployment.project_id, user_id))
+    if member is None:
+        raise ApiError("resource.not_found", "Deployment not found.", 404)
+    if ROLE_ORDER[Role(member.role)] < ROLE_ORDER[min_role]:
+        raise ApiError(
+            "rbac.forbidden", f"This action requires the '{min_role.value}' role or higher.", 403
+        )
+    return deployment
+
+
+async def _registry_version_in_project(
+    session: AsyncSession, version_id: uuid.UUID, project_id: uuid.UUID
+) -> RegistryVersion:
+    version = await session.get(RegistryVersion, version_id)
+    if version is None:
+        raise ApiError("resource.not_found", "Registry version not found.", 404)
+    model = await session.get(RegistryModel, version.registry_model_id)
+    if model is None or model.project_id != project_id:
+        raise ApiError("resource.not_found", "Registry version not found.", 404)
+    return version
+
+
+@router.post("/projects/{project_id}/deployments", status_code=status.HTTP_201_CREATED)
+async def create_deployment(
+    body: CreateDeploymentRequest, ctx: ProjectEditor
+) -> DeploymentResponse:
+    version = await _registry_version_in_project(
+        ctx.session, body.registry_version_id, ctx.project.id
+    )
+    deployment = await deploy_service.create_deployment(
+        ctx.session, ctx.project.id, ctx.user_id, version, body.name
+    )
+    return DeploymentResponse.model_validate(deployment)
+
+
+@router.get("/projects/{project_id}/deployments")
+async def list_deployments(ctx: ProjectViewer) -> list[DeploymentResponse]:
+    rows = await ctx.session.scalars(
+        select(Deployment)
+        .where(Deployment.project_id == ctx.project.id)
+        .order_by(Deployment.created_at.desc())
+    )
+    return [DeploymentResponse.model_validate(d) for d in rows.all()]
+
+
+@router.get("/deployments/{deployment_id}")
+async def get_deployment(
+    deployment_id: uuid.UUID, user: CurrentUser, session: Session
+) -> DeploymentResponse:
+    deployment = await _resolve_deployment(session, deployment_id, user.id, Role.viewer)
+    return DeploymentResponse.model_validate(deployment)
+
+
+@router.post("/deployments/{deployment_id}/redeploy")
+async def redeploy(
+    deployment_id: uuid.UUID, body: RedeployRequest, user: CurrentUser, session: Session
+) -> DeploymentResponse:
+    deployment = await _resolve_deployment(session, deployment_id, user.id, Role.editor)
+    version = await _registry_version_in_project(
+        session, body.registry_version_id, deployment.project_id
+    )
+    await deploy_service.redeploy(session, deployment, version, user.id)
+    await session.refresh(deployment)  # pick up eager-build cutover
+    return DeploymentResponse.model_validate(deployment)
+
+
+@router.post("/deployments/{deployment_id}/rollback")
+async def rollback(
+    deployment_id: uuid.UUID, user: CurrentUser, session: Session
+) -> DeploymentResponse:
+    deployment = await _resolve_deployment(session, deployment_id, user.id, Role.editor)
+    updated = await deploy_service.rollback(session, deployment, user.id)
+    return DeploymentResponse.model_validate(updated)
+
+
+@router.post("/deployments/{deployment_id}/stop")
+async def stop_deployment(
+    deployment_id: uuid.UUID, user: CurrentUser, session: Session
+) -> DeploymentResponse:
+    deployment = await _resolve_deployment(session, deployment_id, user.id, Role.editor)
+    updated = await deploy_service.stop(session, deployment)
+    return DeploymentResponse.model_validate(updated)
+
+
+@router.post("/deployments/{deployment_id}/keys", status_code=status.HTTP_201_CREATED)
+async def create_key(
+    deployment_id: uuid.UUID, body: CreateKeyRequest, user: CurrentUser, session: Session
+) -> KeyResponse:
+    deployment = await _resolve_deployment(session, deployment_id, user.id, Role.editor)
+    key, plain = await deploy_service.create_endpoint_key(session, deployment, body.name)
+    return KeyResponse(id=key.id, name=key.name, key=plain)
+
+
+# --- Serving plane (endpoint-key auth, not JWT) ------------------------------
+
+
+async def _load_active(session: AsyncSession, slug: str) -> tuple[Deployment, DeploymentBuild]:
+    deployment = await session.scalar(select(Deployment).where(Deployment.slug == slug))
+    if deployment is None:
+        raise ApiError("resource.not_found", "Endpoint not found.", 404)
+    if deployment.status != DeployStatus.healthy or deployment.active_build_id is None:
+        raise ApiError("resource.conflict", f"Endpoint is {deployment.status.value}.", 503)
+    build = await session.get(DeploymentBuild, deployment.active_build_id)
+    if build is None or not build.torchscript_key:
+        raise ApiError("resource.conflict", "Endpoint has no serving artifact.", 503)
+    return deployment, build
+
+
+@serving.get("/endpoints/{slug}/health")
+async def endpoint_health(slug: str, session: Session) -> dict[str, str]:
+    deployment = await session.scalar(select(Deployment).where(Deployment.slug == slug))
+    if deployment is None:
+        raise ApiError("resource.not_found", "Endpoint not found.", 404)
+    return {"status": deployment.status.value}
+
+
+@serving.get("/endpoints/{slug}/metadata")
+async def endpoint_metadata(slug: str, session: Session) -> dict[str, Any]:
+    _deployment, build = await _load_active(session, slug)
+    return {"slug": slug, "signature": build.signature, "runtime": "torchscript"}
+
+
+@serving.post("/endpoints/{slug}/predict")
+async def endpoint_predict(
+    slug: str,
+    body: PredictRequest,
+    session: Session,
+    x_endpoint_key: Annotated[str | None, Header()] = None,
+) -> dict[str, Any]:
+    deployment, build = await _load_active(session, slug)
+    if x_endpoint_key is None or not await deploy_service.authenticate_endpoint(
+        session, deployment.id, x_endpoint_key
+    ):
+        raise ApiError("auth.invalid_credentials", "A valid X-Endpoint-Key is required.", 401)
+    assert build.torchscript_key is not None
+    return await inference.predict(build.id, build.torchscript_key, body.inputs)

@@ -2615,6 +2615,499 @@
     }
    }
   },
+  "/api/v1/projects/{project_id}/deployments": {
+   "post": {
+    "tags": [
+     "deployments"
+    ],
+    "summary": "Create Deployment",
+    "operationId": "create_deployment_api_v1_projects__project_id__deployments_post",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CreateDeploymentRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DeploymentResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "get": {
+    "tags": [
+     "deployments"
+    ],
+    "summary": "List Deployments",
+    "operationId": "list_deployments_api_v1_projects__project_id__deployments_get",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/DeploymentResponse"
+         },
+         "title": "Response List Deployments Api V1 Projects  Project Id  Deployments Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/deployments/{deployment_id}": {
+   "get": {
+    "tags": [
+     "deployments"
+    ],
+    "summary": "Get Deployment",
+    "operationId": "get_deployment_api_v1_deployments__deployment_id__get",
+    "parameters": [
+     {
+      "name": "deployment_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Deployment Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DeploymentResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/deployments/{deployment_id}/redeploy": {
+   "post": {
+    "tags": [
+     "deployments"
+    ],
+    "summary": "Redeploy",
+    "operationId": "redeploy_api_v1_deployments__deployment_id__redeploy_post",
+    "parameters": [
+     {
+      "name": "deployment_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Deployment Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/RedeployRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DeploymentResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/deployments/{deployment_id}/rollback": {
+   "post": {
+    "tags": [
+     "deployments"
+    ],
+    "summary": "Rollback",
+    "operationId": "rollback_api_v1_deployments__deployment_id__rollback_post",
+    "parameters": [
+     {
+      "name": "deployment_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Deployment Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DeploymentResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/deployments/{deployment_id}/stop": {
+   "post": {
+    "tags": [
+     "deployments"
+    ],
+    "summary": "Stop Deployment",
+    "operationId": "stop_deployment_api_v1_deployments__deployment_id__stop_post",
+    "parameters": [
+     {
+      "name": "deployment_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Deployment Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DeploymentResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/deployments/{deployment_id}/keys": {
+   "post": {
+    "tags": [
+     "deployments"
+    ],
+    "summary": "Create Key",
+    "operationId": "create_key_api_v1_deployments__deployment_id__keys_post",
+    "parameters": [
+     {
+      "name": "deployment_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Deployment Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CreateKeyRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/KeyResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/endpoints/{slug}/health": {
+   "get": {
+    "tags": [
+     "serving"
+    ],
+    "summary": "Endpoint Health",
+    "operationId": "endpoint_health_api_v1_endpoints__slug__health_get",
+    "parameters": [
+     {
+      "name": "slug",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Slug"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": {
+          "type": "string"
+         },
+         "title": "Response Endpoint Health Api V1 Endpoints  Slug  Health Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/endpoints/{slug}/metadata": {
+   "get": {
+    "tags": [
+     "serving"
+    ],
+    "summary": "Endpoint Metadata",
+    "operationId": "endpoint_metadata_api_v1_endpoints__slug__metadata_get",
+    "parameters": [
+     {
+      "name": "slug",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Slug"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": true,
+         "title": "Response Endpoint Metadata Api V1 Endpoints  Slug  Metadata Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/endpoints/{slug}/predict": {
+   "post": {
+    "tags": [
+     "serving"
+    ],
+    "summary": "Endpoint Predict",
+    "operationId": "endpoint_predict_api_v1_endpoints__slug__predict_post",
+    "parameters": [
+     {
+      "name": "slug",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Slug"
+      }
+     },
+     {
+      "name": "x-endpoint-key",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "X-Endpoint-Key"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/PredictRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": true,
+         "title": "Response Endpoint Predict Api V1 Endpoints  Slug  Predict Post"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/projects/{project_id}/conversations": {
    "post": {
     "tags": [
@@ -3429,6 +3922,27 @@
     ],
     "title": "CreateDatasetRequest"
    },
+   "CreateDeploymentRequest": {
+    "properties": {
+     "registry_version_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Registry Version Id"
+     },
+     "name": {
+      "type": "string",
+      "maxLength": 80,
+      "minLength": 1,
+      "title": "Name"
+     }
+    },
+    "type": "object",
+    "required": [
+     "registry_version_id",
+     "name"
+    ],
+    "title": "CreateDeploymentRequest"
+   },
    "CreateInvitationRequest": {
     "properties": {
      "email": {
@@ -3446,6 +3960,21 @@
      "email"
     ],
     "title": "CreateInvitationRequest"
+   },
+   "CreateKeyRequest": {
+    "properties": {
+     "name": {
+      "type": "string",
+      "maxLength": 120,
+      "minLength": 1,
+      "title": "Name"
+     }
+    },
+    "type": "object",
+    "required": [
+     "name"
+    ],
+    "title": "CreateKeyRequest"
    },
    "CreateModelRequest": {
     "properties": {
@@ -3689,6 +4218,85 @@
      "confirm_name"
     ],
     "title": "DeleteProjectRequest"
+   },
+   "DeployStatus": {
+    "type": "string",
+    "enum": [
+     "building",
+     "deploying",
+     "healthy",
+     "degraded",
+     "stopped",
+     "failed"
+    ],
+    "title": "DeployStatus"
+   },
+   "DeploymentResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "project_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Project Id"
+     },
+     "registry_version_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Registry Version Id"
+     },
+     "slug": {
+      "type": "string",
+      "title": "Slug"
+     },
+     "status": {
+      "$ref": "#/components/schemas/DeployStatus"
+     },
+     "active_build_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Active Build Id"
+     },
+     "previous_build_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Previous Build Id"
+     },
+     "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Created At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "project_id",
+     "registry_version_id",
+     "slug",
+     "status",
+     "active_build_id",
+     "previous_build_id",
+     "created_at"
+    ],
+    "title": "DeploymentResponse"
    },
    "DiagnosisResponse": {
     "properties": {
@@ -3964,6 +4572,30 @@
      "cancelled"
     ],
     "title": "JobStatus"
+   },
+   "KeyResponse": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "name": {
+      "type": "string",
+      "title": "Name"
+     },
+     "key": {
+      "type": "string",
+      "title": "Key"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "name",
+     "key"
+    ],
+    "title": "KeyResponse"
    },
    "LoginRequest": {
     "properties": {
@@ -4295,6 +4927,35 @@
     ],
     "title": "PlanStatus"
    },
+   "PredictRequest": {
+    "properties": {
+     "inputs": {
+      "anyOf": [
+       {
+        "items": {
+         "items": {
+          "type": "number"
+         },
+         "type": "array"
+        },
+        "type": "array"
+       },
+       {
+        "items": {
+         "type": "number"
+        },
+        "type": "array"
+       }
+      ],
+      "title": "Inputs"
+     }
+    },
+    "type": "object",
+    "required": [
+     "inputs"
+    ],
+    "title": "PredictRequest"
+   },
    "ProjectResponse": {
     "properties": {
      "id": {
@@ -4374,6 +5035,20 @@
      "checks"
     ],
     "title": "ReadyResponse"
+   },
+   "RedeployRequest": {
+    "properties": {
+     "registry_version_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Registry Version Id"
+     }
+    },
+    "type": "object",
+    "required": [
+     "registry_version_id"
+    ],
+    "title": "RedeployRequest"
    },
    "RefreshRequest": {
     "properties": {
