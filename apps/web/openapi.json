@@ -895,6 +895,57 @@
     }
    }
   },
+  "/api/v1/projects/{project_id}/presence": {
+   "get": {
+    "tags": [
+     "realtime"
+    ],
+    "summary": "Get Presence",
+    "description": "Users currently active in the project (FR-16.6).",
+    "operationId": "get_presence_api_v1_projects__project_id__presence_get",
+    "parameters": [
+     {
+      "name": "project_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Project Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "additionalProperties": {
+           "type": "string"
+          }
+         },
+         "title": "Response Get Presence Api V1 Projects  Project Id  Presence Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/projects/{project_id}/datasets": {
    "post": {
     "tags": [

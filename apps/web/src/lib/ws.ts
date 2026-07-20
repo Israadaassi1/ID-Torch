@@ -17,11 +17,15 @@ type Handler = (envelope: WsEnvelope) => void;
  * Single multiplexed realtime socket. Channels are subscribed on demand
  * and re-subscribed automatically after reconnect.
  */
+/** Heartbeat cadence — must stay below the server presence TTL (30s). */
+const HEARTBEAT_MS = 12_000;
+
 class StudioSocket {
   private ws: WebSocket | null = null;
   private handlers = new Map<string, Set<Handler>>();
   private connecting = false;
   private closedByUser = false;
+  private heartbeat: ReturnType<typeof setInterval> | null = null;
 
   subscribe(channel: string, handler: Handler): () => void {
     let set = this.handlers.get(channel);
@@ -78,6 +82,7 @@ class StudioSocket {
       };
       socket.onclose = () => {
         this.ws = null;
+        this.stopHeartbeat();
         if (!this.closedByUser && this.handlers.size > 0) {
           setTimeout(() => {
             void this.sendSubscribe([...this.handlers.keys()]);
@@ -85,8 +90,22 @@ class StudioSocket {
         }
       };
       this.ws = socket;
+      this.startHeartbeat();
     } finally {
       this.connecting = false;
+    }
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    // Keeps the connection warm and refreshes server-side presence (FR-16.6).
+    this.heartbeat = setInterval(() => this.send({ op: "ping" }), HEARTBEAT_MS);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeat !== null) {
+      clearInterval(this.heartbeat);
+      this.heartbeat = null;
     }
   }
 
@@ -98,6 +117,7 @@ class StudioSocket {
 
   close(): void {
     this.closedByUser = true;
+    this.stopHeartbeat();
     this.ws?.close();
     this.ws = null;
     this.handlers.clear();
