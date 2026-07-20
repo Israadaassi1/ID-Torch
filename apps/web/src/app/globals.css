@@ -37,6 +37,19 @@ body {
   color: var(--text-primary);
 }
 
+/* Accessibility: honor prefers-reduced-motion for CSS transitions/animations
+   (NFR-5). `motion` components are handled via MotionConfig in providers. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 /* Rendered markdown (AI reports, docs) */
 .markdown-body {
   font-size: 0.875rem;
