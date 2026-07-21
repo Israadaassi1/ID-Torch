@@ -14,6 +14,11 @@ COPY --from=ghcr.io/astral-sh/uv:0.5 /uv /uvx /bin/
 WORKDIR /app/apps/api
 
 # --- Dependency layer: cached until the lockfile or the ir package changes ---
+# NOTE: the locked torch is the default CUDA build (~2 GB of nvidia-* wheels).
+# For the `studio-worker-cpu` / api tier that is wasted weight — the intended
+# optimization is a CPU-only torch via a uv index (docs/10 §3), which requires
+# re-locking and is tracked separately. Until then this layer is large but
+# fully cached across builds.
 FROM base AS deps
 COPY apps/api/pyproject.toml apps/api/uv.lock ./
 COPY packages/ir /app/packages/ir
