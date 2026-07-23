@@ -1,0 +1,41 @@
+# nginx edge for the app tier (docs/10 §4). TLS certs are provisioned by
+# certbot out-of-band; this role assumes the cert paths exist (or nginx will
+# fail to start until certbot has run — see the role README note).
+---
+- name: Install nginx
+  ansible.builtin.apt:
+    name: nginx
+    state: present
+    update_cache: true
+
+- name: Ensure ACME webroot exists
+  ansible.builtin.file:
+    path: /var/www/certbot
+    state: directory
+    mode: "0755"
+
+- name: Deploy studio site config
+  ansible.builtin.template:
+    src: studio.conf.j2
+    dest: /etc/nginx/sites-available/studio.conf
+    mode: "0644"
+  notify: Reload nginx
+
+- name: Enable studio site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/studio.conf
+    dest: /etc/nginx/sites-enabled/studio.conf
+    state: link
+  notify: Reload nginx
+
+- name: Disable the default site
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: Reload nginx
+
+- name: Enable and start nginx
+  ansible.builtin.systemd:
+    name: nginx
+    enabled: true
+    state: started

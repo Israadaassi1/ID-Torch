@@ -44,11 +44,18 @@ that runs only this host's services (`web api` on app hosts, `worker` on worker
 hosts). The prod compose pulls app images from the registry by tag, runs
 migrations as a pre-start job, and binds app ports to localhost for nginx.
 
+The `nginx` role (app hosts) installs the TLS edge that fronts `web`/`api` and
+forwards the WebSocket `Upgrade` handshake to the gateway (`roles/nginx`).
+
 ## What the operator still provides
 
 - **Secrets** in `.env` / Vault: `POSTGRES_PASSWORD`, `STUDIO_JWT_SECRET`,
   `STUDIO_S3_SECRET_KEY`, `STUDIO_ANTHROPIC_API_KEY`, registry token.
-- **nginx + TLS** termination in front of `web`/`api` (topology §4).
+- **TLS certs**: run certbot (webroot `/var/www/certbot`) before the nginx role,
+  or nginx won't start until the configured cert paths exist.
+- **MinIO reachability**: presigned upload/download URLs use `STUDIO_S3_ENDPOINT`,
+  which must be a URL the browser can reach (a public MinIO vhost) — the
+  internal `http://minio:9000` only works server-side.
 - **`NEXT_PUBLIC_API_URL`**: baked at web **build** time via the `images.yaml`
   build arg — set the repo variable `NEXT_PUBLIC_API_URL` to the public API URL
   (leave empty for same-origin `/api` behind nginx).

@@ -21,3 +21,9 @@ studio_env:
   STUDIO_ENV: prod
   STUDIO_DEBUG: "false"
   STUDIO_CORS_ORIGINS: '["https://app.example.com"]'
+
+# nginx edge (app hosts). Cert paths must exist — run certbot first.
+nginx_server_name: app.example.com
+nginx_cert: /etc/letsencrypt/live/app.example.com/fullchain.pem
+nginx_cert_key: /etc/letsencrypt/live/app.example.com/privkey.pem
+nginx_max_body: 25m

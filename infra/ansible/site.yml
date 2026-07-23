@@ -14,6 +14,7 @@
   roles:
     - role: app
       app_profile: app
+    - nginx # TLS edge in front of web/api + the ws gateway
 
 - name: CPU worker tier
   hosts: worker_cpu
