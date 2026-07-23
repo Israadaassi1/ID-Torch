@@ -49,7 +49,7 @@ migrations as a pre-start job, and binds app ports to localhost for nginx.
 - **Secrets** in `.env` / Vault: `POSTGRES_PASSWORD`, `STUDIO_JWT_SECRET`,
   `STUDIO_S3_SECRET_KEY`, `STUDIO_ANTHROPIC_API_KEY`, registry token.
 - **nginx + TLS** termination in front of `web`/`api` (topology §4).
-- **`NEXT_PUBLIC_API_URL`** must be baked at web **build** time (Next inlines
-  `NEXT_PUBLIC_*` into the client bundle) — set it as a build arg in
-  `images.yaml`, not at runtime.
+- **`NEXT_PUBLIC_API_URL`**: baked at web **build** time via the `images.yaml`
+  build arg — set the repo variable `NEXT_PUBLIC_API_URL` to the public API URL
+  (leave empty for same-origin `/api` behind nginx).
 - The `deploy.yaml` workflow then bumps `STUDIO_IMAGE_TAG` and rolling-restarts.

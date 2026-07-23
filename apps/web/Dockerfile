@@ -26,6 +26,10 @@ CMD ["pnpm", "dev"]
 # --- Production build ---------------------------------------------------------
 FROM deps AS build
 COPY . .
+# NEXT_PUBLIC_* is inlined into the client bundle at build time, so the public
+# API URL must be a build arg (not a runtime env). Defaults to same-origin /api.
+ARG NEXT_PUBLIC_API_URL=""
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
 RUN pnpm --filter web build
 
 # --- Production runtime (standalone) -----------------------------------------
