@@ -1,0 +1,87 @@
+name: Deploy
+
+# Rolling deploy of the app tier to a host running the prod compose stack
+# (docs/10-devops-deployment.md §5). Images come from images.yaml → GHCR.
+#
+# Requires these repository/environment secrets:
+#   DEPLOY_HOST         ssh host (or comma-separated hosts)
+#   DEPLOY_USER         ssh user with docker access
+#   DEPLOY_SSH_KEY      private key authorized on the host(s)
+#   DEPLOY_PATH         dir on the host holding compose.prod.yaml + .env
+# Prod approval is enforced via a protected GitHub Environment named "prod".
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [staging, prod]
+        default: staging
+      image_tag:
+        description: Image tag to deploy (e.g. sha-abc1234 or v1.2.3)
+        type: string
+        required: true
+      rollback:
+        description: Redeploy the given tag WITHOUT running migrations
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-${{ github.event.inputs.environment }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy ${{ github.event.inputs.image_tag }} → ${{ github.event.inputs.environment }}
+    runs-on: ubuntu-latest
+    # A protected "prod" environment gives the manual-approval gate for release.
+    environment: ${{ github.event.inputs.environment }}
+    steps:
+      - name: Start ssh-agent
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.DEPLOY_SSH_KEY }}
+
+      - name: Deploy over SSH
+        env:
+          TAG: ${{ github.event.inputs.image_tag }}
+          ROLLBACK: ${{ github.event.inputs.rollback }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          ssh -o StrictHostKeyChecking=accept-new "$USER@$HOST" bash -s <<REMOTE
+          set -euo pipefail
+          cd "$DEPLOY_PATH"
+
+          # Pin the tag the compose stack resolves (image: ...:\${STUDIO_IMAGE_TAG}).
+          grep -q '^STUDIO_IMAGE_TAG=' .env \
+            && sed -i "s/^STUDIO_IMAGE_TAG=.*/STUDIO_IMAGE_TAG=$TAG/" .env \
+            || echo "STUDIO_IMAGE_TAG=$TAG" >> .env
+
+          docker compose -f compose.prod.yaml pull api web worker
+
+          if [ "$ROLLBACK" != "true" ]; then
+            # Forward-only migrations run as a pre-deploy job (two-phase rule).
+            docker compose -f compose.prod.yaml run --rm api alembic upgrade head
+          fi
+
+          # Rolling restart: api runs x2 behind nginx for zero-downtime; workers
+          # get a warm shutdown (finish current job, requeue the rest).
+          docker compose -f compose.prod.yaml up -d --no-deps --remove-orphans api web worker
+
+          # Health gate — fail the deploy if the API never comes back healthy.
+          for i in \$(seq 1 30); do
+            if curl -fsS http://localhost:8000/api/v1/health >/dev/null; then
+              echo "healthy"; exit 0
+            fi
+            sleep 2
+          done
+          echo "health check failed after deploy" >&2
+          exit 1
+          REMOTE

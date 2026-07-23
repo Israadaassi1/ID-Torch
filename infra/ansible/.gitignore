@@ -1,0 +1,4 @@
+# Real inventory and filled-in vars hold host/secret detail — keep them local.
+inventory.ini
+group_vars/all.yml
+*.retry

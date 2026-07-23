@@ -1,0 +1,7 @@
+---
+- name: Restart studio
+  ansible.builtin.systemd:
+    name: studio
+    state: restarted
+    daemon_reload: true
+  when: prod_compose.stat.exists | default(false)
