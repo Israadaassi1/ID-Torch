@@ -8,7 +8,8 @@ export default defineConfig({
     alias: { "@": resolve(__dirname, "src") },
   },
   test: {
+    // Default to node; component tests opt into jsdom via a file directive.
     environment: "node",
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.{ts,tsx}"],
   },
 });
