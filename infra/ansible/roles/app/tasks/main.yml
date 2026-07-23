@@ -1,6 +1,4 @@
 # Deploy the compose stack for this host's profile as a systemd unit.
-# compose.prod.yaml is placed by the operator / deploy pipeline (see README);
-# the unit is installed regardless and started once the file is present.
 ---
 - name: Ensure app directory
   ansible.builtin.file:
@@ -22,6 +20,14 @@
     src: env.j2
     dest: "{{ app_dir }}/.env"
     mode: "0600"
+  notify: Restart studio
+
+- name: Copy the production compose file
+  ansible.builtin.copy:
+    src: compose.prod.yaml
+    dest: "{{ app_dir }}/compose.prod.yaml"
+    mode: "0644"
+  notify: Restart studio
 
 - name: Install systemd unit for the compose stack
   ansible.builtin.template:
@@ -30,15 +36,9 @@
     mode: "0644"
   notify: Restart studio
 
-- name: Check for the production compose file
-  ansible.builtin.stat:
-    path: "{{ app_dir }}/compose.prod.yaml"
-  register: prod_compose
-
 - name: Enable and start the studio stack
   ansible.builtin.systemd:
     name: studio
     enabled: true
     state: started
     daemon_reload: true
-  when: prod_compose.stat.exists
