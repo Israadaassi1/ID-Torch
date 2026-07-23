@@ -30,6 +30,14 @@ dependencies = [
 
 [tool.uv.sources]
 studio-ir = { path = "../../packages/ir", editable = true }
+# CPU-only torch: this platform trains/tests on CPU and the CPU tier image
+# (studio-worker-cpu) has no GPU. Avoids ~2 GB of CUDA wheels.
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [dependency-groups]
 dev = [
