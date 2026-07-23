@@ -1,0 +1,71 @@
+# PyTorch Studio AI edge (docs/10-devops-deployment.md §4). Managed by Ansible.
+# TLS via Let's Encrypt (certbot); app/api bind to localhost, nginx fronts them.
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+upstream studio_api {
+    server 127.0.0.1:8000;
+}
+upstream studio_web {
+    server 127.0.0.1:3000;
+}
+
+server {
+    listen 80;
+    server_name {{ nginx_server_name }};
+
+    # ACME http-01 challenge for certbot renewals.
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name {{ nginx_server_name }};
+
+    ssl_certificate {{ nginx_cert }};
+    ssl_certificate_key {{ nginx_cert_key }};
+
+    # Datasets upload straight to object storage via presigned URLs, so the API
+    # rarely sees large bodies — this covers JSON + small multipart.
+    client_max_body_size {{ nginx_max_body | default('25m') }};
+
+    # WebSocket gateway: must forward the Upgrade handshake and keep the
+    # connection open well past default proxy timeouts.
+    location /api/v1/ws {
+        proxy_pass http://studio_api;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    location /api/ {
+        proxy_pass http://studio_api;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location / {
+        proxy_pass http://studio_web;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
