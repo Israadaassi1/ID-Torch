@@ -1,0 +1,158 @@
+# Production compose stack (docs/10-devops-deployment.md §4–5). Deployed to a
+# host by the `app` Ansible role; the `studio` systemd unit brings up only this
+# host's services (web/api on app hosts, worker on worker hosts).
+#
+# App images come from the registry, tagged by the deploy pipeline. Secrets and
+# the image tag come from the Ansible-rendered .env (never committed):
+#   STUDIO_IMAGE_REGISTRY, STUDIO_IMAGE_TAG, POSTGRES_PASSWORD,
+#   STUDIO_JWT_SECRET, STUDIO_S3_SECRET_KEY, STUDIO_ANTHROPIC_API_KEY, ...
+#
+# App ports bind to localhost only — nginx terminates TLS and proxies (§4).
+
+name: studio-prod
+
+x-app-env: &app-env
+  STUDIO_ENV: prod
+  STUDIO_DEBUG: "false"
+  STUDIO_DATABASE_URL: postgresql+asyncpg://studio:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/studio
+  STUDIO_REDIS_URL: redis://redis:6379/0
+  STUDIO_S3_ENDPOINT: http://minio:9000
+  STUDIO_S3_ACCESS_KEY: ${STUDIO_S3_ACCESS_KEY:-studio}
+  STUDIO_S3_SECRET_KEY: ${STUDIO_S3_SECRET_KEY:?set in .env}
+  STUDIO_JWT_SECRET: ${STUDIO_JWT_SECRET:?set in .env}
+  STUDIO_CORS_ORIGINS: ${STUDIO_CORS_ORIGINS:-["https://app.example.com"]}
+  STUDIO_ANTHROPIC_API_KEY: ${STUDIO_ANTHROPIC_API_KEY:-}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: studio
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: studio
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U studio -d studio"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${STUDIO_S3_ACCESS_KEY:-studio}
+      MINIO_ROOT_PASSWORD: ${STUDIO_S3_SECRET_KEY:?set in .env}
+    volumes:
+      - minio_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 ${STUDIO_S3_ACCESS_KEY:-studio} ${STUDIO_S3_SECRET_KEY:?set in .env} &&
+      for b in datasets code runs viz exports bundles predlogs docs; do
+        mc mb --ignore-existing local/$$b;
+      done"
+    restart: "no"
+
+  # Forward-only migrations as a pre-start job (idempotent; also run by deploy.yaml).
+  migrate:
+    image: ${STUDIO_IMAGE_REGISTRY:-ghcr.io/your-org}/studio-api:${STUDIO_IMAGE_TAG:-latest}
+    environment: *app-env
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    image: ${STUDIO_IMAGE_REGISTRY:-ghcr.io/your-org}/studio-api:${STUDIO_IMAGE_TAG:-latest}
+    environment: *app-env
+    command:
+      - uvicorn
+      - studio_api.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "2"
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/v1/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+
+  worker:
+    image: ${STUDIO_IMAGE_REGISTRY:-ghcr.io/your-org}/studio-api:${STUDIO_IMAGE_TAG:-latest}
+    environment: *app-env
+    command:
+      - celery
+      - -A
+      - studio_api.jobs.celery_app
+      - worker
+      - -Q
+      - training,analysis,build
+      - --concurrency
+      - "4"
+      - --loglevel
+      - info
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    image: ${STUDIO_IMAGE_REGISTRY:-ghcr.io/your-org}/studio-web:${STUDIO_IMAGE_TAG:-latest}
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+    ports:
+      - "127.0.0.1:3000:3000"
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_started
+
+volumes:
+  pg_data:
+  redis_data:
+  minio_data:

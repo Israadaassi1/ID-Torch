@@ -56,5 +56,8 @@ tracked as a follow-up). The `studio-web` image is light and builds in ~2 min.
   host and rolling-restarts behind nginx, with a `rollback` input and a
   pre-deploy migration. Requires `DEPLOY_*` secrets + a protected `prod`
   environment.
-- **Still needed**: a validated `compose.prod.yaml` (derive from the dev one —
-  see the ansible README), nginx/TLS config, and a real provisioning run.
+- **Prod stack**: `infra/ansible/roles/app/files/compose.prod.yaml` (registry
+  images, pre-start migration job, localhost-bound app ports). `docker compose
+  config`-validated.
+- **Still needed**: nginx/TLS config, `NEXT_PUBLIC_API_URL` baked at web build
+  time, and a real provisioning run against hosts.

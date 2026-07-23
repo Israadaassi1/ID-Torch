@@ -36,12 +36,20 @@ Secrets (JWT, DB/S3 passwords, `STUDIO_ANTHROPIC_API_KEY`, registry token) go in
 **Ansible Vault** or are injected by the pipeline — never in `all.yml`. Provide
 `registry_user` / `registry_token` to have the `app` role log in to GHCR.
 
+## What the app role deploys
+
+The `app` role copies `roles/app/files/compose.prod.yaml` to `{{ app_dir }}`
+(default `/opt/studio`), renders `.env`, and installs the `studio` systemd unit
+that runs only this host's services (`web api` on app hosts, `worker` on worker
+hosts). The prod compose pulls app images from the registry by tag, runs
+migrations as a pre-start job, and binds app ports to localhost for nginx.
+
 ## What the operator still provides
 
-- `compose.prod.yaml` in `{{ app_dir }}` (default `/opt/studio`). The `studio`
-  systemd unit runs it with only this host's services (`web api` on app hosts,
-  `worker` on worker hosts). Derive it from `infra/compose.dev.yaml` — swap the
-  `build:` blocks for `image: ${STUDIO_IMAGE_REGISTRY}/studio-*:${STUDIO_IMAGE_TAG}`
-  and drop the dev bind-mounts / `--reload`.
-- nginx + TLS termination in front of `web`/`api` (topology §4).
-- The `deploy.yaml` workflow bumps `STUDIO_IMAGE_TAG` and rolling-restarts.
+- **Secrets** in `.env` / Vault: `POSTGRES_PASSWORD`, `STUDIO_JWT_SECRET`,
+  `STUDIO_S3_SECRET_KEY`, `STUDIO_ANTHROPIC_API_KEY`, registry token.
+- **nginx + TLS** termination in front of `web`/`api` (topology §4).
+- **`NEXT_PUBLIC_API_URL`** must be baked at web **build** time (Next inlines
+  `NEXT_PUBLIC_*` into the client bundle) — set it as a build arg in
+  `images.yaml`, not at runtime.
+- The `deploy.yaml` workflow then bumps `STUDIO_IMAGE_TAG` and rolling-restarts.
