@@ -48,7 +48,13 @@ cold `studio-api` build downloads a lot and can time out on a throttled network.
 The intended fix is a CPU-only torch for the CPU tier via a uv index (a re-lock,
 tracked as a follow-up). The `studio-web` image is light and builds in ~2 min.
 
-## Still to author (P11.4)
+## Deployment (P11.4)
 
-- `infra/ansible/` host provisioning (docker, gVisor, node exporter, log
-  shipping) and the `deploy.yaml` rolling-restart / `--rollback` workflow.
+- **Host provisioning**: `infra/ansible/` (docker, gVisor, node_exporter,
+  promtail) — see its README. Scaffolding; review before applying.
+- **Rolling deploy**: `.github/workflows/deploy.yaml` bumps the image tag on a
+  host and rolling-restarts behind nginx, with a `rollback` input and a
+  pre-deploy migration. Requires `DEPLOY_*` secrets + a protected `prod`
+  environment.
+- **Still needed**: a validated `compose.prod.yaml` (derive from the dev one —
+  see the ansible README), nginx/TLS config, and a real provisioning run.

@@ -1,0 +1,23 @@
+# Copy to group_vars/all.yml (git-ignored) and set real values. Secrets
+# (JWT, S3, DB passwords, Anthropic key) belong in Ansible Vault or the
+# deploy pipeline — never commit them.
+---
+docker_users:
+  - "{{ ansible_user }}"
+
+# Pin these to known-good releases.
+gvisor_release: "release/latest" # e.g. release/20240101 for a fixed build
+node_exporter_version: "1.8.2"
+promtail_version: "3.0.0"
+loki_url: "http://loki.internal:3100/loki/api/v1/push"
+
+# App deployment
+app_dir: /opt/studio
+image_registry: ghcr.io/your-org
+image_tag: latest
+
+# Non-secret env baked into the host .env; secrets injected out-of-band.
+studio_env:
+  STUDIO_ENV: prod
+  STUDIO_DEBUG: "false"
+  STUDIO_CORS_ORIGINS: '["https://app.example.com"]'

@@ -1,0 +1,14 @@
+[Unit]
+Description=PyTorch Studio AI ({{ app_profile }})
+Requires=docker.service
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=true
+WorkingDirectory={{ app_dir }}
+ExecStart=/usr/bin/docker compose -f compose.prod.yaml up -d {{ app_services_map[app_profile] }}
+ExecStop=/usr/bin/docker compose -f compose.prod.yaml down
+
+[Install]
+WantedBy=multi-user.target

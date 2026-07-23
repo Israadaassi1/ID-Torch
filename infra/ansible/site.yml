@@ -1,0 +1,23 @@
+# Host provisioning for PyTorch Studio AI (docs/10-devops-deployment.md §4).
+#   ansible-playbook -i inventory.ini site.yml
+---
+- name: Base provisioning (all hosts)
+  hosts: all
+  become: true
+  roles:
+    - common # base packages, node_exporter, promtail log shipping
+    - docker # Docker Engine + compose plugin + gVisor runtime
+
+- name: App tier (web, api, gateway)
+  hosts: app
+  become: true
+  roles:
+    - role: app
+      app_profile: app
+
+- name: CPU worker tier
+  hosts: worker_cpu
+  become: true
+  roles:
+    - role: app
+      app_profile: worker-cpu

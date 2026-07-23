@@ -1,0 +1,7 @@
+---
+app_profile: app
+# Which compose services each host profile runs (topology §4).
+app_services_map:
+  app: "web api"
+  worker-cpu: "worker"
+  worker-gpu: "worker"
