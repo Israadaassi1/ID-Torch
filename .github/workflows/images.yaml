@@ -27,9 +27,13 @@ jobs:
           - image: studio-api
             dockerfile: apps/api/Dockerfile
             target: runtime
+            build_args: ""
           - image: studio-web
             dockerfile: apps/web/Dockerfile
             target: runner
+            # Baked into the client bundle at build time; set repo var
+            # NEXT_PUBLIC_API_URL (empty ⇒ same-origin /api behind nginx).
+            build_args: NEXT_PUBLIC_API_URL=${{ vars.NEXT_PUBLIC_API_URL }}
     steps:
       - uses: actions/checkout@v4
 
@@ -61,6 +65,7 @@ jobs:
           file: ${{ matrix.dockerfile }}
           target: ${{ matrix.target }}
           push: true
+          build-args: ${{ matrix.build_args }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           # Cache the heavy torch/CUDA layers between runs.
