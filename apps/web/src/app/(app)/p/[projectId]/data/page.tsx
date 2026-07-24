@@ -6,7 +6,7 @@ import { useParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
-import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
+import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { API_URL, useAuth } from "@/lib/auth-store";
 import { uploadDatasetFile } from "@/lib/upload";
@@ -20,7 +20,7 @@ const SEVERITY_TONE: Record<Severity, "default" | "warning" | "danger"> = {
   critical: "danger",
 };
 
-const STATUS_TONE: Record<string, "default" | "primary" | "success" | "warning" | "danger"> = {
+const STATUS_TONE: Record<string, Tone> = {
   uploading: "default",
   processing: "warning",
   ready: "success",

@@ -6,19 +6,19 @@ import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import { CommentsThread } from "@/components/comments";
-import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
+import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { API_URL } from "@/lib/auth-store";
 import { studioSocket } from "@/lib/ws";
 
-const STAGE_TONE: Record<string, "default" | "primary" | "success" | "warning"> = {
+const STAGE_TONE: Record<string, Tone> = {
   none: "default",
   staging: "warning",
   production: "success",
   archived: "default",
 };
 
-const DEPLOY_TONE: Record<string, "default" | "primary" | "success" | "warning" | "danger"> = {
+const DEPLOY_TONE: Record<string, Tone> = {
   building: "warning",
   deploying: "warning",
   healthy: "success",
