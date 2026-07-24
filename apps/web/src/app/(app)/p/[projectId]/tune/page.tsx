@@ -6,11 +6,11 @@ import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
-import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
+import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { studioSocket } from "@/lib/ws";
 
-const STUDY_TONE: Record<string, "default" | "primary" | "success" | "warning" | "danger"> = {
+const STUDY_TONE: Record<string, Tone> = {
   queued: "default",
   running: "primary",
   completed: "success",

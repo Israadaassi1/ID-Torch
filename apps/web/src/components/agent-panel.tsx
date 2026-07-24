@@ -5,7 +5,7 @@ import { motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
-import { Badge, Button } from "@/components/ui";
+import { Badge, Button, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { studioSocket, type WsEnvelope } from "@/lib/ws";
 
@@ -33,7 +33,7 @@ type Plan = {
   steps: Step[];
 };
 
-const STEP_TONE: Record<string, "default" | "primary" | "success" | "warning" | "danger"> = {
+const STEP_TONE: Record<string, Tone> = {
   pending: "default",
   running: "primary",
   succeeded: "success",

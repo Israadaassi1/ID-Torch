@@ -8,7 +8,7 @@ vi.mock("@/lib/api/client", () => ({
   api: { GET: (...a: unknown[]) => get(...a) },
 }));
 // Subscribing keeps our own socket alive; the test only needs it to not throw.
-const subscribe = vi.fn((..._args: unknown[]) => () => {});
+const subscribe = vi.fn<(...a: unknown[]) => () => void>(() => () => {});
 vi.mock("@/lib/ws", () => ({ studioSocket: { subscribe: (...a: unknown[]) => subscribe(...a) } }));
 
 import { PresenceDots } from "@/components/presence";

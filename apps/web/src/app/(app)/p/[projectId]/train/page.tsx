@@ -5,11 +5,11 @@ import { useParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import { LineChart, type Series } from "@/components/line-chart";
-import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
+import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { studioSocket, type WsEnvelope } from "@/lib/ws";
 
-const STATUS_TONE: Record<string, "default" | "primary" | "success" | "warning" | "danger"> = {
+const STATUS_TONE: Record<string, Tone> = {
   queued: "default",
   starting: "warning",
   running: "primary",

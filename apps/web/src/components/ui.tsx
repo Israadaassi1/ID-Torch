@@ -51,12 +51,15 @@ export function Card({
   );
 }
 
+/** Semantic color tone shared by Badge and the per-page status→tone maps. */
+export type Tone = "default" | "primary" | "success" | "warning" | "danger";
+
 export function Badge({
   children,
   tone = "default",
 }: {
   children: React.ReactNode;
-  tone?: "default" | "primary" | "success" | "warning" | "danger";
+  tone?: Tone;
 }) {
   const tones = {
     default: "bg-white/8 text-fg-secondary",
