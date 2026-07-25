@@ -26,6 +26,7 @@ export class StudioSocket {
   private connecting = false;
   private closedByUser = false;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
+  private reconnectAttempts = 0;
 
   subscribe(channel: string, handler: Handler): () => void {
     let set = this.handlers.get(channel);
@@ -68,7 +69,10 @@ export class StudioSocket {
       const wsBase = API_URL.replace(/^http/, "ws");
       const socket = new WebSocket(`${wsBase}/api/v1/ws?ticket=${data.ticket}`);
       await new Promise<void>((resolve, reject) => {
-        socket.onopen = () => resolve();
+        socket.onopen = () => {
+          this.reconnectAttempts = 0; // healthy connection — reset backoff
+          resolve();
+        };
         socket.onerror = () => reject(new Error("ws connection failed"));
       });
       socket.onmessage = (msg) => {
@@ -84,9 +88,15 @@ export class StudioSocket {
         this.ws = null;
         this.stopHeartbeat();
         if (!this.closedByUser && this.handlers.size > 0) {
+          // Exponential backoff with full jitter: a rolling restart drops every
+          // client at once, so a flat delay would storm the gateway in unison.
+          // Jitter spreads the herd; escalation (1s→30s cap) protects during a
+          // sustained outage. Reset to 0 on a successful open (see onopen).
+          const ceiling = Math.min(30_000, 1_000 * 2 ** this.reconnectAttempts);
+          this.reconnectAttempts += 1;
           setTimeout(() => {
             void this.sendSubscribe([...this.handlers.keys()]);
-          }, 2000);
+          }, Math.random() * ceiling);
         }
       };
       this.ws = socket;

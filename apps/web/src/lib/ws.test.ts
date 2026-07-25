@@ -106,6 +106,27 @@ describe("StudioSocket", () => {
     expect(b).not.toHaveBeenCalled();
   });
 
+  it("reconnects and re-subscribes after an unexpected close", async () => {
+    vi.useFakeTimers();
+    const socket = new StudioSocket();
+    socket.subscribe("project:a", () => {});
+    await vi.advanceTimersByTimeAsync(0); // initial connect
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    FakeWebSocket.instances[0].close(); // server drops the connection
+    // First backoff ceiling is 1s (full jitter → 0–1000ms); flush it + the
+    // async ticket fetch + onopen so the reconnect completes.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(2);
+
+    const reconnected = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reconnected.frames).toContainEqual({
+      op: "subscribe",
+      channels: ["project:a"],
+    });
+  });
+
   it("emits heartbeat pings on an interval while connected", async () => {
     vi.useFakeTimers();
     const socket = new StudioSocket();
