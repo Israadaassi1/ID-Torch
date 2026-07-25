@@ -5,7 +5,9 @@ the matched *route template* (e.g. /projects/{project_id}/runs), never the raw
 path, so per-resource UUIDs don't explode label cardinality.
 """
 
-from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from contextlib import AbstractContextManager
+
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -19,6 +21,19 @@ LATENCY = Histogram(
     "HTTP request latency in seconds.",
     ["method", "route"],
 )
+# Saturation signal: requests currently being handled. Labeled by method only —
+# the matched route isn't known until after dispatch. Rising in-flight with flat
+# latency means a pileup the histogram won't reveal until requests complete.
+IN_PROGRESS = Gauge(
+    "studio_http_requests_in_progress",
+    "In-flight HTTP requests.",
+    ["method"],
+)
+
+
+def track_in_progress(method: str) -> AbstractContextManager[None]:
+    """inc on enter / dec on exit — dec runs even if the request raises."""
+    return IN_PROGRESS.labels(method).track_inprogress()
 
 
 def _route_label(request: Request) -> str:
