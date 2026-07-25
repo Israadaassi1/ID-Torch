@@ -75,13 +75,17 @@ jobs:
           # get a warm shutdown (finish current job, requeue the rest).
           docker compose -f compose.prod.yaml up -d --no-deps --remove-orphans api web worker
 
-          # Health gate — fail the deploy if the API never comes back healthy.
+          # Readiness gate — fail the deploy (→ rollback) unless the API comes
+          # back *ready*: process up AND Postgres/Redis/storage reachable.
+          # /health/ready returns 503 until then, so curl -fsS only passes when
+          # fully ready (liveness alone would green-light a deploy that can't
+          # reach its dependencies).
           for i in \$(seq 1 30); do
-            if curl -fsS http://localhost:8000/api/v1/health >/dev/null; then
-              echo "healthy"; exit 0
+            if curl -fsS http://localhost:8000/api/v1/health/ready >/dev/null; then
+              echo "ready"; exit 0
             fi
             sleep 2
           done
-          echo "health check failed after deploy" >&2
+          echo "readiness check failed after deploy" >&2
           exit 1
           REMOTE
