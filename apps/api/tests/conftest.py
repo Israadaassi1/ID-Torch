@@ -24,6 +24,32 @@ from studio_api.main import create_app  # noqa: E402
 API_DIR = Path(__file__).resolve().parent.parent
 
 
+# Shared test job handlers. Registered here (conftest is imported for every test
+# session) so any test can enqueue these kinds regardless of collection order —
+# previously they lived only in test_jobs.py, so tests that ran without it (e.g.
+# test_realtime alone) failed with "Unknown job kind".
+from studio_api.jobs.runtime import (  # noqa: E402
+    JobCancelled,
+    JobContext,
+    job_handler,
+)
+
+
+@job_handler("analysis.t_ok")
+async def _test_ok_handler(ctx: JobContext) -> None:
+    await ctx.report_progress(0.5)
+
+
+@job_handler("analysis.t_fail")
+async def _test_fail_handler(ctx: JobContext) -> None:
+    raise ValueError("boom")
+
+
+@job_handler("analysis.t_cancels")
+async def _test_cancels_handler(ctx: JobContext) -> None:
+    raise JobCancelled()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _database() -> None:
     """Recreate the test database and apply migrations (validates them too)."""

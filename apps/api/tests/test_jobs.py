@@ -12,23 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from helpers import add_member, make_project, make_user
 from studio_api.jobs import runtime, service
-from studio_api.jobs.runtime import JobCancelled, JobContext, job_handler
 from studio_api.models import Job, JobStatus
 
-
-@job_handler("analysis.t_ok")
-async def _ok_handler(ctx: JobContext) -> None:
-    await ctx.report_progress(0.5)
-
-
-@job_handler("analysis.t_fail")
-async def _fail_handler(ctx: JobContext) -> None:
-    raise ValueError("boom")
-
-
-@job_handler("analysis.t_cancels")
-async def _cancelling_handler(ctx: JobContext) -> None:
-    raise JobCancelled()
+# Test job handlers (analysis.t_ok / t_fail / t_cancels) are registered in
+# conftest so every test module can use them regardless of collection order.
 
 
 async def test_enqueue_runs_to_success(
