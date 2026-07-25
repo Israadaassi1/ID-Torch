@@ -1,0 +1,63 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { useAuth } from "@/lib/auth-store";
+
+function okRefresh() {
+  return {
+    ok: true,
+    json: async () => ({ access_token: "NEW", refresh_token: "RT2", expires_in: 900 }),
+  };
+}
+
+beforeEach(() => {
+  useAuth.setState({ user: null, accessToken: null, refreshToken: null, expiresAt: null });
+});
+afterEach(() => vi.unstubAllGlobals());
+
+describe("useAuth.ensureFreshToken", () => {
+  it("returns the current token without refreshing when it is still fresh", async () => {
+    useAuth.setState({ accessToken: "AT", refreshToken: "RT", expiresAt: Date.now() + 60_000 });
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(await useAuth.getState().ensureFreshToken()).toBe("AT");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refreshes exactly once for concurrent callers when the token is stale", async () => {
+    // expiresAt inside the 30s freshness buffer → treated as stale.
+    useAuth.setState({ accessToken: "old", refreshToken: "RT", expiresAt: Date.now() + 5_000 });
+    const fetchMock = vi.fn(async () => okRefresh());
+    vi.stubGlobal("fetch", fetchMock);
+
+    const [a, b] = await Promise.all([
+      useAuth.getState().ensureFreshToken(),
+      useAuth.getState().ensureFreshToken(),
+    ]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1); // single-flight, not two refreshes
+    expect([a, b]).toEqual(["NEW", "NEW"]);
+    expect(useAuth.getState().accessToken).toBe("NEW");
+    expect(useAuth.getState().refreshToken).toBe("RT2");
+  });
+
+  it("returns null when there is no refresh token", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await useAuth.getState().ensureFreshToken()).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("logs out when the refresh request fails", async () => {
+    useAuth.setState({ accessToken: "old", refreshToken: "RT", expiresAt: Date.now() + 5_000 });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: false, status: 401, json: async () => null })),
+    );
+
+    expect(await useAuth.getState().ensureFreshToken()).toBeNull();
+    expect(useAuth.getState().refreshToken).toBeNull();
+    expect(useAuth.getState().accessToken).toBeNull();
+  });
+});
