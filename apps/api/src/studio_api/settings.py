@@ -13,7 +13,13 @@ class Settings(BaseSettings):
     # Infrastructure
     database_url: str = "postgresql+asyncpg://studio:studio@localhost:5433/studio"
     redis_url: str = "redis://localhost:6379/0"
-    s3_endpoint: str = "http://localhost:9000"
+    s3_endpoint: str = "http://localhost:9000"  # internal endpoint (server-side ops)
+    # Browser-facing endpoint used to presign URLs handed to the client. Falls
+    # back to s3_endpoint when unset (fine when API and browser share a host,
+    # e.g. local dev without Docker). In Docker/prod set this to the public
+    # storage URL the browser can reach — the API's own s3_endpoint (minio:9000)
+    # is not resolvable from the browser.
+    s3_public_endpoint: str = ""
     s3_access_key: str = "studio"
     s3_secret_key: str = "studio-secret"
 
