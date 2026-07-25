@@ -79,6 +79,10 @@ async def generate_structured[SchemaT: BaseModel](
         messages=[{"role": "user", "content": user_content}],
         output_format=schema,
     )
+    # A safety refusal (HTTP 200, stop_reason "refusal") must not be reported as
+    # a transient overload — clients should not retry it. Check before content.
+    if response.stop_reason == "refusal":
+        raise ApiError("ai.refused", "The model declined to complete this request.", 422)
     parsed = response.parsed_output
     if parsed is None:
         raise ApiError("ai.overloaded", "The model returned no parseable output.", 503)
