@@ -19,6 +19,13 @@ def _buckets() -> None:
     asyncio.run(storage.ensure_buckets())
 
 
+def test_browser_cors_exposes_etag_for_multipart_upload() -> None:
+    """upload.ts reads each part's ETag; the bucket must expose it cross-origin."""
+    rule = storage._browser_cors()["CORSRules"][0]
+    assert "ETag" in rule["ExposeHeaders"]
+    assert "PUT" in rule["AllowedMethods"]
+
+
 async def test_presigned_upload_download_roundtrip() -> None:
     key = f"tests/{uuid.uuid4().hex}/blob.bin"
     payload = b"pytorch-studio-ai \x00\x01\x02 binary payload"

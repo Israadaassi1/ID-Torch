@@ -23,7 +23,7 @@ from studio_api.settings import get_settings
 
 if TYPE_CHECKING:
     from mypy_boto3_s3.client import S3Client
-    from mypy_boto3_s3.type_defs import ObjectIdentifierTypeDef
+    from mypy_boto3_s3.type_defs import CORSConfigurationTypeDef, ObjectIdentifierTypeDef
 
 logger = logging.getLogger("studio.storage")
 
@@ -231,8 +231,27 @@ async def ping() -> None:
     await asyncio.to_thread(lambda: s3().list_buckets())
 
 
+def _browser_cors() -> "CORSConfigurationTypeDef":
+    """CORS so the browser can PUT multipart parts directly and *read each part's
+    ETag* (apps/web/src/lib/upload.ts). ETag is not a CORS-safelisted response
+    header, so without it in ExposeHeaders the browser reads null and multipart
+    completion fails. Prod bucket provisioning must set the same rule."""
+    return {
+        "CORSRules": [
+            {
+                "AllowedOrigins": list(get_settings().cors_origins),
+                "AllowedMethods": ["GET", "PUT", "POST", "HEAD"],
+                "AllowedHeaders": ["*"],
+                "ExposeHeaders": ["ETag"],
+                "MaxAgeSeconds": 3600,
+            }
+        ]
+    }
+
+
 async def ensure_buckets() -> None:
-    """Create missing buckets (dev/CI convenience; prod uses provisioning)."""
+    """Create missing buckets + set browser-upload CORS (dev/CI convenience;
+    prod uses provisioning)."""
 
     def _ensure() -> None:
         client = s3()
@@ -247,5 +266,12 @@ async def ensure_buckets() -> None:
                         "could not create bucket",
                         extra={"extra_fields": {"bucket": bucket}},
                     )
+            try:
+                client.put_bucket_cors(Bucket=bucket, CORSConfiguration=_browser_cors())
+            except ClientError:
+                logger.warning(
+                    "could not set bucket CORS (browser uploads may fail)",
+                    extra={"extra_fields": {"bucket": bucket}},
+                )
 
     await asyncio.to_thread(_ensure)
