@@ -33,3 +33,15 @@ groups:
           severity: critical
         annotations:
           summary: "An API instance has been unreachable for 2m"
+
+      - alert: ApiRequestsStalled
+        # Requests in flight but nothing completing = a hang/deadlock. Capacity-
+        # independent: no arbitrary in-flight threshold, just "holding, not finishing".
+        expr: |
+          sum(studio_http_requests_in_progress) > 0
+            and sum(rate(studio_http_requests_total[5m])) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API holding in-flight requests but completing none for 5m (stall)"
