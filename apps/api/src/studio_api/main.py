@@ -1,11 +1,12 @@
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
-from studio_api import __version__
+from studio_api import __version__, observability
 from studio_api.agent.router import router as agent_router
 from studio_api.api.health import router as health_router
 from studio_api.auth.router import auth_router, me_router
@@ -90,15 +91,20 @@ def create_app() -> FastAPI:
     ) -> Response:
         request_id = request.headers.get("x-request-id") or new_request_id()
         request_id_var.set(request_id)
+        started = time.perf_counter()
         limited = await rate_limit_request(request)
-        if limited is not None:
-            limited.headers["x-request-id"] = request_id
-            _apply_security_headers(limited, request, settings)
-            return limited
-        response = await call_next(request)
+        response = limited if limited is not None else await call_next(request)
         response.headers["x-request-id"] = request_id
         _apply_security_headers(response, request, settings)
+        observability.record_request(
+            request, response.status_code, time.perf_counter() - started
+        )
         return response
+
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics() -> Response:
+        """Prometheus scrape target (docs/10 §6). Not proxied publicly by nginx."""
+        return observability.render_latest()
 
     register_error_handlers(app)
     app.include_router(health_router, prefix="/api/v1")
