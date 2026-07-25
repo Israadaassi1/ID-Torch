@@ -173,6 +173,10 @@ async def websocket_gateway(websocket: WebSocket) -> None:
             forward_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await forward_task
-        with contextlib.suppress(Exception):
+        # Close quietly no matter what — including when the handler itself is
+        # being cancelled at app shutdown (CancelledError is a BaseException, so
+        # suppress(Exception) alone lets it escape mid-cleanup and surface as a
+        # teardown error).
+        with contextlib.suppress(Exception, asyncio.CancelledError):
             await pubsub.aclose()  # type: ignore[no-untyped-call]  # redis-py stub gap
             await redis.aclose()
