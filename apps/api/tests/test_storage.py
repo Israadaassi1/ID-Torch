@@ -26,6 +26,26 @@ def test_browser_cors_exposes_etag_for_multipart_upload() -> None:
     assert "PUT" in rule["AllowedMethods"]
 
 
+def test_presigned_urls_target_the_public_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Presigned URLs go to the browser; they must use the public endpoint, not
+    the internal one the browser can't resolve. SigV4 binds the host, so this
+    can't be fixed by string-swapping after signing."""
+    from studio_api.settings import get_settings
+
+    monkeypatch.setenv("STUDIO_S3_ENDPOINT", "http://minio:9000")
+    monkeypatch.setenv("STUDIO_S3_PUBLIC_ENDPOINT", "http://localhost:9000")
+    get_settings.cache_clear()
+    storage.reset_client()
+    try:
+        url = storage.presign_put("datasets", "k/p1", "application/octet-stream")
+        assert "localhost:9000" in url and "minio:9000" not in url
+        assert "X-Amz-Signature=" in url  # host is bound into the signature
+        assert storage.s3().meta.endpoint_url == "http://minio:9000"  # server stays internal
+    finally:
+        get_settings.cache_clear()
+        storage.reset_client()
+
+
 async def test_presigned_upload_download_roundtrip() -> None:
     key = f"tests/{uuid.uuid4().hex}/blob.bin"
     payload = b"pytorch-studio-ai \x00\x01\x02 binary payload"

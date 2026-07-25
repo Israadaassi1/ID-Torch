@@ -42,27 +42,48 @@ BUCKETS: tuple[Bucket, ...] = (
 DEFAULT_URL_TTL_SECONDS = 15 * 60  # docs/08-security.md §4: short-lived presigned URLs
 
 _client: "S3Client | None" = None
+_presign_client: "S3Client | None" = None
+
+
+def _build_client(endpoint: str) -> "S3Client":
+    settings = get_settings()
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        aws_access_key_id=settings.s3_access_key,
+        aws_secret_access_key=settings.s3_secret_key,
+        region_name="us-east-1",
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+    )
 
 
 def s3() -> "S3Client":
-    """Cached boto3 client (thread-safe for concurrent use)."""
+    """Cached client on the internal endpoint — server-side ops (thread-safe)."""
     global _client
     if _client is None:
-        settings = get_settings()
-        _client = boto3.client(
-            "s3",
-            endpoint_url=settings.s3_endpoint,
-            aws_access_key_id=settings.s3_access_key,
-            aws_secret_access_key=settings.s3_secret_key,
-            region_name="us-east-1",
-            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
-        )
+        _client = _build_client(get_settings().s3_endpoint)
     return _client
 
 
+def _presigner() -> "S3Client":
+    """Client bound to the *browser-facing* endpoint, used only for presigning.
+
+    In Docker/prod the API reaches storage at an internal host (e.g. minio:9000)
+    the browser can't resolve. SigV4 signs the host, so a URL presigned with the
+    internal client is both unreachable AND would fail signature validation if
+    the host were swapped. We presign with the public endpoint instead; it falls
+    back to s3_endpoint when unset (fine when API and browser share a host)."""
+    global _presign_client
+    if _presign_client is None:
+        settings = get_settings()
+        _presign_client = _build_client(settings.s3_public_endpoint or settings.s3_endpoint)
+    return _presign_client
+
+
 def reset_client() -> None:
-    global _client
+    global _client, _presign_client
     _client = None
+    _presign_client = None
 
 
 @dataclass
@@ -80,7 +101,7 @@ def presign_put(
     expires_seconds: int = DEFAULT_URL_TTL_SECONDS,
 ) -> str:
     """URL the browser PUTs bytes to. Content type is pinned into the signature."""
-    return s3().generate_presigned_url(
+    return _presigner().generate_presigned_url(
         "put_object",
         Params={"Bucket": bucket, "Key": key, "ContentType": content_type},
         ExpiresIn=expires_seconds,
@@ -96,7 +117,9 @@ def presign_get(
     params: dict[str, str] = {"Bucket": bucket, "Key": key}
     if download_name:
         params["ResponseContentDisposition"] = f'attachment; filename="{download_name}"'
-    return s3().generate_presigned_url("get_object", Params=params, ExpiresIn=expires_seconds)
+    return _presigner().generate_presigned_url(
+        "get_object", Params=params, ExpiresIn=expires_seconds
+    )
 
 
 async def stat_object(bucket: Bucket, key: str) -> ObjectStat | None:
@@ -158,7 +181,7 @@ def presign_upload_part(
     part_number: int,
     expires_seconds: int = 60 * 60,
 ) -> str:
-    return s3().generate_presigned_url(
+    return _presigner().generate_presigned_url(
         "upload_part",
         Params={
             "Bucket": bucket,

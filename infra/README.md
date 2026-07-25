@@ -66,5 +66,10 @@ wheels. GPU workers are a separate image (out of scope here).
 - **Prod stack**: `infra/ansible/roles/app/files/compose.prod.yaml` (registry
   images, pre-start migration job, localhost-bound app ports). `docker compose
   config`-validated.
+- **Object storage endpoints**: the API uses `STUDIO_S3_ENDPOINT` (internal,
+  e.g. `minio:9000`) for server-side ops and `STUDIO_S3_PUBLIC_ENDPOINT` (the
+  browser-reachable URL) to presign upload/download URLs. Set the public one in
+  prod; the bucket also needs CORS with `ExposeHeaders: [ETag]` (dev/CI is
+  auto-configured by `ensure_buckets`).
 - **Still needed**: nginx/TLS config, `NEXT_PUBLIC_API_URL` baked at web build
   time, and a real provisioning run against hosts.
