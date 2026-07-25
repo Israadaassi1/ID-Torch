@@ -3,9 +3,9 @@
 import json
 import logging
 import sys
-import time
 import uuid
 from contextvars import ContextVar
+from datetime import UTC, datetime
 from typing import Any
 
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
@@ -13,8 +13,11 @@ request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
+        # ISO-8601 UTC with millisecond precision: orderable within a second and
+        # unambiguously UTC ("Z"), which a bare %H:%M:%S is neither.
+        ts = datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds")
         payload: dict[str, Any] = {
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(record.created)),
+            "ts": ts.replace("+00:00", "Z"),
             "level": record.levelname,
             "logger": record.name,
             "message": record.getMessage(),
