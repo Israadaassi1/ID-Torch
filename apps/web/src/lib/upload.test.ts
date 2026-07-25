@@ -38,9 +38,9 @@ afterEach(() => vi.unstubAllGlobals());
 describe("uploadDatasetFile", () => {
   it("uploads every part and completes with the collected ETags", async () => {
     mockSession(["u1", "u2", "u3"], 100);
-    const fetchMock = vi.fn((_url: string, _init?: RequestInit) =>
-      Promise.resolve(putResponse('"etag-x"')),
-    );
+    const fetchMock = vi.fn<
+      (url: string, init?: RequestInit) => Promise<ReturnType<typeof putResponse>>
+    >(() => Promise.resolve(putResponse('"etag-x"')));
     vi.stubGlobal("fetch", fetchMock);
     const progress: number[] = [];
 
