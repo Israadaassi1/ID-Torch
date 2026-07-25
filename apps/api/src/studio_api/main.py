@@ -92,8 +92,9 @@ def create_app() -> FastAPI:
         request_id = request.headers.get("x-request-id") or new_request_id()
         request_id_var.set(request_id)
         started = time.perf_counter()
-        limited = await rate_limit_request(request)
-        response = limited if limited is not None else await call_next(request)
+        with observability.track_in_progress(request.method):
+            limited = await rate_limit_request(request)
+            response = limited if limited is not None else await call_next(request)
         response.headers["x-request-id"] = request_id
         _apply_security_headers(response, request, settings)
         observability.record_request(

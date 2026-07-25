@@ -14,6 +14,7 @@ async def test_metrics_endpoint_exposes_request_metrics(client: httpx.AsyncClien
         body = r.text
         assert "studio_http_requests_total" in body
         assert "studio_http_request_duration_seconds" in body
+        assert "studio_http_requests_in_progress" in body
         # Labels use the matched route template, not the raw path.
         assert 'route="/health"' in body
 
