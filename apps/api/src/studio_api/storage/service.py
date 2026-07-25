@@ -226,6 +226,11 @@ async def put_json(bucket: Bucket, key: str, payload: object) -> None:
     )
 
 
+async def ping() -> None:
+    """Lightweight reachability check for readiness probes (raises if unreachable)."""
+    await asyncio.to_thread(lambda: s3().list_buckets())
+
+
 async def ensure_buckets() -> None:
     """Create missing buckets (dev/CI convenience; prod uses provisioning)."""
 

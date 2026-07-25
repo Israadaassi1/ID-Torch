@@ -1,17 +1,18 @@
 """Liveness and readiness endpoints.
 
 - /health        : process is up (no dependencies touched)
-- /health/ready  : dependencies reachable (Postgres, Redis)
+- /health/ready  : dependencies reachable (Postgres, Redis, object storage)
 """
 
 import redis.asyncio as aioredis
-from fastapi import APIRouter
+from fastapi import APIRouter, Response, status
 from pydantic import BaseModel
 from sqlalchemy import text
 
 from studio_api import __version__
 from studio_api.db import get_engine
 from studio_api.settings import get_settings
+from studio_api.storage import service as storage
 
 router = APIRouter(tags=["health"])
 
@@ -32,7 +33,7 @@ async def health() -> HealthResponse:
 
 
 @router.get("/health/ready")
-async def ready() -> ReadyResponse:
+async def ready(response: Response) -> ReadyResponse:
     checks: dict[str, str] = {}
 
     try:
@@ -53,5 +54,14 @@ async def ready() -> ReadyResponse:
     except Exception as exc:  # noqa: BLE001
         checks["redis"] = f"error: {type(exc).__name__}"
 
-    status = "ok" if all(v == "ok" for v in checks.values()) else "degraded"
-    return ReadyResponse(status=status, checks=checks)
+    try:
+        await storage.ping()
+        checks["storage"] = "ok"
+    except Exception as exc:  # noqa: BLE001 — readiness reports, never raises
+        checks["storage"] = f"error: {type(exc).__name__}"
+
+    ready = all(v == "ok" for v in checks.values())
+    if not ready:
+        # 503 so orchestrators/load balancers can gate traffic on the status code.
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    return ReadyResponse(status="ok" if ready else "degraded", checks=checks)
