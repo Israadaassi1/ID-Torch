@@ -20,6 +20,23 @@ async def test_health_returns_ok(client: httpx.AsyncClient) -> None:
     assert "version" in body
 
 
+async def test_ready_returns_503_when_a_dependency_is_down(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import studio_api.api.health as health_mod
+
+    async def boom() -> None:
+        raise RuntimeError("storage unreachable")
+
+    monkeypatch.setattr(health_mod.storage, "ping", boom)
+    async with client:
+        response = await client.get("/api/v1/health/ready")
+    assert response.status_code == 503
+    body = response.json()
+    assert body["status"] == "degraded"
+    assert body["checks"]["storage"].startswith("error")
+
+
 async def test_request_id_header_is_echoed(client: httpx.AsyncClient) -> None:
     async with client:
         response = await client.get("/api/v1/health", headers={"x-request-id": "abc123"})
