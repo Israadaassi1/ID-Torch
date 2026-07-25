@@ -41,12 +41,19 @@ and the web app is a pnpm workspace member):
 `.github/workflows/images.yaml` builds and pushes both to GHCR on merge to
 `main` and on `v*` tags, with buildx GHA layer caching.
 
-### Known heavy layer: torch/CUDA
+### torch is CPU-only
 
-The locked `torch` is the default CUDA build (~2 GB of `nvidia-*` wheels), so a
-cold `studio-api` build downloads a lot and can time out on a throttled network.
-The intended fix is a CPU-only torch for the CPU tier via a uv index (a re-lock,
-tracked as a follow-up). The `studio-web` image is light and builds in ~2 min.
+`torch` is pinned to the PyTorch CPU index (`apps/api/pyproject.toml`), so the
+`studio-api` image carries the ~116 MB CPU wheel instead of ~2 GB of CUDA
+wheels. GPU workers are a separate image (out of scope here).
+
+## Observability (docs/10 §6)
+
+- The API exposes Prometheus metrics at **`GET /metrics`** (root path — not
+  proxied publicly by nginx; scrape the api container directly).
+- `monitoring/prometheus.yml` — scrape config for the API + node_exporter.
+- `monitoring/alerts.yml` — alert rules over `studio_http_*` (5xx rate, p95
+  latency vs NFR-1, instance-down).
 
 ## Deployment (P11.4)
 

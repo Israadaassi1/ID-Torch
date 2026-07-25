@@ -1,0 +1,35 @@
+# Alerting rules over the API's /metrics series (studio_http_*). Thresholds
+# track the NFR-1 budgets in docs/01-srs.md.
+groups:
+  - name: studio-api
+    rules:
+      - alert: HighApiErrorRate
+        expr: |
+          sum(rate(studio_http_requests_total{status=~"5.."}[5m]))
+            / sum(rate(studio_http_requests_total[5m])) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API 5xx error rate above 5% over 10m"
+
+      - alert: HighApiLatencyP95
+        # NFR-1: CRUD p95 < 300 ms.
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(studio_http_request_duration_seconds_bucket[5m])) by (le)
+          ) > 0.3
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API p95 latency above 300ms over 10m (NFR-1)"
+
+      - alert: ApiInstanceDown
+        expr: up{job="studio-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "An API instance has been unreachable for 2m"

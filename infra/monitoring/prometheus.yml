@@ -1,0 +1,24 @@
+# Prometheus scrape config (docs/10-devops-deployment.md §6). Scrapes the API's
+# /metrics endpoint plus the node_exporter the Ansible common role installs.
+# Point `targets` at real hostnames/ports for your deployment.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: studio-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"] # each api replica
+
+  - job_name: studio-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets: [] # workers that expose metrics, if enabled
+
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
