@@ -227,7 +227,7 @@ function MessageBubble({ message }: { message: Message }) {
   );
 }
 
-function PlanCard({ planId, onResolved }: { planId: string; onResolved: () => void }) {
+export function PlanCard({ planId, onResolved }: { planId: string; onResolved: () => void }) {
   const queryClient = useQueryClient();
   const [selected, setSelected] = useState<Set<string> | null>(null);
 
