@@ -70,7 +70,7 @@ jobs:
         run: uv run pytest -q
 
   web:
-    name: Web — lint, typecheck, build
+    name: Web — lint, typecheck, test, build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
