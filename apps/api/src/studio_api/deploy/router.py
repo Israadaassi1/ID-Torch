@@ -223,7 +223,8 @@ async def endpoint_predict(
     is_error = False
     result: dict[str, Any] = {}
     try:
-        result = await inference.predict(build.id, build.torchscript_key, body.inputs)
+        dtype = (build.signature or {}).get("dtype", "float32")
+        result = await inference.predict(build.id, build.torchscript_key, body.inputs, dtype)
     except Exception:  # noqa: BLE001 — record the error before surfacing
         is_error = True
         raise

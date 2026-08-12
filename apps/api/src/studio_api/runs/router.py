@@ -247,6 +247,43 @@ async def stop_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> Ru
     return RunResponse.model_validate(run)
 
 
+@router.post("/runs/{run_id}/pause")
+async def pause_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> RunResponse:
+    run = await _resolve_run(session, run_id, user.id, Role.editor)
+    if run.status not in (RunStatus.starting, RunStatus.running):
+        raise ApiError("run.not_pausable", f"Run is {run.status.value}, not running.", 409)
+    # Set intent before cancelling: the executor's cancelled-path checks
+    # this to tell a pause (checkpoint + suspend) apart from a stop.
+    run.status = RunStatus.paused
+    session.add(run)
+    await session.commit()
+    if run.job_id is not None:
+        job = await session.get(Job, run.job_id)
+        if job is not None and job.status in (JobStatus.queued, JobStatus.running):
+            await jobs_service.cancel_job(session, job)
+    await session.refresh(run)
+    return RunResponse.model_validate(run)
+
+
+@router.post("/runs/{run_id}/resume")
+async def resume_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> RunResponse:
+    run = await _resolve_run(session, run_id, user.id, Role.editor)
+    if run.status != RunStatus.paused:
+        raise ApiError("run.not_resumable", f"Run is {run.status.value}, not paused.", 409)
+    run.status = RunStatus.queued
+    session.add(run)
+    await session.commit()
+    job = await jobs_service.enqueue_job(
+        session, "training.run", {"run_id": str(run.id)},
+        project_id=run.project_id, created_by=user.id,
+    )
+    run.job_id = job.id
+    session.add(run)
+    await session.commit()
+    await session.refresh(run)
+    return RunResponse.model_validate(run)
+
+
 @router.get("/runs/{run_id}/metrics")
 async def get_metrics(
     run_id: uuid.UUID,

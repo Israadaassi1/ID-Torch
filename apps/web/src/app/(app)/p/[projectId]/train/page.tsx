@@ -16,6 +16,7 @@ const STATUS_TONE: Record<string, Tone> = {
   succeeded: "success",
   failed: "danger",
   stopped: "warning",
+  paused: "warning",
 };
 
 export default function TrainPage() {
@@ -98,6 +99,15 @@ export default function TrainPage() {
   );
 }
 
+/** Which dataset modality a given model task trains against — the
+ * executor routes on Dataset.modality, so the launch form must only
+ * offer compatible datasets (studio_api.training.executor.execute_training). */
+function modalityForTask(task: string | undefined): "image" | "text" | "tabular" {
+  if (task === "image_classification") return "image";
+  if (task === "text_classification" || task === "seq2seq") return "text";
+  return "tabular";
+}
+
 function LaunchPanel({
   projectId,
   onLaunched,
@@ -106,6 +116,7 @@ function LaunchPanel({
   onLaunched: (runId: string) => void;
 }) {
   const [modelId, setModelId] = useState<string>("");
+  const [datasetId, setDatasetId] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
 
   const models = useQuery({
@@ -120,6 +131,9 @@ function LaunchPanel({
   });
 
   const chosenModel = modelId || models.data?.[0]?.id || "";
+  const chosenModelTask = models.data?.find((m) => m.id === chosenModel)?.task;
+  const modality = modalityForTask(chosenModelTask);
+  const isTabular = modality === "tabular";
 
   const versions = useQuery({
     queryKey: ["model-versions", chosenModel],
@@ -144,9 +158,8 @@ function LaunchPanel({
     },
   });
 
-  const tabular = datasets.data?.filter((d) => d.modality === "tabular") ?? [];
-  const [datasetId, setDatasetId] = useState<string>("");
-  const chosenDataset = datasetId || tabular[0]?.id || "";
+  const compatible = datasets.data?.filter((d) => d.modality === modality) ?? [];
+  const chosenDataset = datasetId || compatible[0]?.id || "";
 
   const datasetVersions = useQuery({
     queryKey: ["versions", chosenDataset],
@@ -165,7 +178,7 @@ function LaunchPanel({
       const modelVersion = versions.data?.[0];
       const datasetVersion = datasetVersions.data?.find((v) => v.status === "ready");
       if (!modelVersion || !datasetVersion) {
-        throw new Error("Pick a model and a ready tabular dataset first.");
+        throw new Error(`Pick a model and a ready ${modality} dataset first.`);
       }
       const { data, error } = await api.POST("/api/v1/projects/{project_id}/runs", {
         params: { path: { project_id: projectId } },
@@ -179,7 +192,7 @@ function LaunchPanel({
             batch_size: Number(form.get("batch_size") ?? 32),
             val_fraction: 0.2,
             label_column: String(form.get("label_column") || "label"),
-            task: "classification",
+            task: chosenModelTask === "tabular_regression" ? "regression" : "classification",
           },
         },
       });
@@ -206,7 +219,10 @@ function LaunchPanel({
         <label className="text-xs text-fg-muted">Model</label>
         <select
           value={chosenModel}
-          onChange={(e) => setModelId(e.target.value)}
+          onChange={(e) => {
+            setModelId(e.target.value);
+            setDatasetId(""); // the compatible dataset list changes with the model's task
+          }}
           className="rounded-lg border border-white/10 bg-elevated px-3 py-2 text-sm text-fg"
         >
           {models.data?.map((m) => (
@@ -215,25 +231,26 @@ function LaunchPanel({
             </option>
           ))}
         </select>
-        <label className="text-xs text-fg-muted">Dataset (tabular)</label>
+        <label className="text-xs text-fg-muted">Dataset ({modality})</label>
         <select
           value={chosenDataset}
           onChange={(e) => setDatasetId(e.target.value)}
           className="rounded-lg border border-white/10 bg-elevated px-3 py-2 text-sm text-fg"
         >
-          {tabular.map((d) => (
+          {compatible.map((d) => (
             <option key={d.id} value={d.id}>
               {d.name}
             </option>
           ))}
+          {compatible.length === 0 && <option value="">no {modality} dataset yet</option>}
         </select>
         <div className="grid grid-cols-3 gap-2">
           <Input name="epochs" type="number" defaultValue={5} min={1} title="epochs" />
           <Input name="lr" type="number" step="any" defaultValue={0.001} title="learning rate" />
           <Input name="batch_size" type="number" defaultValue={32} min={1} title="batch size" />
         </div>
-        <Input name="label_column" defaultValue="label" title="label column" />
-        <Button type="submit" disabled={launch.isPending}>
+        {isTabular && <Input name="label_column" defaultValue="label" title="label column" />}
+        <Button type="submit" disabled={launch.isPending || compatible.length === 0}>
           {launch.isPending ? "Launching…" : "Launch training"}
         </Button>
         <ErrorText>{error}</ErrorText>
@@ -317,6 +334,26 @@ function RunDetail({ projectId, runId }: { projectId: string; runId: string }) {
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["run", runId] }),
   });
 
+  const pause = useMutation({
+    mutationFn: async () => {
+      const { error } = await api.POST("/api/v1/runs/{run_id}/pause", {
+        params: { path: { run_id: runId } },
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["run", runId] }),
+  });
+
+  const resume = useMutation({
+    mutationFn: async () => {
+      const { error } = await api.POST("/api/v1/runs/{run_id}/resume", {
+        params: { path: { run_id: runId } },
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["run", runId] }),
+  });
+
   // Merge REST backfill + live WS points into chart series.
   const merged = new Map<string, Map<number, number>>();
   for (const s of metrics.data ?? []) {
@@ -354,6 +391,8 @@ function RunDetail({ projectId, runId }: { projectId: string; runId: string }) {
 
   const status = run.data?.status ?? "…";
   const isActive = status === "running" || status === "starting" || status === "queued";
+  const canPause = status === "running" || status === "starting";
+  const canResume = status === "paused";
 
   return (
     <div className="flex flex-col gap-4">
@@ -368,16 +407,31 @@ function RunDetail({ projectId, runId }: { projectId: string; runId: string }) {
             </strong>
           </span>
         )}
-        {isActive && (
-          <Button
-            variant="danger"
-            className="ml-auto"
-            onClick={() => stop.mutate()}
-            disabled={stop.isPending}
-          >
-            Stop
-          </Button>
-        )}
+        <div className="ml-auto flex gap-2">
+          {canResume && (
+            <Button onClick={() => resume.mutate()} disabled={resume.isPending}>
+              {resume.isPending ? "Resuming…" : "Resume"}
+            </Button>
+          )}
+          {canPause && (
+            <Button
+              variant="ghost"
+              onClick={() => pause.mutate()}
+              disabled={pause.isPending}
+            >
+              Pause
+            </Button>
+          )}
+          {isActive && (
+            <Button
+              variant="danger"
+              onClick={() => stop.mutate()}
+              disabled={stop.isPending}
+            >
+              Stop
+            </Button>
+          )}
+        </div>
       </div>
 
       {run.data?.failure && (

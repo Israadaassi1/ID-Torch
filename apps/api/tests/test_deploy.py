@@ -173,3 +173,94 @@ async def test_stopped_endpoint_refuses_predictions(client: httpx.AsyncClient) -
             headers={"x-endpoint-key": key},
         )
         assert r.status_code == 503
+
+
+async def _registered_text_version(
+    client: httpx.AsyncClient, user: dict[str, Any], pid: str
+) -> str:
+    from test_training import _sentiment_jsonl
+
+    dataset = await create_dataset(client, user["headers"], pid, "reviews")
+    r = await upload_and_complete(
+        client, user["headers"], dataset["id"], "reviews.jsonl", _sentiment_jsonl()
+    )
+    dsv = r.json()["id"]
+    r = await client.post(
+        f"/api/v1/projects/{pid}/models",
+        json={
+            "name": "sentiment-transformer",
+            "task": "text_classification",
+            "template": "text_classification_transformer",
+            "template_params": {
+                "vocab_size": 200, "seq_len": 16, "num_classes": 2,
+                "embed_dim": 16, "nhead": 2,
+            },
+        },
+        headers=user["headers"],
+    )
+    mv = r.json()["id"]
+    r = await client.post(
+        f"/api/v1/projects/{pid}/runs",
+        json={
+            "model_version_id": mv,
+            "dataset_version_id": dsv,
+            "config": {"epochs": 2, "batch_size": 8, "val_fraction": 0.25},
+        },
+        headers=user["headers"],
+    )
+    run_id = r.json()["id"]
+    assert r.json()["status"] == "succeeded", r.text
+    model_id = (
+        await client.post(
+            f"/api/v1/projects/{pid}/registry",
+            json={"name": f"sentiment-{uuid.uuid4().hex[:8]}"},
+            headers=user["headers"],
+        )
+    ).json()["id"]
+    version = (
+        await client.post(
+            f"/api/v1/registry/{model_id}/versions",
+            json={"run_id": run_id}, headers=user["headers"],
+        )
+    ).json()
+    return version["id"]
+
+
+async def test_text_model_deploys_and_serves_token_inputs(client: httpx.AsyncClient) -> None:
+    """Text models take integer token ids, not floats — export/serving must
+    trace and run with torch.long, not the float32 every other modality
+    uses. This is the regression test for that dtype path."""
+    async with client:
+        user = await make_user(client, "nlp-deployer")
+        pid = await make_project(client, user)
+        version = await _registered_text_version(client, user, pid)
+
+        r = await client.post(
+            f"/api/v1/projects/{pid}/deployments",
+            json={"registry_version_id": version, "name": "sentiment-api"},
+            headers=user["headers"],
+        )
+        assert r.status_code == 201, r.text
+        deployment = r.json()
+        assert deployment["status"] == "healthy", deployment
+        slug = deployment["slug"]
+
+        r = await client.get(f"/api/v1/endpoints/{slug}/metadata")
+        assert r.json()["signature"]["dtype"] == "long"
+
+        key = (
+            await client.post(
+                f"/api/v1/deployments/{deployment['id']}/keys",
+                json={"name": "prod"}, headers=user["headers"],
+            )
+        ).json()["key"]
+
+        token_ids = [1] * 16  # any ids in [0, vocab_size) — just needs to run
+        r = await client.post(
+            f"/api/v1/endpoints/{slug}/predict",
+            json={"inputs": token_ids},
+            headers={"x-endpoint-key": key},
+        )
+        assert r.status_code == 200, r.text
+        pred = r.json()
+        assert len(pred["output"][0]) == 2  # 2-class output

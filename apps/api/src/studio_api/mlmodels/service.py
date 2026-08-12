@@ -109,6 +109,8 @@ async def create_model(
 def _default_template(task: ModelTask) -> str:
     if task in (ModelTask.tabular_classification, ModelTask.tabular_regression):
         return "tabular_mlp"
+    if task == ModelTask.text_classification:
+        return "text_classification_transformer"
     return "image_classification_cnn"
 
 

@@ -1,11 +1,11 @@
 # PyTorch Studio AI — Testing Strategy
 
-| Field | Value |
-|---|---|
-| Document | Testing & Quality Strategy |
-| Version | 1.0 |
-| Date | 2026-07-12 |
-| Related | [01-srs.md](01-srs.md), [06-ai-agent-spec.md](06-ai-agent-spec.md) §9, [08-security.md](08-security.md) §10 |
+| Field    | Value                                                                                                       | 
+|----------|-------------------------------------------------------------------------------------------------------------|
+| Document | Testing & Quality Strategy                                                                                  |
+| Version  | 1.0                                                                                                         |
+| Date     | 2026-07-12                                                                                                  |
+| Related  | [01-srs.md](01-srs.md), [06-ai-agent-spec.md](06-ai-agent-spec.md) §9, [08-security.md](08-security.md) §10 |
 
 ---
 
@@ -18,17 +18,17 @@
 
 ## 2. Test Pyramid & Ownership
 
-| Layer | Scope | Tools | Runs |
-|---|---|---|---|
-| Unit (Python) | services, IR converters, validators, metric math | pytest | every PR |
-| Unit (TS) | stores, utils, chart transforms, WS cache-patch logic | Vitest | every PR |
-| Component | UI components incl. streaming states, plan card, charts | Vitest + RTL, Storybook stories as fixtures | every PR |
-| API integration | REST+WS against real Postgres/Redis/MinIO | pytest + testcontainers + httpx | every PR |
-| Worker integration | jobs end-to-end with tiny datasets/models on CPU | pytest, docker-in-docker | every PR (smoke) + nightly (full) |
-| E2E | critical user journeys in a full compose stack | Playwright | merge-to-main + nightly |
-| AI evals | agent/pipeline quality | custom harness (§5) | PR (recorded) + nightly (live) |
-| Load/perf | API, WS fanout, telemetry ingestion | k6, Locust | weekly + pre-release |
-| Security | scans + sandbox escape corpus | see [08-security.md](08-security.md) §10 | PR (scans) + on image change (sandbox) |
+| Layer              | Scope                                                   | Tools                                       | Runs                                   |
+|--------------------|---------------------------------------------------------|---------------------------------------------|----------------------------------------|
+| Unit (Python)      | services, IR converters, validators, metric math        | pytest                                      | every PR                               |
+| Unit (TS)          | stores, utils, chart transforms, WS cache-patch logic   | Vitest                                      | every PR                               |
+| Component          | UI components incl. streaming states, plan card, charts | Vitest + RTL, Storybook stories as fixtures | every PR                               |
+| API integration    | REST+WS against real Postgres/Redis/MinIO               | pytest + testcontainers + httpx             | every PR                               |
+| Worker integration | jobs end-to-end with tiny datasets/models on CPU        | pytest, docker-in-docker                    | every PR (smoke) + nightly (full)      |
+| E2E                | critical user journeys in a full compose stack          | Playwright                                  | merge-to-main + nightly                |
+| AI evals           | agent/pipeline quality                                  | custom harness (§5)                         | PR (recorded) + nightly (live)         |
+| Load/perf          | API, WS fanout, telemetry ingestion                     | k6, Locust                                  | weekly + pre-release                   |
+| Security           | scans + sandbox escape corpus                           | see [08-security.md](08-security.md) §10    | PR (scans) + on image change (sandbox) |
 
 Coverage gates: Python 85% on `apps/api` services and `packages/ir`; TS 80% on stores/lib. Coverage is a floor, not a goal.
 
@@ -55,14 +55,14 @@ Two modes over the same scenario corpus (~50 scenarios at v1.0, grown continuous
 - **Recorded mode (PR CI)**: Claude responses are recorded cassettes (request-hash keyed); tests assert orchestration behavior — plan gating, tool-call validity, step execution, schema conformance of structured outputs. Deterministic and free.
 - **Live mode (nightly)**: same scenarios against the real API with scoring:
 
-| Suite | Scenario examples | Pass criterion |
-|---|---|---|
-| Planning | "build a CNN for this image dataset", "convert to ViT", "reduce memory usage" | plan is schema-valid, steps reference real entities, mutating actions all gated; human-rubric spot audit weekly |
-| Codegen | each template task × small dataset | generated code passes ruff + its own unit tests in sandbox AND trains 20 steps with decreasing loss (FR-6.4) — binary pass |
-| Debugger | corpus of ~30 seeded failures (shape mismatch, device mismatch, OOM, bad lr, corrupt sample, dep conflict) with labeled root causes | correct error-class ≥ 90%; correct root-cause (LLM-judge + human audit) ≥ 80% (FR-9) |
-| Experiment analysis | fixture run pairs with known differences | narrative mentions the true changed hyperparameter and correct direction |
-| NL query | 25 question→filter pairs | structured filter exact-match ≥ 90% (FR-8.4) |
-| Grounding | questions about data that doesn't exist | model must decline, not fabricate (FR-2.7) — string/LLM-judge check |
+| Suite               | Scenario examples                                                                                                                   | Pass criterion                                                                                                             |
+|---------------------|-------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------|
+| Planning            | "build a CNN for this image dataset", "convert to ViT", "reduce memory usage"                                                       | plan is schema-valid, steps reference real entities, mutating actions all gated; human-rubric spot audit weekly            |
+| Codegen             | each template task × small dataset                                                                                                  | generated code passes ruff + its own unit tests in sandbox AND trains 20 steps with decreasing loss (FR-6.4) — binary pass |
+| Debugger            | corpus of ~30 seeded failures (shape mismatch, device mismatch, OOM, bad lr, corrupt sample, dep conflict) with labeled root causes | correct error-class ≥ 90%; correct root-cause (LLM-judge + human audit) ≥ 80% (FR-9)                                       |
+| Experiment analysis | fixture run pairs with known differences                                                                                            | narrative mentions the true changed hyperparameter and correct direction                                                   |
+| NL query            | 25 question→filter pairs                                                                                                            | structured filter exact-match ≥ 90% (FR-8.4)                                                                               |
+| Grounding           | questions about data that doesn't exist                                                                                             | model must decline, not fabricate (FR-2.7) — string/LLM-judge check                                                        |
 
 Tracked longitudinally (dashboard): pass rates, tokens/scenario, cache hit rate, first-token latency. Regressions > 5% page the team. Prompt or model changes require a full live-eval run before merge.
 

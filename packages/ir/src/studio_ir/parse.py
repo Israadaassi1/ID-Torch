@@ -11,7 +11,7 @@ model as custom code with an opaque diagram node (never an error).
 import ast
 from typing import Any
 
-from studio_ir.schema import LAYER_SPECS, LayerNode, ModelIR
+from studio_ir.schema import FORCE_BATCH_FIRST, LAYER_SPECS, LayerNode, ModelIR
 
 
 def parse_model_code(source: str, input_shape: list[int] | None = None) -> ModelIR | None:
@@ -105,6 +105,10 @@ def _parse_init(cls: ast.ClassDef) -> dict[str, tuple[str, dict[str, Any]]] | No
         params = _literal_kwargs(call, layer_type)
         if params is None:
             return None
+        if layer_type in FORCE_BATCH_FIRST:
+            # Codegen always adds this; it's an implementation detail of
+            # this platform's tensor convention, not a real IR param.
+            params.pop("batch_first", None)
         layers[target.attr] = (layer_type, params)
     return layers or None
 

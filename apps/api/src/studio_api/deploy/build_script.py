@@ -15,7 +15,8 @@ import torch
 
 workspace = Path(sys.argv[1])
 config = json.loads((workspace / "export_config.json").read_text())
-input_shape = config["input_shape"]  # e.g. [4] or [3, 32, 32]
+input_shape = config["input_shape"]  # e.g. [4], [3, 32, 32], or [seq_len]
+vocab_size = config.get("vocab_size")  # set only for token-input (text) models
 
 # Load the model class from the snapshot (entrypoint "model.py:Model").
 entry_file, entry_attr = config["entrypoint"].split(":")
@@ -28,12 +29,18 @@ state = torch.load(workspace / "checkpoint.pt", map_location="cpu", weights_only
 model.load_state_dict(state)
 model.eval()
 
-example = torch.randn(2, *input_shape)
+if vocab_size:
+    example = torch.randint(0, vocab_size, (2, *input_shape))
+else:
+    example = torch.randn(2, *input_shape)
 with torch.no_grad():
     reference = model(example)
 
-# TorchScript.
-scripted = torch.jit.trace(model, example)
+# TorchScript. check_trace=False: TransformerEncoderLayer's fused inference
+# fastpath makes trace()'s own consistency re-run flag a false-positive
+# mismatch even though the model is fully deterministic — the explicit
+# parity check below (not this) is what actually gates correctness.
+scripted = torch.jit.trace(model, example, check_trace=False)
 scripted.save(str(workspace / "outputs" / "model.ts"))
 with torch.no_grad():
     ts_out = torch.jit.load(str(workspace / "outputs" / "model.ts"))(example)

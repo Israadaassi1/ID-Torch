@@ -44,15 +44,22 @@ def evict(build_id: uuid.UUID) -> None:
 
 
 async def predict(
-    build_id: uuid.UUID, torchscript_key: str, inputs: list[list[float]] | list[float]
+    build_id: uuid.UUID,
+    torchscript_key: str,
+    inputs: list[list[float]] | list[float],
+    dtype: str = "float32",
 ) -> dict[str, Any]:
-    """Run a forward pass. `inputs` is a single sample or a batch."""
+    """Run a forward pass. `inputs` is a single sample or a batch. `dtype`
+    must match what the build was traced with — "long" for token-input
+    (text) models, since the traced graph's first op (nn.Embedding) rejects
+    anything else; "float32" for everything else."""
     module = await _load_module(build_id, torchscript_key)
 
     def _run() -> dict[str, Any]:
         import torch
 
-        tensor = torch.tensor(inputs, dtype=torch.float32)
+        torch_dtype = torch.long if dtype == "long" else torch.float32
+        tensor = torch.tensor(inputs, dtype=torch_dtype)
         if tensor.dim() == 1:
             tensor = tensor.unsqueeze(0)  # single sample → batch of 1
         with torch.no_grad():

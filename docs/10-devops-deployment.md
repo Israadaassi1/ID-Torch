@@ -1,21 +1,21 @@
 # PyTorch Studio AI — DevOps, Environments & Deployment
 
-| Field | Value |
-|---|---|
-| Document | DevOps / CI-CD / Operations |
-| Version | 1.0 |
-| Date | 2026-07-12 |
-| Related | [02-architecture.md](02-architecture.md), [03-tech-stack.md](03-tech-stack.md), [08-security.md](08-security.md) |
+| Field    | Value                                                                                                            |
+|----------|------------------------------------------------------------------------------------------------------------------|
+| Document | DevOps / CI-CD / Operations                                                                                      |
+| Version  | 1.0                                                                                                              |
+| Date     | 2026-07-12                                                                                                       |
+| Related  | [02-architecture.md](02-architecture.md), [03-tech-stack.md](03-tech-stack.md), [08-security.md](08-security.md) |
 
 ---
 
 ## 1. Environments
 
-| Env | Purpose | Infra | Data |
-|---|---|---|---|
-| **dev** | local development | Docker Compose (`infra/compose.dev.yaml`): Postgres, Redis, MinIO, Mailpit, api (reload), web (dev server), 1 CPU worker; optional GPU worker if host has CUDA | seeded fixtures (`make seed`) |
-| **staging** | pre-release validation | single VM (or small pair) mirroring prod topology; mocked-Claude profile switchable to live | anonymized synthetic data |
-| **prod** | users | see §4 | real |
+| Env         | Purpose                | Infra                                                                                                                                                          | Data                          |
+|-------------|------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------|
+| **dev**     | local development      | Docker Compose (`infra/compose.dev.yaml`): Postgres, Redis, MinIO, Mailpit, api (reload), web (dev server), 1 CPU worker; optional GPU worker if host has CUDA | seeded fixtures (`make seed`) |
+| **staging** | pre-release validation | single VM (or small pair) mirroring prod topology; mocked-Claude profile switchable to live                                                                    | anonymized synthetic data     |
+| **prod**    | users                  | see §4                                                                                                                                                         | real                          |
 
 Dev on Windows: everything runs in Docker/WSL2; no host-native services required. `make up` / `make down` / `make test` are the only commands a new contributor needs.
 
@@ -53,14 +53,14 @@ Conventions: trunk-based development, short-lived branches, squash merges, Conve
 
 ## 3. Images & Artifacts
 
-| Image | Contents | Built |
-|---|---|---|
-| `studio-web` | Next.js standalone build behind node | per merge |
-| `studio-api` | FastAPI + gateway | per merge |
-| `studio-worker-cpu` | Celery + analysis deps | per merge |
-| `studio-worker-gpu` | Celery + CUDA + PyTorch | per merge (heavy layers cached) |
+| Image                            | Contents                                                                                      | Built                                        |
+|----------------------------------|-----------------------------------------------------------------------------------------------|----------------------------------------------|
+| `studio-web`                     | Next.js standalone build behind node                                                          | per merge                                    |
+| `studio-api`                     | FastAPI + gateway                                                                             | per merge                                    |
+| `studio-worker-cpu`              | Celery + analysis deps                                                                        | per merge                                    |
+| `studio-worker-gpu`              | Celery + CUDA + PyTorch                                                                       | per merge (heavy layers cached)              |
 | `studio-runtime:pt{ver}-cu{ver}` | **sandbox base** — PyTorch, torchvision/audio, timm, transformers, torchmetrics, captum, shap | weekly rebuild + on-demand; pinned by digest |
-| `studio-serving-{cpu,gpu}` | inference server base | weekly |
+| `studio-serving-{cpu,gpu}`       | inference server base                                                                         | weekly                                       |
 
 All images: multi-stage builds, non-root, SBOM generated (syft), scanned (trivy) with severity gate.
 
@@ -99,14 +99,14 @@ All images: multi-stage builds, non-root, SBOM generated (syft), scanned (trivy)
 
 ## 6. Observability Stack
 
-| Concern | Tooling | Notes |
-|---|---|---|
-| Metrics | Prometheus (+ node/postgres/redis exporters, cadvisor, DCGM exporter for GPUs) | scrape API, workers, gateway, serving plane |
-| Dashboards | Grafana (provisioned as code in `infra/grafana/`) | API latency, queue depths, GPU utilization/temp, WS connections, AI token spend, cache hit rate, per-endpoint serving metrics |
-| Alerts | Alertmanager → email/Slack | API 5xx rate, p95 breach, queue backlog age, GPU host down, disk >80%, cert expiry, AI eval regression, refresh-token reuse |
-| Logs | JSON to stdout → Loki (promtail) | request IDs correlate API↔worker↔sandbox |
-| Traces | OpenTelemetry → Tempo | API→Celery span links |
-| Errors | Sentry (web + api + workers) | release-tagged |
+| Concern    | Tooling                                                                        | Notes                                                                                                                         |
+|------------|--------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------|
+| Metrics    | Prometheus (+ node/postgres/redis exporters, cadvisor, DCGM exporter for GPUs) | scrape API, workers, gateway, serving plane                                                                                   |
+| Dashboards | Grafana (provisioned as code in `infra/grafana/`)                              | API latency, queue depths, GPU utilization/temp, WS connections, AI token spend, cache hit rate, per-endpoint serving metrics |
+| Alerts     | Alertmanager → email/Slack                                                     | API 5xx rate, p95 breach, queue backlog age, GPU host down, disk >80%, cert expiry, AI eval regression, refresh-token reuse   |
+| Logs       | JSON to stdout → Loki (promtail)                                               | request IDs correlate API↔worker↔sandbox                                                                                      |
+| Traces     | OpenTelemetry → Tempo                                                          | API→Celery span links                                                                                                         |
+| Errors     | Sentry (web + api + workers)                                                   | release-tagged                                                                                                                |
 
 SLOs: control-plane availability 99.5%/mo; API p95 < 300ms; telemetry latency < 2s. Error budgets reviewed monthly.
 

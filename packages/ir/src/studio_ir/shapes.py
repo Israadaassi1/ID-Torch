@@ -142,6 +142,75 @@ def infer_node(node: LayerNode, shape: Shape) -> tuple[Shape, int]:
         dim = int(p["embedding_dim"])
         return (shape[0], dim), int(p["num_embeddings"]) * dim
 
+    if t in ("LSTM", "GRU"):
+        if len(shape) != 2:
+            raise ShapeError(f"{node.id}: {t} expects (seq_len, input_size), got {list(shape)}.")
+        seq_len, input_size = shape
+        if input_size != p["input_size"]:
+            raise ShapeError(
+                f"{node.id}: {t} input_size={p['input_size']} but the incoming "
+                f"feature size is {input_size}."
+            )
+        hidden = int(p["hidden_size"])
+        num_layers = int(p.get("num_layers", 1))
+        bidirectional = bool(p.get("bidirectional", False))
+        directions = 2 if bidirectional else 1
+        gates = 4 if t == "LSTM" else 3
+        params = 0
+        layer_input = input_size
+        for _ in range(num_layers):
+            for _ in range(directions):
+                params += gates * hidden * (layer_input + hidden + 2)
+            layer_input = hidden * directions
+        # Many-to-one: only the final hidden state feeds the rest of the
+        # graph (the usual RNN-for-classification pooling), not the full
+        # per-step sequence.
+        return (hidden * directions,), params
+
+    if t == "MultiheadAttention":
+        if len(shape) != 2:
+            raise ShapeError(
+                f"{node.id}: MultiheadAttention expects (seq_len, embed_dim), got {list(shape)}."
+            )
+        seq_len, embed_dim = shape
+        if embed_dim != p["embed_dim"]:
+            raise ShapeError(
+                f"{node.id}: MultiheadAttention embed_dim={p['embed_dim']} but the "
+                f"incoming feature size is {embed_dim}."
+            )
+        if embed_dim % p["num_heads"] != 0:
+            raise ShapeError(
+                f"{node.id}: embed_dim={embed_dim} must be divisible by "
+                f"num_heads={p['num_heads']}."
+            )
+        # in_proj (Q/K/V combined) + out_proj.
+        params = 4 * embed_dim * embed_dim + 4 * embed_dim
+        return (seq_len, embed_dim), params  # self-attention preserves shape
+
+    if t == "TransformerEncoderLayer":
+        if len(shape) != 2:
+            raise ShapeError(
+                f"{node.id}: TransformerEncoderLayer expects (seq_len, d_model), "
+                f"got {list(shape)}."
+            )
+        seq_len, d_model = shape
+        if d_model != p["d_model"]:
+            raise ShapeError(
+                f"{node.id}: TransformerEncoderLayer d_model={p['d_model']} but the "
+                f"incoming feature size is {d_model}."
+            )
+        if d_model % p["nhead"] != 0:
+            raise ShapeError(
+                f"{node.id}: d_model={d_model} must be divisible by nhead={p['nhead']}."
+            )
+        dim_feedforward = int(p.get("dim_feedforward", 2048))
+        attn_params = 4 * d_model * d_model + 4 * d_model
+        ff_params = (d_model * dim_feedforward + dim_feedforward) + (
+            dim_feedforward * d_model + d_model
+        )
+        norm_params = 2 * (2 * d_model)  # two LayerNorms
+        return (seq_len, d_model), attn_params + ff_params + norm_params
+
     raise IrValidationError(f"No shape rule for layer type {t!r}.")
 
 
