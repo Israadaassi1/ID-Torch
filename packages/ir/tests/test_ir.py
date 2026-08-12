@@ -206,6 +206,179 @@ class Net(nn.Module):
     assert report.output_shape == [3]
 
 
+# --- Sequence layers: LSTM/GRU/MultiheadAttention/TransformerEncoderLayer ----
+
+
+def _embedding(dim: int) -> LayerNode:
+    return LayerNode(
+        id="emb", type="Embedding", params={"num_embeddings": 50, "embedding_dim": dim}
+    )
+
+
+def _rnn_ir(rnn_layer: LayerNode, hidden_out: int) -> ModelIR:
+    """An Embedding feeding an LSTM/GRU node, whose input_size must match
+    the embedding_dim."""
+    return ModelIR(
+        name="TextClf",
+        input_shape=[10],
+        nodes=[
+            LayerNode(
+                id="emb", type="Embedding",
+                params={"num_embeddings": 50, "embedding_dim": rnn_layer.params["input_size"]},
+                inputs=[],
+            ),
+            rnn_layer,
+            LayerNode(
+                id="head", type="Linear",
+                params={"in_features": hidden_out, "out_features": 3},
+                inputs=[rnn_layer.id],
+            ),
+        ],
+        output="head",
+    )
+
+
+def test_lstm_shape_is_final_hidden_state() -> None:
+    lstm = LayerNode(
+        id="rnn", type="LSTM",
+        params={"input_size": 8, "hidden_size": 16}, inputs=["emb"],
+    )
+    report = build_shape_report(_rnn_ir(lstm, hidden_out=16))
+    by_id = {n.id: n for n in report.nodes}
+    assert by_id["rnn"].output_shape == [16]
+    # 1 layer, 1 direction: 4 gates * hidden * (input + hidden + 2)
+    assert by_id["rnn"].param_count == 4 * 16 * (8 + 16 + 2)
+
+
+def test_lstm_bidirectional_doubles_hidden_output() -> None:
+    lstm = LayerNode(
+        id="rnn", type="LSTM",
+        params={"input_size": 8, "hidden_size": 16, "bidirectional": True}, inputs=["emb"],
+    )
+    report = build_shape_report(_rnn_ir(lstm, hidden_out=32))
+    by_id = {n.id: n for n in report.nodes}
+    assert by_id["rnn"].output_shape == [32]  # 16 * 2 directions
+
+
+def test_gru_shape_and_params() -> None:
+    gru = LayerNode(
+        id="rnn", type="GRU",
+        params={"input_size": 8, "hidden_size": 12}, inputs=["emb"],
+    )
+    report = build_shape_report(_rnn_ir(gru, hidden_out=12))
+    by_id = {n.id: n for n in report.nodes}
+    assert by_id["rnn"].output_shape == [12]
+    assert by_id["rnn"].param_count == 3 * 12 * (8 + 12 + 2)  # 3 gates for GRU
+
+
+def test_multihead_attention_preserves_shape() -> None:
+    ir = ModelIR(
+        input_shape=[10],
+        nodes=[
+            _embedding(8),
+            LayerNode(
+                id="mha", type="MultiheadAttention",
+                params={"embed_dim": 8, "num_heads": 2}, inputs=["emb"],
+            ),
+        ],
+        output="mha",
+    )
+    report = build_shape_report(ir)
+    assert report.output_shape == [10, 8]  # (seq_len, embed_dim) unchanged
+
+
+def test_multihead_attention_rejects_indivisible_heads() -> None:
+    ir = ModelIR(
+        input_shape=[10],
+        nodes=[
+            _embedding(7),
+            LayerNode(
+                id="mha", type="MultiheadAttention",
+                params={"embed_dim": 7, "num_heads": 2}, inputs=["emb"],
+            ),
+        ],
+        output="mha",
+    )
+    with pytest.raises(ShapeError, match="must be divisible by"):
+        build_shape_report(ir)
+
+
+def test_transformer_encoder_layer_preserves_shape() -> None:
+    ir = ModelIR(
+        input_shape=[10],
+        nodes=[
+            _embedding(8),
+            LayerNode(
+                id="enc", type="TransformerEncoderLayer",
+                params={"d_model": 8, "nhead": 2, "dim_feedforward": 16}, inputs=["emb"],
+            ),
+        ],
+        output="enc",
+    )
+    report = build_shape_report(ir)
+    assert report.output_shape == [10, 8]
+    assert report.nodes[-1].param_count > 0
+
+
+def test_lstm_forward_uses_final_hidden_state_and_batch_first() -> None:
+    lstm = LayerNode(
+        id="rnn", type="LSTM", params={"input_size": 8, "hidden_size": 16}, inputs=["emb"],
+    )
+    code = render_model_code(_rnn_ir(lstm, hidden_out=16))
+    assert "nn.LSTM(input_size=8, hidden_size=16, batch_first=True)" in code
+    assert "_, (h_n, _c_n) = self.rnn(x)" in code
+    assert "x = h_n[-1]" in code
+
+
+def test_multihead_attention_forward_uses_self_attention_and_discards_weights() -> None:
+    ir = ModelIR(
+        input_shape=[10],
+        nodes=[
+            _embedding(8),
+            LayerNode(
+                id="mha", type="MultiheadAttention",
+                params={"embed_dim": 8, "num_heads": 2}, inputs=["emb"],
+            ),
+        ],
+        output="mha",
+    )
+    code = render_model_code(ir)
+    assert "x, _ = self.mha(x, x, x)" in code
+
+
+def test_transformer_encoder_layer_round_trips() -> None:
+    """Unlike LSTM/GRU/MHA, TransformerEncoderLayer's forward is a plain
+    single-line call — it fits the generic x = self.<id>(x) pattern, so it
+    round-trips through parse_model_code like any other layer."""
+    ir = ModelIR(
+        name="Enc",
+        input_shape=[10],
+        nodes=[
+            _embedding(8),
+            LayerNode(
+                id="enc", type="TransformerEncoderLayer",
+                params={"d_model": 8, "nhead": 2}, inputs=["emb"],
+            ),
+        ],
+        output="enc",
+    )
+    code = render_model_code(ir)
+    parsed = parse_model_code(code)
+    assert parsed is not None
+    assert parsed.model_dump() == ir.model_dump()
+
+
+def test_lstm_forward_is_opaque_on_reparse() -> None:
+    """LSTM's tuple-unpacking forward doesn't match the sequential x = self.
+    <id>(x) pattern the extractor recognizes — it becomes custom/opaque code
+    rather than round-tripping, which is the documented, safe fallback."""
+    lstm = LayerNode(
+        id="rnn", type="LSTM", params={"input_size": 8, "hidden_size": 16}, inputs=["emb"],
+    )
+    code = render_model_code(_rnn_ir(lstm, hidden_out=16))
+    assert parse_model_code(code) is None
+
+
 def test_parse_custom_code_returns_none_not_error() -> None:
     custom = """
 import torch

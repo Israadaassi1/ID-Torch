@@ -670,6 +670,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/runs/{run_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Pause Run */
+        post: operations["pause_run_api_v1_runs__run_id__pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/runs/{run_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resume Run */
+        post: operations["resume_run_api_v1_runs__run_id__resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/runs/{run_id}/metrics": {
         parameters: {
             query?: never;
@@ -1229,6 +1263,28 @@ export interface paths {
         get: operations["list_explanations_api_v1_registry_versions__version_id__explanations_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/registry-versions/{version_id}/predict-sample": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Predict Sample Endpoint
+         * @description Prediction inspector (FR-11.5): run the checkpoint on one sample and
+         *     return its confidence distribution — synchronous, no job/Explanation
+         *     row, since a single forward pass is fast enough to answer inline.
+         */
+        post: operations["predict_sample_endpoint_api_v1_registry_versions__version_id__predict_sample_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1951,6 +2007,14 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** ExplainRequest */
+        ExplainRequest: {
+            /**
+             * Method
+             * @default permutation_importance
+             */
+            method: string;
+        };
         /** ExplanationResponse */
         ExplanationResponse: {
             /**
@@ -2256,6 +2320,26 @@ export interface components {
             /** Inputs */
             inputs: number[][] | number[];
         };
+        /** PredictSampleRequest */
+        PredictSampleRequest: {
+            /** Inputs */
+            inputs?: number[] | null;
+            /** Image Base64 */
+            image_base64?: string | null;
+            /** Text */
+            text?: string | null;
+        };
+        /** PredictSampleResponse */
+        PredictSampleResponse: {
+            /** Predicted Class */
+            predicted_class: unknown;
+            /** Confidence */
+            confidence: number;
+            /** Probabilities */
+            probabilities: number[];
+            /** Classes */
+            classes?: string[] | null;
+        };
         /** ProjectResponse */
         ProjectResponse: {
             /**
@@ -2469,7 +2553,7 @@ export interface components {
          * RunStatus
          * @enum {string}
          */
-        RunStatus: "queued" | "starting" | "running" | "succeeded" | "failed" | "stopped";
+        RunStatus: "queued" | "starting" | "running" | "succeeded" | "failed" | "stopped" | "paused";
         /** SaveCodeRequest */
         SaveCodeRequest: {
             /** Files */
@@ -4246,6 +4330,68 @@ export interface operations {
             };
         };
     };
+    pause_run_api_v1_runs__run_id__pause_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resume_run_api_v1_runs__run_id__resume_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_metrics_api_v1_runs__run_id__metrics_get: {
         parameters: {
             query?: {
@@ -5401,7 +5547,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ExplainRequest"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             201: {
@@ -5441,6 +5591,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ExplanationResponse"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    predict_sample_endpoint_api_v1_registry_versions__version_id__predict_sample_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                version_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PredictSampleRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PredictSampleResponse"];
                 };
             };
             /** @description Validation Error */

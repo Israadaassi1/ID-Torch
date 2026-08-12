@@ -29,6 +29,7 @@ class RunStatus(enum.StrEnum):
     succeeded = "succeeded"
     failed = "failed"
     stopped = "stopped"
+    paused = "paused"
 
 
 class MetricSplit(enum.StrEnum):

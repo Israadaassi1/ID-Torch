@@ -1,12 +1,12 @@
 # PyTorch Studio AI — Security Specification
 
-| Field | Value |
-|---|---|
-| Document | Security & Threat Model |
-| Version | 1.0 |
-| Date | 2026-07-12 |
-| Baseline | OWASP ASVS Level 2 alignment |
-| Related | [01-srs.md](01-srs.md) NFR-4, [02-architecture.md](02-architecture.md) §4, [06-ai-agent-spec.md](06-ai-agent-spec.md) §8 |
+| Field    | Value                                                                                                                    |
+|----------|--------------------------------------------------------------------------------------------------------------------------|
+| Document | Security & Threat Model                                                                                                  |
+| Version  | 1.0                                                                                                                      |
+| Date     | 2026-07-12                                                                                                               |
+| Baseline | OWASP ASVS Level 2 alignment                                                                                             |
+| Related  | [01-srs.md](01-srs.md) NFR-4, [02-architecture.md](02-architecture.md) §4, [06-ai-agent-spec.md](06-ai-agent-spec.md) §8 |
 
 ---
 
@@ -14,16 +14,16 @@
 
 The platform's defining risk: **it executes arbitrary user- and AI-generated Python by design.** Everything else is standard SaaS security. Ranked threats:
 
-| # | Threat | Vector | Primary control |
-|---|---|---|---|
-| T1 | Sandbox escape / lateral movement | malicious training code | container hardening (§3), no-network, gVisor |
-| T2 | Secret exfiltration | code reading env/mounts; prompt injection steering the agent | secrets never enter sandboxes; agent guardrails (§5) |
-| T3 | Cross-tenant data access | IDOR, broken RBAC | server-side RBAC on every route, UUIDv7 ids + ownership checks in queries (§4) |
-| T4 | Prompt injection via data | dataset contents / logs instructing the agent | untrusted-data framing + plan approval gate (§5) |
-| T5 | Resource abuse (cryptomining, DoS) | free GPU compute | quotas, no-network sandboxes, job time limits (§3) |
-| T6 | Supply chain | malicious PyPI packages in user envs | pinned base images; allowlisted package proxy at build time only |
-| T7 | Endpoint abuse | deployed model endpoints scraped/flooded | endpoint keys, rate limits, isolation from control plane |
-| T8 | Credential theft | token/key leakage | short-lived JWTs, hashed keys, rotation, audit log |
+| #  | Threat                             | Vector                                                       | Primary control                                                                |
+|----|------------------------------------|--------------------------------------------------------------|--------------------------------------------------------------------------------|
+| T1 | Sandbox escape / lateral movement  | malicious training code                                      | container hardening (§3), no-network, gVisor                                   |
+| T2 | Secret exfiltration                | code reading env/mounts; prompt injection steering the agent | secrets never enter sandboxes; agent guardrails (§5)                           |
+| T3 | Cross-tenant data access           | IDOR, broken RBAC                                            | server-side RBAC on every route, UUIDv7 ids + ownership checks in queries (§4) |
+| T4 | Prompt injection via data          | dataset contents / logs instructing the agent                | untrusted-data framing + plan approval gate (§5)                               |
+| T5 | Resource abuse (cryptomining, DoS) | free GPU compute                                             | quotas, no-network sandboxes, job time limits (§3)                             |
+| T6 | Supply chain                       | malicious PyPI packages in user envs                         | pinned base images; allowlisted package proxy at build time only               |
+| T7 | Endpoint abuse                     | deployed model endpoints scraped/flooded                     | endpoint keys, rate limits, isolation from control plane                       |
+| T8 | Credential theft                   | token/key leakage                                            | short-lived JWTs, hashed keys, rotation, audit log                             |
 
 ## 2. Authentication & Authorization
 
@@ -39,17 +39,17 @@ The platform's defining risk: **it executes arbitrary user- and AI-generated Pyt
 
 Applies to: training runs, HPO trials, XAI jobs, codegen test execution, `run_sandbox` agent tool.
 
-| Control | Setting |
-|---|---|
-| Runtime | Docker with gVisor (`runsc`) where host supports it; otherwise hardened runc |
-| User | non-root fixed UID, `no-new-privileges` |
-| Capabilities | `--cap-drop ALL` |
-| Filesystem | read-only rootfs; writable tmpfs `/tmp` (size-capped); bind mounts: dataset (ro), `/workspace` (code, ro), `/outputs` (rw, quota) |
-| Network | `--network none`. No exceptions at runtime. Pretrained weights & packages are fetched by the **build step** (trusted worker code) through an allowlisted proxy (PyPI mirror, HF hub, torchvision zoo) and mounted read-only |
-| Resources | cgroup CPU/RAM caps, GPU via device requests (exclusive or MIG slice), disk quota, wall-clock timeout (default 12h, configurable ≤ quota), PID limit |
-| Secrets | none mounted; env is scrubbed; the only egress is the metrics Unix socket to the worker |
-| Images | pinned digest base images rebuilt weekly (CVE scan via trivy in CI) |
-| Seccomp | default Docker profile minimum |
+| Control      | Setting                                                                                                                                                                                                                     |
+|--------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Runtime      | Docker with gVisor (`runsc`) where host supports it; otherwise hardened runc                                                                                                                                                |
+| User         | non-root fixed UID, `no-new-privileges`                                                                                                                                                                                     |
+| Capabilities | `--cap-drop ALL`                                                                                                                                                                                                            |
+| Filesystem   | read-only rootfs; writable tmpfs `/tmp` (size-capped); bind mounts: dataset (ro), `/workspace` (code, ro), `/outputs` (rw, quota)                                                                                           |
+| Network      | `--network none`. No exceptions at runtime. Pretrained weights & packages are fetched by the **build step** (trusted worker code) through an allowlisted proxy (PyPI mirror, HF hub, torchvision zoo) and mounted read-only |
+| Resources    | cgroup CPU/RAM caps, GPU via device requests (exclusive or MIG slice), disk quota, wall-clock timeout (default 12h, configurable ≤ quota), PID limit                                                                        |
+| Secrets      | none mounted; env is scrubbed; the only egress is the metrics Unix socket to the worker                                                                                                                                     |
+| Images       | pinned digest base images rebuilt weekly (CVE scan via trivy in CI)                                                                                                                                                         |
+| Seccomp      | default Docker profile minimum                                                                                                                                                                                              |
 
 Worker hosts run nothing but the worker + container runtime; they hold storage-scoped credentials only (S3 prefix-scoped, DB via API not direct where feasible).
 

@@ -92,20 +92,20 @@ All tools are Pydantic-typed; **read-only** tools execute immediately, **mutatin
 | `get_layer_explainer(layer_type)`                                     | learning-mode content                            |
 
 ### Mutating (plan-gated)
-| Tool                                                                  | Purpose                                          |
-|-----------------------------------------------------------------------|--------------------------------------------------|
-| `create_dataset_splits(version_id, spec)`                             | new split version                                |
-| `create_model(name, task, template?)`                                 | new model                                        |
-| `update_model_ir(model_id, ir)`                                       | IR edit → codegen                                |
-| `write_code(model_id, files)`                                         | code edit → IR extraction                        |
-| `generate_code(model_id, instruction, dataset_version_id)`            | full codegen (runs sub-generation + sandbox lint/tests per FR-6.4) |
-| `create_training_run(model_version_id, dataset_version_id, config)`   | launch training |
-| `stop_run(run_id)` / `pause_run` / `resume_run`                       | run control |
-| `create_hpo_study(...)` / `promote_best_trial(study_id)`              | HPO |
-| `run_explanation(method, ...)`                                        | XAI job |
-| `register_model(run_id, checkpoint)` / `set_stage(version_id, stage)` | registry |
-| `create_deployment(...)` / `rollback_deployment(id)`                  | deploy |
-| `generate_document(kind, target_id)`                                  | docs |
+| Tool                                                                  | Purpose                                                                               |
+|-----------------------------------------------------------------------|---------------------------------------------------------------------------------------|
+| `create_dataset_splits(version_id, spec)`                             | new split version                                                                     |
+| `create_model(name, task, template?)`                                 | new model                                                                             |
+| `update_model_ir(model_id, ir)`                                       | IR edit → codegen                                                                     |
+| `write_code(model_id, files)`                                         | code edit → IR extraction                                                             |
+| `generate_code(model_id, instruction, dataset_version_id)`            | full codegen (runs sub-generation + sandbox lint/tests per FR-6.4)                    |
+| `create_training_run(model_version_id, dataset_version_id, config)`   | launch training                                                                       |
+| `stop_run(run_id)` / `pause_run` / `resume_run`                       | run control                                                                           |
+| `create_hpo_study(...)` / `promote_best_trial(study_id)`              | HPO                                                                                   |
+| `run_explanation(method, ...)`                                        | XAI job                                                                               |
+| `register_model(run_id, checkpoint)` / `set_stage(version_id, stage)` | registry                                                                              |
+| `create_deployment(...)` / `rollback_deployment(id)`                  | deploy                                                                                |
+| `generate_document(kind, target_id)`                                  | docs                                                                                  |
 | `run_sandbox(code, inputs)`                                           | scratch computation in sandbox (analysis snippets); network-isolated, resource-capped |
 
 Tool results are summarized before entering context when large (e.g., metric series are downsampled + statistically summarized).
@@ -125,16 +125,16 @@ The system prompt and tool definitions carry `cache_control` breakpoints; volati
 
 These run outside the chat loop as jobs, using the same `llm_client`:
 
-| Pipeline | Trigger | Flow |
-|---|---|---|
-| **Dataset report** (FR-3.5) | analysis job completes | stats JSON → Opus → `DatasetReport` schema → stored in `dataset_analyses.report_md` |
-| **AI Debugger** (FR-9) | run fails | traceback + last 200 log lines + config + env → error-class classifier → Opus diagnosis → `Diagnosis` schema (root cause, explanation, fixes-as-plans) |
-| **Divergence watchdog** (FR-7.4) | metric anomaly detector (rule-based: NaN/Inf, 10× median, zero grad-norm) fires | context → Opus short diagnosis → posted to run page + conversation |
-| **Comparison narrative** (FR-8.3) | user compares runs | diff + curves summary → `ComparisonNarrative` |
-| **HPO summary** (FR-10.4) | study completes | trials + importances → recommendation |
-| **Drift narrative** (FR-14.4) | drift job severity ≥ warning | report JSON → explanation + recommended action |
-| **Doc generator** (FR-15) | on demand / major events | entity data + templates → markdown docs |
-| **NL query** (FR-8.4) | `/nl-query` | question → `NLQuery` structured filter → executed server-side → results |
+| Pipeline                            | Trigger                                                                         | Flow                                                                                                                                                   |
+|-------------------------------------|---------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **Dataset report** (FR-3.5)         | analysis job completes                                                          | stats JSON → Opus → `DatasetReport` schema → stored in `dataset_analyses.report_md`                                                                    |
+| **AI Debugger** (FR-9)              | run fails                                                                       | traceback + last 200 log lines + config + env → error-class classifier → Opus diagnosis → `Diagnosis` schema (root cause, explanation, fixes-as-plans) |
+| **Divergence watchdog** (FR-7.4)    | metric anomaly detector (rule-based: NaN/Inf, 10× median, zero grad-norm) fires | context → Opus short diagnosis → posted to run page + conversation                                                                                     |
+| **Comparison narrative** (FR-8.3)   | user compares runs                                                              | diff + curves summary → `ComparisonNarrative`                                                                                                          |
+| **HPO summary** (FR-10.4)           | study completes                                                                 | trials + importances → recommendation                                                                                                                  |
+| **Drift narrative** (FR-14.4)       | drift job severity ≥ warning                                                    | report JSON → explanation + recommended action                                                                                                         |
+| **Doc generator** (FR-15)           | on demand / major events                                                        | entity data + templates → markdown docs                                                                                                                |
+| **NL query** (FR-8.4)               | `/nl-query`                                                                     | question → `NLQuery` structured filter → executed server-side → results                                                                                |
 
 ## 8. Failure & Safety Behavior
 

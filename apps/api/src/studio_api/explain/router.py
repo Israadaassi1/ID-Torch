@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +26,33 @@ from studio_api.models.project import ROLE_ORDER
 router = APIRouter(tags=["explainability"])
 
 Session = Annotated[AsyncSession, Depends(get_session)]
+
+
+class ExplainRequest(BaseModel):
+    method: str = Field(
+        default="permutation_importance",
+        pattern=(
+            "^(permutation_importance|shap|grad_cam|saliency|activation_maps"
+            "|embedding_projection|attention)$"
+        ),
+    )
+
+
+class PredictSampleRequest(BaseModel):
+    inputs: list[float] | None = Field(default=None, max_length=10_000)
+    # ~8M base64 chars (~6 MB decoded) is generous for a single inspection
+    # sample; unbounded would let a client force a huge buffer/decode before
+    # any real validation, unlike this codebase's other free-text bodies
+    # (e.g. SendMessageRequest.content, agent/router.py).
+    image_base64: str | None = Field(default=None, max_length=8_000_000)
+    text: str | None = Field(default=None, max_length=20_000)
+
+
+class PredictSampleResponse(BaseModel):
+    predicted_class: Any
+    confidence: float
+    probabilities: list[float]
+    classes: list[str] | None = None
 
 
 class ExplanationResponse(BaseModel):
@@ -63,12 +90,14 @@ async def _version_project(
     "/registry-versions/{version_id}/explain", status_code=status.HTTP_201_CREATED
 )
 async def create_explanation(
-    version_id: uuid.UUID, user: CurrentUser, session: Session
+    version_id: uuid.UUID,
+    user: CurrentUser,
+    session: Session,
+    body: ExplainRequest | None = None,
 ) -> ExplanationResponse:
     version, project_id = await _version_project(session, version_id, user.id, Role.editor)
-    explanation = Explanation(
-        registry_version_id=version.id, method="permutation_importance"
-    )
+    method = (body or ExplainRequest()).method
+    explanation = Explanation(registry_version_id=version.id, method=method)
     session.add(explanation)
     await session.commit()
     await session.refresh(explanation)
@@ -97,3 +126,20 @@ async def list_explanations(
         .order_by(Explanation.created_at.desc())
     )
     return [ExplanationResponse.model_validate(e) for e in rows.all()]
+
+
+@router.post("/registry-versions/{version_id}/predict-sample")
+async def predict_sample_endpoint(
+    version_id: uuid.UUID,
+    body: PredictSampleRequest,
+    user: CurrentUser,
+    session: Session,
+) -> PredictSampleResponse:
+    """Prediction inspector (FR-11.5): run the checkpoint on one sample and
+    return its confidence distribution — synchronous, no job/Explanation
+    row, since a single forward pass is fast enough to answer inline."""
+    from studio_api.explain.predict import predict_sample
+
+    version, _project_id = await _version_project(session, version_id, user.id, Role.viewer)
+    result = await predict_sample(session, version, body.model_dump())
+    return PredictSampleResponse(**result)

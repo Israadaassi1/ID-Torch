@@ -82,6 +82,55 @@ def tabular_mlp(num_features: int = 20, num_outputs: int = 2) -> ModelIR:
     )
 
 
+def text_classification_transformer(
+    vocab_size: int = 5000,
+    seq_len: int = 32,
+    num_classes: int = 2,
+    embed_dim: int = 64,
+    nhead: int = 4,
+    num_encoder_layers: int = 1,
+) -> ModelIR:
+    """A real (small) self-attention text classifier: token embeddings ->
+    N TransformerEncoderLayers -> flatten -> MLP head. Fixed seq_len (the
+    dataset pipeline pads/truncates to it) keeps the head's input size
+    static, same tradeoff the CNN template makes with a fixed input_shape."""
+    ff_dim = embed_dim * 2
+    nodes = [
+        LayerNode(
+            id="emb", type="Embedding",
+            params={"num_embeddings": vocab_size, "embedding_dim": embed_dim},
+        ),
+    ]
+    previous = "emb"
+    for i in range(max(1, num_encoder_layers)):
+        node_id = f"enc{i + 1}"
+        nodes.append(
+            LayerNode(
+                id=node_id, type="TransformerEncoderLayer",
+                params={"d_model": embed_dim, "nhead": nhead, "dim_feedforward": ff_dim},
+                inputs=[previous],
+            )
+        )
+        previous = node_id
+    nodes += [
+        LayerNode(id="flatten", type="Flatten", inputs=[previous]),
+        LayerNode(
+            id="fc1", type="Linear",
+            params={"in_features": seq_len * embed_dim, "out_features": 128},
+            inputs=["flatten"],
+        ),
+        LayerNode(id="act1", type="ReLU", inputs=["fc1"]),
+        LayerNode(id="drop", type="Dropout", params={"p": 0.3}, inputs=["act1"]),
+        LayerNode(
+            id="head", type="Linear",
+            params={"in_features": 128, "out_features": num_classes},
+            inputs=["drop"],
+        ),
+    ]
+    return ModelIR(name="TextTransformerClassifier", input_shape=[seq_len], nodes=nodes,
+                    output="head")
+
+
 def build_template(
     template: str, task: ModelTask, params: dict[str, int | list[int]] | None
 ) -> ModelIR:
@@ -100,6 +149,16 @@ def build_template(
             int(num_features) if isinstance(num_features, int) else 20,
             int(num_outputs) if isinstance(num_outputs, int) else 2,
         )
+    if template == "text_classification_transformer":
+        int_params = {k: v for k, v in params.items() if isinstance(v, int)}
+        return text_classification_transformer(
+            vocab_size=int_params.get("vocab_size", 5000),
+            seq_len=int_params.get("seq_len", 32),
+            num_classes=int_params.get("num_classes", 2),
+            embed_dim=int_params.get("embed_dim", 64),
+            nhead=int_params.get("nhead", 4),
+            num_encoder_layers=int_params.get("num_encoder_layers", 1),
+        )
     raise ApiError(
         "validation.failed",
         f"Unknown template {template!r}.",
@@ -108,4 +167,4 @@ def build_template(
     )
 
 
-TEMPLATES = ["image_classification_cnn", "tabular_mlp"]
+TEMPLATES = ["image_classification_cnn", "tabular_mlp", "text_classification_transformer"]

@@ -66,6 +66,39 @@ export default function ModelsPage() {
   );
 }
 
+/** One entry per template registered in mlmodels/templates.py — the task it
+ * implies and the numeric params its build_template() branch accepts. */
+const TEMPLATES = {
+  image_classification_cnn: {
+    label: "Image classifier (CNN)",
+    task: "image_classification" as const,
+    params: [{ key: "num_classes", label: "Classes", default: 10 }],
+  },
+  tabular_mlp: {
+    label: "Tabular MLP",
+    task: "tabular_classification" as const,
+    params: [
+      { key: "num_features", label: "Features", default: 20 },
+      { key: "num_outputs", label: "Outputs", default: 2 },
+    ],
+  },
+  text_classification_transformer: {
+    label: "Text classifier (Transformer)",
+    task: "text_classification" as const,
+    params: [
+      { key: "vocab_size", label: "Vocab size", default: 5000 },
+      { key: "seq_len", label: "Sequence length", default: 32 },
+      { key: "num_classes", label: "Classes", default: 2 },
+      { key: "embed_dim", label: "Embedding dim", default: 64 },
+      { key: "nhead", label: "Attention heads", default: 4 },
+    ],
+  },
+} satisfies Record<
+  string,
+  { label: string; task: string; params: { key: string; label: string; default: number }[] }
+>;
+type TemplateName = keyof typeof TEMPLATES;
+
 function ModelList({
   projectId,
   models,
@@ -79,21 +112,22 @@ function ModelList({
 }) {
   const queryClient = useQueryClient();
   const [creating, setCreating] = useState(false);
-  const [template, setTemplate] = useState("image_classification_cnn");
+  const [template, setTemplate] = useState<TemplateName>("image_classification_cnn");
   const [error, setError] = useState<string | null>(null);
+  const spec = TEMPLATES[template];
 
   const create = useMutation({
-    mutationFn: async (name: string) => {
+    mutationFn: async (form: FormData) => {
+      const templateParams = Object.fromEntries(
+        spec.params.map((p) => [p.key, Number(form.get(p.key) ?? p.default)]),
+      );
       const { data, error } = await api.POST("/api/v1/projects/{project_id}/models", {
         params: { path: { project_id: projectId } },
         body: {
-          name,
-          task:
-            template === "tabular_mlp"
-              ? "tabular_classification"
-              : "image_classification",
+          name: String(form.get("name")),
+          task: spec.task,
           template,
-          template_params: null,
+          template_params: templateParams,
         },
       });
       if (error) throw error;
@@ -121,18 +155,29 @@ function ModelList({
           className="flex flex-col gap-2"
           onSubmit={(e) => {
             e.preventDefault();
-            create.mutate(String(new FormData(e.currentTarget).get("name")));
+            create.mutate(new FormData(e.currentTarget));
           }}
         >
           <Input name="name" placeholder="Model name" required autoFocus />
           <select
             value={template}
-            onChange={(e) => setTemplate(e.target.value)}
+            onChange={(e) => setTemplate(e.target.value as TemplateName)}
             className="rounded-lg border border-white/10 bg-elevated px-3 py-2 text-sm text-fg"
           >
-            <option value="image_classification_cnn">Image classifier (CNN)</option>
-            <option value="tabular_mlp">Tabular MLP</option>
+            {Object.entries(TEMPLATES).map(([key, t]) => (
+              <option key={key} value={key}>
+                {t.label}
+              </option>
+            ))}
           </select>
+          <div className="grid grid-cols-2 gap-2">
+            {spec.params.map((p) => (
+              <label key={p.key} className="flex flex-col gap-1 text-xs text-fg-muted">
+                {p.label}
+                <Input name={p.key} type="number" defaultValue={p.default} min={1} />
+              </label>
+            ))}
+          </div>
           <Button type="submit" disabled={create.isPending}>
             Create
           </Button>

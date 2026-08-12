@@ -26,6 +26,7 @@ from studio_api.models import (
     RegistryVersion,
 )
 from studio_api.storage import service as storage
+from studio_api.training.executor import _embedding_vocab_size
 
 
 def _sessions() -> tuple[Any, async_sessionmaker[AsyncSession]]:
@@ -73,6 +74,11 @@ async def _build(
         input_shape = (model_version.shape_report or {}).get("input_shape") or [1]
         checkpoint_key = registry_version.checkpoint_key
         project_id = deployment.project_id
+        # Text models take integer token ids, not floats — a random float
+        # example would fail nn.Embedding during tracing/export.
+        ir_nodes = (model_version.ir or {}).get("nodes", [])
+        is_token_input = any(n.get("type") == "Embedding" for n in ir_nodes)
+        vocab_size = _embedding_vocab_size(model_version.ir or {}) if is_token_input else None
 
     if not checkpoint_key:
         await _fail_build(sessions, ctx, build_id, "registry version has no checkpoint")
@@ -91,7 +97,11 @@ async def _build(
             "runs", checkpoint_key, str(workspace / "checkpoint.pt")
         )
         (workspace / "export_config.json").write_text(
-            json.dumps({"entrypoint": entrypoint, "input_shape": input_shape})
+            json.dumps({
+                "entrypoint": entrypoint,
+                "input_shape": input_shape,
+                "vocab_size": vocab_size,
+            })
         )
         (workspace / "export.py").write_text(EXPORT_SCRIPT, encoding="utf-8")
 
@@ -112,7 +122,11 @@ async def _build(
             onnx_key = f"{build.deployment_id}/{build_id}/model.onnx"
             await storage.upload_file("exports", onnx_key, str(onnx_path))
 
-    signature = {"input_shape": input_shape, "output_shape": report.get("output_shape")}
+    signature = {
+        "input_shape": input_shape,
+        "output_shape": report.get("output_shape"),
+        "dtype": "long" if vocab_size else "float32",
+    }
     await _ready_and_activate(
         sessions, ctx, build_id, deployment.id, project_id,
         ts_key, onnx_key, signature, report,

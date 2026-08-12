@@ -2060,6 +2060,92 @@
     }
    }
   },
+  "/api/v1/runs/{run_id}/pause": {
+   "post": {
+    "tags": [
+     "runs"
+    ],
+    "summary": "Pause Run",
+    "operationId": "pause_run_api_v1_runs__run_id__pause_post",
+    "parameters": [
+     {
+      "name": "run_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Run Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RunResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/runs/{run_id}/resume": {
+   "post": {
+    "tags": [
+     "runs"
+    ],
+    "summary": "Resume Run",
+    "operationId": "resume_run_api_v1_runs__run_id__resume_post",
+    "parameters": [
+     {
+      "name": "run_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Run Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RunResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/runs/{run_id}/metrics": {
    "get": {
     "tags": [
@@ -3781,6 +3867,23 @@
       }
      }
     ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "anyOf": [
+         {
+          "$ref": "#/components/schemas/ExplainRequest"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Body"
+       }
+      }
+     }
+    },
     "responses": {
      "201": {
       "description": "Successful Response",
@@ -3835,6 +3938,60 @@
           "$ref": "#/components/schemas/ExplanationResponse"
          },
          "title": "Response List Explanations Api V1 Registry Versions  Version Id  Explanations Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/registry-versions/{version_id}/predict-sample": {
+   "post": {
+    "tags": [
+     "explainability"
+    ],
+    "summary": "Predict Sample Endpoint",
+    "description": "Prediction inspector (FR-11.5): run the checkpoint on one sample and\nreturn its confidence distribution \u2014 synchronous, no job/Explanation\nrow, since a single forward pass is fast enough to answer inline.",
+    "operationId": "predict_sample_endpoint_api_v1_registry_versions__version_id__predict_sample_post",
+    "parameters": [
+     {
+      "name": "version_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Version Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/PredictSampleRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/PredictSampleResponse"
         }
        }
       }
@@ -5794,6 +5951,18 @@
     ],
     "title": "EditStepRequest"
    },
+   "ExplainRequest": {
+    "properties": {
+     "method": {
+      "type": "string",
+      "pattern": "^(permutation_importance|shap|grad_cam|saliency|activation_maps|embedding_projection|attention)$",
+      "title": "Method",
+      "default": "permutation_importance"
+     }
+    },
+    "type": "object",
+    "title": "ExplainRequest"
+   },
    "ExplanationResponse": {
     "properties": {
      "id": {
@@ -6550,6 +6719,90 @@
     ],
     "title": "PredictRequest"
    },
+   "PredictSampleRequest": {
+    "properties": {
+     "inputs": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "number"
+        },
+        "type": "array",
+        "maxItems": 10000
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Inputs"
+     },
+     "image_base64": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 8000000
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Image Base64"
+     },
+     "text": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 20000
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Text"
+     }
+    },
+    "type": "object",
+    "title": "PredictSampleRequest"
+   },
+   "PredictSampleResponse": {
+    "properties": {
+     "predicted_class": {
+      "title": "Predicted Class"
+     },
+     "confidence": {
+      "type": "number",
+      "title": "Confidence"
+     },
+     "probabilities": {
+      "items": {
+       "type": "number"
+      },
+      "type": "array",
+      "title": "Probabilities"
+     },
+     "classes": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Classes"
+     }
+    },
+    "type": "object",
+    "required": [
+     "predicted_class",
+     "confidence",
+     "probabilities"
+    ],
+    "title": "PredictSampleResponse"
+   },
    "ProjectResponse": {
     "properties": {
      "id": {
@@ -7015,7 +7268,8 @@
      "running",
      "succeeded",
      "failed",
-     "stopped"
+     "stopped",
+     "paused"
     ],
     "title": "RunStatus"
    },

@@ -1,11 +1,11 @@
 # PyTorch Studio AI — UI/UX Specification
 
-| Field | Value |
-|---|---|
-| Document | UI/UX & Design System |
-| Version | 1.0 |
-| Date | 2026-07-12 |
-| Related | [00-product-vision.md](00-product-vision.md) §6, [01-srs.md](01-srs.md) NFR-5, [03-tech-stack.md](03-tech-stack.md) §1 |
+| Field    | Value                                                                                                                  |
+|----------|------------------------------------------------------------------------------------------------------------------------|
+| Document | UI/UX & Design System                                                                                                  |
+| Version  | 1.0                                                                                                                    |
+| Date     | 2026-07-12                                                                                                             |
+| Related  | [00-product-vision.md](00-product-vision.md) §6, [01-srs.md](01-srs.md) NFR-5, [03-tech-stack.md](03-tech-stack.md) §1 |
 
 ---
 
@@ -22,19 +22,19 @@
 
 ### 2.1 Color (dark theme primary)
 
-| Token | Value | Use |
-|---|---|---|
-| `--bg-base` | `#0A0C10` | app background (subtle animated radial gradients allowed) |
-| `--bg-surface` | `#11141B` | panels |
-| `--bg-elevated` | `#171B24` | cards, popovers |
-| `--glass` | `rgba(23,27,36,0.6)` + `backdrop-blur(16px)` + 1px `rgba(255,255,255,0.08)` border | floating panels, command palette |
-| `--primary` | `#7C5CFF` (violet) | actions, focus, AI presence |
-| `--accent` | `#22D3EE` (cyan) | data/metrics accents |
-| `--success` | `#34D399` | healthy, passed |
-| `--warning` | `#FBBF24` | degraded, attention |
-| `--danger` | `#F87171` | failures, destructive |
-| `--text-primary/secondary/muted` | `#F2F4F8` / `#9AA3B2` / `#5C6470` | |
-| Chart series | follow the dataviz palette workflow (load the `dataviz` skill when building charts) | consistent categorical/sequential ramps |
+| Token                            | Value                                                                                   | Use                                                       |
+|----------------------------------|-----------------------------------------------------------------------------------------|-----------------------------------------------------------|
+| `--bg-base`                      | `#0A0C10`                                                                               | app background (subtle animated radial gradients allowed) |
+| `--bg-surface`                   | `#11141B`                                                                               | panels                                                    |
+| `--bg-elevated`                  | `#171B24`                                                                               | cards, popovers                                           |
+| `--glass`                        | `rgba(23,27,36,0.6)` + `backdrop-blur(16px)` + 1px `rgba(255,255,255,0.08)` border | floating panels, command palette                           |
+| `--primary`                      | `#7C5CFF` (violet)                                                                      | actions, focus, AI presence                               |
+| `--accent`                       | `#22D3EE` (cyan)                                                                        | data/metrics accents                                      |
+| `--success`                      | `#34D399`                                                                               | healthy, passed                                           |
+| `--warning`                      | `#FBBF24`                                                                               | degraded, attention                                       |
+| `--danger`                       | `#F87171`                                                                               | failures, destructive                                     |
+| `--text-primary/secondary/muted` | `#F2F4F8` / `#9AA3B2` / `#5C6470`                                                       |                                                           |
+| Chart series                     | follow the dataviz palette workflow (load the `dataviz` skill when building charts)     | consistent categorical/sequential ramps                   |
 
 Light theme ships as a token swap; dark is default. AI-related glows use `--primary` at low alpha — used sparingly (chat presence, active plan step, streaming cursors).
 
@@ -48,24 +48,24 @@ Light theme ships as a token swap; dark is default. AI-related glows use `--prim
 
 ### 2.4 Motion Language (Framer Motion)
 
-| Pattern | Spec |
-|---|---|
-| Panel/card entrance | opacity+y(8px), spring (stiffness 260, damping 24), stagger 30ms |
-| Hover on cards | scale 1.01 + border-glow; glass panels get a cursor-tracked specular highlight (CSS `radial-gradient` at pointer, GPU-cheap) |
-| Chart updates | new points slide in; axis rescale animated 250ms ease-out |
-| AI streaming | blinking caret + progressive markdown; tool-use chips pulse while running |
-| Status transitions | color crossfade + icon morph (e.g., spinner → check) |
-| Page transitions | shared-element continuity for cards → detail views |
-| Background | slow (60s loop) gradient drift; pauses under `prefers-reduced-motion` |
+| Pattern             | Spec                                                                                                                         |
+|---------------------|------------------------------------------------------------------------------------------------------------------------------|
+| Panel/card entrance | opacity+y(8px), spring (stiffness 260, damping 24), stagger 30ms                                                             |
+| Hover on cards      | scale 1.01 + border-glow; glass panels get a cursor-tracked specular highlight (CSS `radial-gradient` at pointer, GPU-cheap) |
+| Chart updates       | new points slide in; axis rescale animated 250ms ease-out                                                                    |
+| AI streaming        | blinking caret + progressive markdown; tool-use chips pulse while running                                                    |
+| Status transitions  | color crossfade + icon morph (e.g., spinner → check)                                                                         |
+| Page transitions    | shared-element continuity for cards → detail views                                                                           |
+| Background          | slow (60s loop) gradient drift; pauses under `prefers-reduced-motion`                                                        |
 
 Rules: 60fps budget — animate only `transform`/`opacity`; all motion respects `prefers-reduced-motion` (NFR-5); nothing blocks input.
 
 ## 3. Application Shell & Navigation
 
 ```
-┌──────────────────────────────────────────────────────────────────────┐
-│ Top bar: project switcher · global search (⌘K) · run/deploy status   │
-│          pills · quota meter · notifications · avatar                │
+┌─────────────────────────────────────────────────────────────────────┐
+│ Top bar: project switcher · global search (⌘K) · run/deploy status │
+│          pills · quota meter · notifications · avatar               │
 ├────────┬─────────────────────────────────────────────┬──────────────┤
 │ Rail   │              MAIN CANVAS                    │  AI PANEL    │
 │ (icons)│  routed workspace views, splittable panes   │  (dockable,  │

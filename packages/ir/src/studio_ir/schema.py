@@ -107,4 +107,20 @@ LAYER_SPECS: dict[str, LayerSpec] = {
     "AdaptiveAvgPool2d": LayerSpec(required=["output_size"]),
     "Flatten": LayerSpec(optional=["start_dim"]),
     "Embedding": LayerSpec(required=["num_embeddings", "embedding_dim"]),
+    "LSTM": LayerSpec(
+        required=["input_size", "hidden_size"], optional=["num_layers", "bidirectional"]
+    ),
+    "GRU": LayerSpec(
+        required=["input_size", "hidden_size"], optional=["num_layers", "bidirectional"]
+    ),
+    "MultiheadAttention": LayerSpec(required=["embed_dim", "num_heads"], optional=["dropout"]),
+    "TransformerEncoderLayer": LayerSpec(
+        required=["d_model", "nhead"], optional=["dim_feedforward", "dropout"]
+    ),
 }
+
+# These layer types are always rendered batch-first (our tensor convention
+# throughout the platform, which PyTorch does not default to) — forced at
+# codegen time, not a user-configurable IR param, and stripped back out
+# when re-parsing generated code so it never becomes an "unknown param".
+FORCE_BATCH_FIRST = {"LSTM", "GRU", "MultiheadAttention", "TransformerEncoderLayer"}
