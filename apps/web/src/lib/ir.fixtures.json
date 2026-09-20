@@ -1,0 +1,766 @@
+{
+ "valid": {
+  "cnn": {
+   "ir": {
+    "name": "Cnn",
+    "input_shape": [
+     3,
+     32,
+     32
+    ],
+    "nodes": [
+     {
+      "id": "conv1",
+      "type": "Conv2d",
+      "params": {
+       "in_channels": 3,
+       "out_channels": 32,
+       "kernel_size": 3,
+       "padding": 1
+      },
+      "inputs": []
+     },
+     {
+      "id": "bn1",
+      "type": "BatchNorm2d",
+      "params": {
+       "num_features": 32
+      },
+      "inputs": [
+       "conv1"
+      ]
+     },
+     {
+      "id": "act1",
+      "type": "ReLU",
+      "params": {},
+      "inputs": [
+       "bn1"
+      ]
+     },
+     {
+      "id": "pool1",
+      "type": "MaxPool2d",
+      "params": {
+       "kernel_size": 2
+      },
+      "inputs": [
+       "act1"
+      ]
+     },
+     {
+      "id": "conv2",
+      "type": "Conv2d",
+      "params": {
+       "in_channels": 32,
+       "out_channels": 64,
+       "kernel_size": [
+        3,
+        5
+       ],
+       "stride": 2,
+       "padding": [
+        1,
+        2
+       ],
+       "bias": false
+      },
+      "inputs": [
+       "pool1"
+      ]
+     },
+     {
+      "id": "gap",
+      "type": "AdaptiveAvgPool2d",
+      "params": {
+       "output_size": [
+        2,
+        2
+       ]
+      },
+      "inputs": [
+       "conv2"
+      ]
+     },
+     {
+      "id": "flatten",
+      "type": "Flatten",
+      "params": {},
+      "inputs": [
+       "gap"
+      ]
+     },
+     {
+      "id": "fc1",
+      "type": "Linear",
+      "params": {
+       "in_features": 256,
+       "out_features": 128
+      },
+      "inputs": [
+       "flatten"
+      ]
+     },
+     {
+      "id": "drop",
+      "type": "Dropout",
+      "params": {
+       "p": 0.3
+      },
+      "inputs": [
+       "fc1"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 128,
+       "out_features": 10,
+       "bias": false
+      },
+      "inputs": [
+       "drop"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "report": {
+    "input_shape": [
+     3,
+     32,
+     32
+    ],
+    "nodes": [
+     {
+      "id": "conv1",
+      "type": "Conv2d",
+      "output_shape": [
+       32,
+       32,
+       32
+      ],
+      "param_count": 896
+     },
+     {
+      "id": "bn1",
+      "type": "BatchNorm2d",
+      "output_shape": [
+       32,
+       32,
+       32
+      ],
+      "param_count": 64
+     },
+     {
+      "id": "act1",
+      "type": "ReLU",
+      "output_shape": [
+       32,
+       32,
+       32
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "pool1",
+      "type": "MaxPool2d",
+      "output_shape": [
+       32,
+       16,
+       16
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "conv2",
+      "type": "Conv2d",
+      "output_shape": [
+       64,
+       8,
+       8
+      ],
+      "param_count": 30720
+     },
+     {
+      "id": "gap",
+      "type": "AdaptiveAvgPool2d",
+      "output_shape": [
+       64,
+       2,
+       2
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "flatten",
+      "type": "Flatten",
+      "output_shape": [
+       256
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "fc1",
+      "type": "Linear",
+      "output_shape": [
+       128
+      ],
+      "param_count": 32896
+     },
+     {
+      "id": "drop",
+      "type": "Dropout",
+      "output_shape": [
+       128
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "output_shape": [
+       10
+      ],
+      "param_count": 1280
+     }
+    ],
+    "output_shape": [
+     10
+    ],
+    "total_params": 65856
+   }
+  },
+  "mlp": {
+   "ir": {
+    "name": "Mlp",
+    "input_shape": [
+     20
+    ],
+    "nodes": [
+     {
+      "id": "fc1",
+      "type": "Linear",
+      "params": {
+       "in_features": 20,
+       "out_features": 64
+      },
+      "inputs": []
+     },
+     {
+      "id": "ln",
+      "type": "LayerNorm",
+      "params": {
+       "normalized_shape": 64
+      },
+      "inputs": [
+       "fc1"
+      ]
+     },
+     {
+      "id": "act",
+      "type": "GELU",
+      "params": {},
+      "inputs": [
+       "ln"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 64,
+       "out_features": 2
+      },
+      "inputs": [
+       "act"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "report": {
+    "input_shape": [
+     20
+    ],
+    "nodes": [
+     {
+      "id": "fc1",
+      "type": "Linear",
+      "output_shape": [
+       64
+      ],
+      "param_count": 1344
+     },
+     {
+      "id": "ln",
+      "type": "LayerNorm",
+      "output_shape": [
+       64
+      ],
+      "param_count": 128
+     },
+     {
+      "id": "act",
+      "type": "GELU",
+      "output_shape": [
+       64
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "output_shape": [
+       2
+      ],
+      "param_count": 130
+     }
+    ],
+    "output_shape": [
+     2
+    ],
+    "total_params": 1602
+   }
+  },
+  "text_transformer": {
+   "ir": {
+    "name": "Tx",
+    "input_shape": [
+     32
+    ],
+    "nodes": [
+     {
+      "id": "emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 5000,
+       "embedding_dim": 64
+      },
+      "inputs": []
+     },
+     {
+      "id": "enc",
+      "type": "TransformerEncoderLayer",
+      "params": {
+       "d_model": 64,
+       "nhead": 4,
+       "dim_feedforward": 128
+      },
+      "inputs": [
+       "emb"
+      ]
+     },
+     {
+      "id": "attn",
+      "type": "MultiheadAttention",
+      "params": {
+       "embed_dim": 64,
+       "num_heads": 8
+      },
+      "inputs": [
+       "enc"
+      ]
+     },
+     {
+      "id": "rnn",
+      "type": "LSTM",
+      "params": {
+       "input_size": 64,
+       "hidden_size": 32,
+       "num_layers": 2,
+       "bidirectional": true
+      },
+      "inputs": [
+       "attn"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 64,
+       "out_features": 3
+      },
+      "inputs": [
+       "rnn"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "report": {
+    "input_shape": [
+     32
+    ],
+    "nodes": [
+     {
+      "id": "emb",
+      "type": "Embedding",
+      "output_shape": [
+       32,
+       64
+      ],
+      "param_count": 320000
+     },
+     {
+      "id": "enc",
+      "type": "TransformerEncoderLayer",
+      "output_shape": [
+       32,
+       64
+      ],
+      "param_count": 33472
+     },
+     {
+      "id": "attn",
+      "type": "MultiheadAttention",
+      "output_shape": [
+       32,
+       64
+      ],
+      "param_count": 16640
+     },
+     {
+      "id": "rnn",
+      "type": "LSTM",
+      "output_shape": [
+       64
+      ],
+      "param_count": 50176
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "output_shape": [
+       3
+      ],
+      "param_count": 195
+     }
+    ],
+    "output_shape": [
+     3
+    ],
+    "total_params": 420483
+   }
+  },
+  "gru": {
+   "ir": {
+    "name": "G",
+    "input_shape": [
+     10,
+     8
+    ],
+    "nodes": [
+     {
+      "id": "gru",
+      "type": "GRU",
+      "params": {
+       "input_size": 8,
+       "hidden_size": 16
+      },
+      "inputs": []
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 16,
+       "out_features": 2
+      },
+      "inputs": [
+       "gru"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "report": {
+    "input_shape": [
+     10,
+     8
+    ],
+    "nodes": [
+     {
+      "id": "gru",
+      "type": "GRU",
+      "output_shape": [
+       16
+      ],
+      "param_count": 1248
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "output_shape": [
+       2
+      ],
+      "param_count": 34
+     }
+    ],
+    "output_shape": [
+     2
+    ],
+    "total_params": 1282
+   }
+  },
+  "avgpool": {
+   "ir": {
+    "name": "P",
+    "input_shape": [
+     4,
+     9,
+     9
+    ],
+    "nodes": [
+     {
+      "id": "p",
+      "type": "AvgPool2d",
+      "params": {
+       "kernel_size": 3,
+       "stride": 2
+      },
+      "inputs": []
+     },
+     {
+      "id": "bn",
+      "type": "BatchNorm2d",
+      "params": {
+       "num_features": 4
+      },
+      "inputs": [
+       "p"
+      ]
+     }
+    ],
+    "output": "bn"
+   },
+   "report": {
+    "input_shape": [
+     4,
+     9,
+     9
+    ],
+    "nodes": [
+     {
+      "id": "p",
+      "type": "AvgPool2d",
+      "output_shape": [
+       4,
+       4,
+       4
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "bn",
+      "type": "BatchNorm2d",
+      "output_shape": [
+       4,
+       4,
+       4
+      ],
+      "param_count": 8
+     }
+    ],
+    "output_shape": [
+     4,
+     4,
+     4
+    ],
+    "total_params": 8
+   }
+  }
+ },
+ "errors": {
+  "linear_needs_flatten": {
+   "ir": {
+    "name": "E",
+    "input_shape": [
+     3,
+     8,
+     8
+    ],
+    "nodes": [
+     {
+      "id": "fc",
+      "type": "Linear",
+      "params": {
+       "in_features": 8,
+       "out_features": 2
+      },
+      "inputs": []
+     }
+    ],
+    "output": "fc"
+   },
+   "message": "fc: Linear expects a flat input (F,), got [3, 8, 8]. Add a Flatten layer first."
+  },
+  "linear_wrong_in": {
+   "ir": {
+    "name": "E",
+    "input_shape": [
+     20
+    ],
+    "nodes": [
+     {
+      "id": "fc",
+      "type": "Linear",
+      "params": {
+       "in_features": 19,
+       "out_features": 2
+      },
+      "inputs": []
+     }
+    ],
+    "output": "fc"
+   },
+   "message": "fc: Linear in_features=19 but the incoming feature size is 20."
+  },
+  "conv_wrong_channels": {
+   "ir": {
+    "name": "E",
+    "input_shape": [
+     3,
+     8,
+     8
+    ],
+    "nodes": [
+     {
+      "id": "c",
+      "type": "Conv2d",
+      "params": {
+       "in_channels": 1,
+       "out_channels": 4,
+       "kernel_size": 3
+      },
+      "inputs": []
+     }
+    ],
+    "output": "c"
+   },
+   "message": "c: Conv2d in_channels=1 but the incoming tensor has 3 channels."
+  },
+  "collapse": {
+   "ir": {
+    "name": "E",
+    "input_shape": [
+     1,
+     2,
+     2
+    ],
+    "nodes": [
+     {
+      "id": "c",
+      "type": "Conv2d",
+      "params": {
+       "in_channels": 1,
+       "out_channels": 4,
+       "kernel_size": 5
+      },
+      "inputs": []
+     }
+    ],
+    "output": "c"
+   },
+   "message": "Spatial size 2 collapses to -2 with kernel=5, stride=1, padding=0 \u2014 the input is too small."
+  },
+  "bn_mismatch": {
+   "ir": {
+    "name": "E",
+    "input_shape": [
+     3,
+     8,
+     8
+    ],
+    "nodes": [
+     {
+      "id": "bn",
+      "type": "BatchNorm2d",
+      "params": {
+       "num_features": 5
+      },
+      "inputs": []
+     }
+    ],
+    "output": "bn"
+   },
+   "message": "bn: BatchNorm2d num_features=5 does not match incoming shape [3, 8, 8]."
+  },
+  "ln_mismatch": {
+   "ir": {
+    "name": "E",
+    "input_shape": [
+     20
+    ],
+    "nodes": [
+     {
+      "id": "ln",
+      "type": "LayerNorm",
+      "params": {
+       "normalized_shape": 10
+      },
+      "inputs": []
+     }
+    ],
+    "output": "ln"
+   },
+   "message": "ln: LayerNorm normalized_shape=10 does not match the last dimension of [20]."
+  },
+  "heads": {
+   "ir": {
+    "name": "E",
+    "input_shape": [
+     4,
+     30
+    ],
+    "nodes": [
+     {
+      "id": "a",
+      "type": "MultiheadAttention",
+      "params": {
+       "embed_dim": 30,
+       "num_heads": 4
+      },
+      "inputs": []
+     }
+    ],
+    "output": "a"
+   },
+   "message": "a: embed_dim=30 must be divisible by num_heads=4."
+  },
+  "second_layer_fails": {
+   "ir": {
+    "name": "E",
+    "input_shape": [
+     20
+    ],
+    "nodes": [
+     {
+      "id": "fc1",
+      "type": "Linear",
+      "params": {
+       "in_features": 20,
+       "out_features": 8
+      },
+      "inputs": []
+     },
+     {
+      "id": "fc2",
+      "type": "Linear",
+      "params": {
+       "in_features": 7,
+       "out_features": 2
+      },
+      "inputs": [
+       "fc1"
+      ]
+     }
+    ],
+    "output": "fc2"
+   },
+   "message": "fc2: Linear in_features=7 but the incoming feature size is 8."
+  }
+ }
+}

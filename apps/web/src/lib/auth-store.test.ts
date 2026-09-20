@@ -61,3 +61,18 @@ describe("useAuth.ensureFreshToken", () => {
     expect(useAuth.getState().accessToken).toBeNull();
   });
 });
+
+describe("useAuth.setUser", () => {
+  it("replaces the cached profile, e.g. after the learning-mode toggle", () => {
+    const base = {
+      id: "u1",
+      email: "a@b.co",
+      name: "A",
+      avatar_url: null,
+      learning_mode_default: false,
+    };
+    useAuth.setState({ user: base });
+    useAuth.getState().setUser({ ...base, learning_mode_default: true });
+    expect(useAuth.getState().user?.learning_mode_default).toBe(true);
+  });
+});

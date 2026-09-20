@@ -5,8 +5,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 
+import { LayerExplainer } from "@/components/layer-explainer";
+import { ModelBuilder } from "@/components/model-builder";
 import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
+import { irFromJson, type ModelIr } from "@/lib/ir";
 import { studioSocket } from "@/lib/ws";
 
 type ShapeReport = {
@@ -215,7 +218,7 @@ function ModelDetail({
   task: string;
 }) {
   const queryClient = useQueryClient();
-  const [tab, setTab] = useState<"code" | "structure">("code");
+  const [tab, setTab] = useState<"code" | "structure" | "builder">("code");
   const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
 
   const versions = useQuery({
@@ -261,7 +264,7 @@ function ModelDetail({
           ))}
         </div>
         <div className="flex gap-1 rounded-lg border border-white/10 p-0.5">
-          {(["code", "structure"] as const).map((t) => (
+          {(["code", "structure", "builder"] as const).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
@@ -287,6 +290,18 @@ function ModelDetail({
       )}
       {active && tab === "structure" && (
         <StructureTab report={active.shape_report as ShapeReport | null} />
+      )}
+      {active && tab === "builder" && (
+        <BuilderTab
+          key={active.id}
+          modelId={modelId}
+          name={name}
+          ir={irFromJson(active.ir)}
+          onSaved={() => {
+            void queryClient.invalidateQueries({ queryKey: ["model-versions", modelId] });
+            setSelectedVersion(null); // jump to the newest version
+          }}
+        />
       )}
     </div>
   );
@@ -366,7 +381,41 @@ function CodeTab({
   );
 }
 
+function BuilderTab({
+  modelId,
+  name,
+  ir,
+  onSaved,
+}: {
+  modelId: string;
+  name: string;
+  ir: ModelIr | null;
+  onSaved: () => void;
+}) {
+  // Custom-code versions have no IR; offer a blank graph. Saving creates a
+  // new version, so the custom-code one is never overwritten.
+  const initial: ModelIr = ir ?? {
+    name: name.replace(/[^A-Za-z0-9_]/g, "_").replace(/^(\d)/, "_$1") || "Model",
+    input_shape: [20],
+    nodes: [],
+    output: "",
+  };
+  return (
+    <div className="flex flex-col gap-3">
+      {!ir && (
+        <Card className="p-3 text-sm text-fg-secondary">
+          This version is custom code outside the supported layer set, so there is no graph to
+          edit. You can start a new visual graph — saving creates a new version and keeps the
+          code version.
+        </Card>
+      )}
+      <ModelBuilder modelId={modelId} initialIr={initial} onSaved={onSaved} />
+    </div>
+  );
+}
+
 function StructureTab({ report }: { report: ShapeReport | null }) {
+  const [selectedLayer, setSelectedLayer] = useState<string | null>(null);
   if (!report) {
     return (
       <Card className="p-8 text-center text-sm text-fg-secondary">
@@ -388,24 +437,39 @@ function StructureTab({ report }: { report: ShapeReport | null }) {
           <strong className="text-fg">{report.total_params.toLocaleString()}</strong> parameters
         </span>
       </div>
-      <div className="flex flex-col items-stretch gap-0">
-        {report.nodes.map((node, i) => (
-          <div key={node.id} className="flex flex-col items-center">
-            {i > 0 && <div className="h-4 w-px bg-white/15" />}
-            <Card className="flex w-full max-w-lg items-center justify-between px-4 py-2.5">
-              <div>
-                <span className="font-mono text-sm text-fg">{node.id}</span>
-                <span className="ml-2 text-xs text-accent">{node.type}</span>
-              </div>
-              <div className="flex items-center gap-4 text-xs text-fg-muted">
-                <span className="font-mono">({node.output_shape.join(", ")})</span>
-                {node.param_count > 0 && (
-                  <span>{node.param_count.toLocaleString()} params</span>
-                )}
-              </div>
-            </Card>
-          </div>
-        ))}
+      <p className="text-xs text-fg-muted">Click a layer to see what it does.</p>
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,32rem)_minmax(0,1fr)]">
+        <div className="flex flex-col items-stretch gap-0">
+          {report.nodes.map((node, i) => (
+            <div key={node.id} className="flex flex-col items-center">
+              {i > 0 && <div className="h-4 w-px bg-white/15" />}
+              <button
+                onClick={() =>
+                  setSelectedLayer((cur) => (cur === node.type ? null : node.type))
+                }
+                className="w-full text-left"
+              >
+                <Card
+                  className={`flex w-full items-center justify-between px-4 py-2.5 transition-colors hover:border-accent/40 ${
+                    selectedLayer === node.type ? "border-accent/60" : ""
+                  }`}
+                >
+                  <div>
+                    <span className="font-mono text-sm text-fg">{node.id}</span>
+                    <span className="ml-2 text-xs text-accent">{node.type}</span>
+                  </div>
+                  <div className="flex items-center gap-4 text-xs text-fg-muted">
+                    <span className="font-mono">({node.output_shape.join(", ")})</span>
+                    {node.param_count > 0 && (
+                      <span>{node.param_count.toLocaleString()} params</span>
+                    )}
+                  </div>
+                </Card>
+              </button>
+            </div>
+          ))}
+        </div>
+        {selectedLayer && <LayerExplainer layerType={selectedLayer} />}
       </div>
     </div>
   );

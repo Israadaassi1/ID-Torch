@@ -2,14 +2,26 @@
 
 import { motion } from "motion/react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useState } from "react";
 
 import { Button, Card, ErrorText, Input } from "@/components/ui";
 import { useAuth } from "@/lib/auth-store";
+import { safeNextPath } from "@/lib/team";
 
 export default function LoginPage() {
+  // useSearchParams needs a Suspense boundary or the production build fails.
+  return (
+    <Suspense>
+      <LoginForm />
+    </Suspense>
+  );
+}
+
+function LoginForm() {
   const router = useRouter();
+  const search = useSearchParams();
+  const next = safeNextPath(search.get("next"));
   const login = useAuth((s) => s.login);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -21,7 +33,7 @@ export default function LoginPage() {
     setError(null);
     try {
       await login(String(form.get("email")), String(form.get("password")));
-      router.push("/");
+      router.push(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed.");
     } finally {
@@ -60,7 +72,10 @@ export default function LoginPage() {
         </Card>
         <p className="mt-4 text-center text-sm text-fg-secondary">
           No account?{" "}
-          <Link href="/register" className="text-primary hover:underline">
+          <Link
+            href={next === "/" ? "/register" : `/register?next=${encodeURIComponent(next)}`}
+            className="text-primary hover:underline"
+          >
             Create one
           </Link>
         </p>

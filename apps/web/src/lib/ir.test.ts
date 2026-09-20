@@ -1,0 +1,194 @@
+import { describe, expect, it } from "vitest";
+
+// Ground truth produced by packages/ir (studio_ir.shapes.build_shape_report),
+// so these tests fail if the TS port drifts from the server's rules.
+import fixtures from "./ir.fixtures.json";
+import {
+  defaultParams,
+  formatParam,
+  inferShapes,
+  insertLayer,
+  irFromJson,
+  moveLayer,
+  nextNodeId,
+  parseSize,
+  relink,
+  removeLayer,
+  renameLayer,
+  setParam,
+  structureProblems,
+  type ModelIr,
+} from "./ir";
+
+const asIr = (raw: unknown) => irFromJson(raw)!;
+
+describe("inferShapes parity with the server", () => {
+  for (const [name, { ir, report }] of Object.entries(fixtures.valid)) {
+    it(`matches build_shape_report for ${name}`, () => {
+      const result = inferShapes(asIr(ir));
+      expect(result.error).toBeNull();
+      expect(result.total_params).toBe(report.total_params);
+      expect(result.output_shape).toEqual(report.output_shape);
+      expect(
+        result.nodes.map((n) => ({
+          id: n.id,
+          type: n.type,
+          output_shape: n.output_shape,
+          param_count: n.param_count,
+        })),
+      ).toEqual(report.nodes);
+    });
+  }
+
+  for (const [name, { ir, message }] of Object.entries(fixtures.errors)) {
+    it(`reports the server's message for ${name}`, () => {
+      const result = inferShapes(asIr(ir));
+      expect(result.error?.message).toBe(message);
+    });
+  }
+
+  it("stops at the first failing node and keeps the shapes before it", () => {
+    const { ir } = fixtures.errors.second_layer_fails;
+    const result = inferShapes(asIr(ir));
+    expect(result.error?.nodeId).toBe("fc2");
+    expect(result.nodes.map((n) => n.id)).toEqual(["fc1"]);
+    expect(result.output_shape).toEqual([8]);
+  });
+});
+
+const mlp = (): ModelIr => asIr(fixtures.valid.mlp.ir);
+
+describe("graph edits", () => {
+  it("relink rewires a sequential chain and the output", () => {
+    const ir = relink({ ...mlp(), nodes: mlp().nodes.slice(1) });
+    expect(ir.nodes[0].inputs).toEqual([]);
+    expect(ir.nodes[1].inputs).toEqual([ir.nodes[0].id]);
+    expect(ir.output).toBe("head");
+  });
+
+  it("insertLayer seeds params from the shape flowing into that position", () => {
+    const { ir, id } = insertLayer(mlp(), "Linear", "fc1");
+    expect(id).toBe("linear_1");
+    const added = ir.nodes.find((n) => n.id === id)!;
+    expect(added.params).toEqual({ in_features: 64, out_features: 64 });
+    expect(ir.nodes.map((n) => n.id)).toEqual(["fc1", "linear_1", "ln", "act", "head"]);
+    expect(ir.nodes[1].inputs).toEqual(["fc1"]);
+    expect(ir.nodes[2].inputs).toEqual(["linear_1"]);
+  });
+
+  it("insertLayer appends when no anchor is given", () => {
+    const { ir } = insertLayer(mlp(), "Softmax", null);
+    expect(ir.nodes[ir.nodes.length - 1].type).toBe("Softmax");
+    expect(ir.output).toBe(ir.nodes[ir.nodes.length - 1].id);
+  });
+
+  it("removeLayer relinks around the gap", () => {
+    const ir = removeLayer(mlp(), "ln");
+    expect(ir.nodes.map((n) => n.id)).toEqual(["fc1", "act", "head"]);
+    expect(ir.nodes[1].inputs).toEqual(["fc1"]);
+  });
+
+  it("moveLayer swaps neighbours and ignores out-of-range moves", () => {
+    const moved = moveLayer(mlp(), "act", -1);
+    expect(moved.nodes.map((n) => n.id)).toEqual(["fc1", "act", "ln", "head"]);
+    expect(moveLayer(mlp(), "fc1", -1)).toEqual(mlp());
+    expect(moveLayer(mlp(), "head", 1)).toEqual(mlp());
+  });
+
+  it("setParam sets and clears a param without mutating the original", () => {
+    const original = mlp();
+    const changed = setParam(original, "fc1", "out_features", 128);
+    expect(changed.nodes[0].params.out_features).toBe(128);
+    expect(original.nodes[0].params.out_features).toBe(64);
+    const cleared = setParam(changed, "fc1", "out_features", undefined);
+    expect("out_features" in cleared.nodes[0].params).toBe(false);
+  });
+
+  it("renameLayer keeps the chain linked", () => {
+    const ir = renameLayer(mlp(), "fc1", "encoder");
+    expect(ir.nodes[0].id).toBe("encoder");
+    expect(ir.nodes[1].inputs).toEqual(["encoder"]);
+  });
+
+  it("a layer inserted with a wrong-shape neighbour is reported, not thrown", () => {
+    const { ir } = insertLayer(mlp(), "Conv2d", "fc1");
+    expect(inferShapes(ir).error?.nodeId).toBe("conv2d_1");
+  });
+});
+
+describe("nextNodeId", () => {
+  it("snake-cases the type and avoids collisions", () => {
+    expect(nextNodeId("Conv2d", [])).toBe("conv2d_1");
+    expect(nextNodeId("Conv2d", ["conv2d_1", "conv2d_2"])).toBe("conv2d_3");
+    expect(nextNodeId("MultiheadAttention", [])).toBe("multihead_attention_1");
+    expect(nextNodeId("BatchNorm2d", [])).toBe("batch_norm2d_1");
+  });
+});
+
+describe("defaultParams", () => {
+  it("wires channel/feature counts to the incoming shape", () => {
+    expect(defaultParams("Conv2d", [8, 16, 16]).in_channels).toBe(8);
+    expect(defaultParams("BatchNorm2d", [8, 16, 16]).num_features).toBe(8);
+    expect(defaultParams("Linear", [50]).in_features).toBe(50);
+    expect(defaultParams("LayerNorm", [10, 64]).normalized_shape).toBe(64);
+    expect(defaultParams("LSTM", [10, 64]).input_size).toBe(64);
+  });
+  it("gives parameter-free layers empty params", () => {
+    expect(defaultParams("ReLU", [3])).toEqual({});
+    expect(defaultParams("Flatten", [3, 4, 4])).toEqual({});
+  });
+});
+
+describe("structureProblems", () => {
+  it("accepts a valid graph", () => {
+    expect(structureProblems(mlp())).toEqual([]);
+  });
+  it("flags bad names, ids, shapes and missing required params", () => {
+    const ir = mlp();
+    ir.name = "1bad";
+    ir.input_shape = [0];
+    ir.nodes[0].id = "Bad-Id";
+    delete ir.nodes[3].params.out_features;
+    const problems = structureProblems(ir).join("\n");
+    expect(problems).toMatch(/Model name/);
+    expect(problems).toMatch(/Input shape/);
+    expect(problems).toMatch(/"Bad-Id"/);
+    expect(problems).toMatch(/head: out_features is required/);
+  });
+  it("flags duplicate ids, Python keywords and an empty graph", () => {
+    const ir = mlp();
+    ir.nodes[1].id = "fc1";
+    ir.nodes[2].id = "class";
+    const problems = structureProblems(ir).join("\n");
+    expect(problems).toMatch(/Duplicate layer id "fc1"/);
+    expect(problems).toMatch(/"class"/);
+    expect(structureProblems({ ...mlp(), nodes: [] })).toContain("Add at least one layer.");
+  });
+});
+
+describe("param text", () => {
+  it("parseSize handles ints and pairs", () => {
+    expect(parseSize("3")).toBe(3);
+    expect(parseSize("3, 5")).toEqual([3, 5]);
+    expect(parseSize("3 5")).toEqual([3, 5]);
+  });
+  it("parseSize rejects junk", () => {
+    expect(parseSize("")).toBeNull();
+    expect(parseSize("a")).toBeNull();
+    expect(parseSize("1,2,3")).toBeNull();
+    expect(parseSize("-1")).toBeNull();
+    expect(parseSize("1.5")).toBeNull();
+  });
+  it("formatParam round-trips", () => {
+    expect(formatParam([3, 5])).toBe("3, 5");
+    expect(formatParam(0.3)).toBe("0.3");
+    expect(formatParam(undefined)).toBe("");
+  });
+});
+
+describe("irFromJson", () => {
+  it("rejects non-IR values", () => {
+    expect(irFromJson(null)).toBeNull();
+    expect(irFromJson({ name: "x" })).toBeNull();
+  });
+});

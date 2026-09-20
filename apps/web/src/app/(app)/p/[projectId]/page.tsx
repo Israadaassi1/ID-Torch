@@ -6,6 +6,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 
+import { TeamCard } from "@/components/team-card";
 import { Badge, Card } from "@/components/ui";
 import { api } from "@/lib/api/client";
 import { studioSocket } from "@/lib/ws";
@@ -26,17 +27,6 @@ export default function ProjectPage() {
     queryKey: ["project", projectId],
     queryFn: async () => {
       const { data, error } = await api.GET("/api/v1/projects/{project_id}", {
-        params: { path: { project_id: projectId } },
-      });
-      if (error) throw error;
-      return data;
-    },
-  });
-
-  const members = useQuery({
-    queryKey: ["members", projectId],
-    queryFn: async () => {
-      const { data, error } = await api.GET("/api/v1/projects/{project_id}/members", {
         params: { path: { project_id: projectId } },
       });
       if (error) throw error;
@@ -131,22 +121,7 @@ export default function ProjectPage() {
           </ul>
         </Card>
 
-        <Card className="p-5">
-          <h2 className="mb-4 text-sm font-medium text-fg-secondary">Members</h2>
-          <ul className="flex flex-col gap-3">
-            {members.data?.map((member) => (
-              <li key={member.user_id} className="flex items-center justify-between">
-                <div>
-                  <p className="text-sm text-fg">{member.name}</p>
-                  <p className="text-xs text-fg-muted">{member.email}</p>
-                </div>
-                <Badge tone={member.role === "owner" ? "primary" : "default"}>
-                  {member.role}
-                </Badge>
-              </li>
-            ))}
-          </ul>
-        </Card>
+        <TeamCard projectId={projectId} myRole={project.data.role} />
       </div>
     </div>
   );

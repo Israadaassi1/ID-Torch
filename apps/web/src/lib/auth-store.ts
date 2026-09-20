@@ -6,7 +6,7 @@ import { persist } from "zustand/middleware";
 export const API_URL =
   process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
-type User = {
+export type User = {
   id: string;
   email: string;
   name: string;
@@ -29,6 +29,8 @@ type AuthState = {
   login: (email: string, password: string) => Promise<void>;
   register: (email: string, password: string, name: string) => Promise<void>;
   logout: () => void;
+  /** Replace the cached profile, e.g. after PATCH /me. */
+  setUser: (user: User) => void;
   /** Returns a valid access token, refreshing proactively if needed. */
   ensureFreshToken: () => Promise<string | null>;
 };
@@ -89,6 +91,10 @@ export const useAuth = create<AuthState>()(
           );
         }
         set({ user: null, accessToken: null, refreshToken: null, expiresAt: null });
+      },
+
+      setUser(user) {
+        set({ user });
       },
 
       async ensureFreshToken() {
