@@ -5,8 +5,10 @@ import { motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
+import { PlanStepArgs } from "@/components/plan-step-args";
 import { Badge, Button, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
+import { loadPendingPlan, savePendingPlan } from "@/lib/plan";
 import { studioSocket, type WsEnvelope } from "@/lib/ws";
 
 type Block = {
@@ -48,6 +50,13 @@ export function AgentPanel({ projectId }: { projectId: string }) {
   const [toolActivity, setToolActivity] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const scrollEnd = useRef<HTMLDivElement>(null);
+  // The pending plan is remembered in sessionStorage so it survives a reload;
+  // `planTick` just forces a re-read when it changes.
+  const [, setPlanTick] = useState(0);
+  const setPendingPlan = (conversationId: string, planId: string | null) => {
+    savePendingPlan(conversationId, planId);
+    setPlanTick((n) => n + 1);
+  };
 
   // Ensure a conversation exists for this project — get-or-create in one
   // query so there is no setState-in-effect dance.
@@ -67,6 +76,7 @@ export function AgentPanel({ projectId }: { projectId: string }) {
     },
   });
   const conversationId = conversation.data?.id ?? null;
+  const pendingPlanId = conversationId ? loadPendingPlan(conversationId) : null;
 
   const messages = useQuery({
     queryKey: ["messages", conversationId],
@@ -93,6 +103,9 @@ export function AgentPanel({ projectId }: { projectId: string }) {
         setToolActivity(null);
       } else if (envelope.event === "plan.step_update") {
         void queryClient.invalidateQueries({ queryKey: ["plan"] });
+      } else if (envelope.event === "plan.created" && data.auto_approved === false) {
+        // Also reaches collaborators in the same conversation.
+        setPendingPlan(conversationId, String(data.plan_id));
       }
     };
     return studioSocket.subscribe(`conv:${conversationId}`, handler);
@@ -123,16 +136,15 @@ export function AgentPanel({ projectId }: { projectId: string }) {
     },
   });
 
-  const [pendingPlanId, setPendingPlanId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function onSend(text: string) {
     setError(null);
-    setPendingPlanId(null);
+    if (conversationId) setPendingPlan(conversationId, null);
     try {
       const result = await send.mutateAsync(text);
-      if (result.status === "awaiting_approval" && result.plan) {
-        setPendingPlanId(result.plan.id);
+      if (result.status === "awaiting_approval" && result.plan && conversationId) {
+        setPendingPlan(conversationId, result.plan.id);
       }
     } catch (err) {
       setError(errorMessage(err));
@@ -173,7 +185,7 @@ export function AgentPanel({ projectId }: { projectId: string }) {
             <PlanCard
               planId={pendingPlanId}
               onResolved={() => {
-                setPendingPlanId(null);
+                if (conversationId) setPendingPlan(conversationId, null);
                 void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
               }}
             />
@@ -318,6 +330,12 @@ export function PlanCard({ planId, onResolved }: { planId: string; onResolved: (
                   <Badge tone={STEP_TONE[step.status] ?? "default"}>{step.status}</Badge>
                 </div>
                 <code className="text-xs text-fg-muted">{step.tool_name}</code>
+                <PlanStepArgs
+                  planId={planId}
+                  stepId={step.id}
+                  args={step.tool_args}
+                  editable={awaiting && step.mutating}
+                />
                 {step.result_summary && (
                   <p className="mt-1 text-xs text-success">{step.result_summary}</p>
                 )}
@@ -342,6 +360,11 @@ export function PlanCard({ planId, onResolved }: { planId: string; onResolved: (
             Reject
           </Button>
         </div>
+      )}
+      {!awaiting && plan.data.status !== "executing" && (
+        <Button variant="ghost" className="px-3 py-1 text-xs" onClick={onResolved}>
+          Dismiss
+        </Button>
       )}
     </motion.div>
   );

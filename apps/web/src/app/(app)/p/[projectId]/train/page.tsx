@@ -5,6 +5,7 @@ import { useParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import { LineChart, type Series } from "@/components/line-chart";
+import { DiagnosisCard } from "@/components/run-diagnosis";
 import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { studioSocket, type WsEnvelope } from "@/lib/ws";
@@ -88,7 +89,15 @@ export default function TrainPage() {
       </aside>
       <main className="min-w-0 flex-1">
         {active ? (
-          <RunDetail key={active.id} projectId={projectId} runId={active.id} />
+          <RunDetail
+            key={active.id}
+            projectId={projectId}
+            runId={active.id}
+            onReproduced={(id) => {
+              setSelectedRun(id);
+              void queryClient.invalidateQueries({ queryKey: ["runs", projectId] });
+            }}
+          />
         ) : (
           <Card className="p-10 text-center text-sm text-fg-secondary">
             Launch a training run to watch it live.
@@ -261,7 +270,15 @@ function LaunchPanel({
 
 type MetricPoint = { step: number; split: string; name: string; value: number };
 
-function RunDetail({ projectId, runId }: { projectId: string; runId: string }) {
+function RunDetail({
+  projectId,
+  runId,
+  onReproduced,
+}: {
+  projectId: string;
+  runId: string;
+  onReproduced: (runId: string) => void;
+}) {
   const queryClient = useQueryClient();
   const [livePoints, setLivePoints] = useState<MetricPoint[]>([]);
   const [liveLogs, setLiveLogs] = useState<{ seq: number; line: string }[]>([]);
@@ -354,6 +371,17 @@ function RunDetail({ projectId, runId }: { projectId: string; runId: string }) {
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["run", runId] }),
   });
 
+  const reproduce = useMutation({
+    mutationFn: async () => {
+      const { data, error } = await api.POST("/api/v1/runs/{run_id}/reproduce", {
+        params: { path: { run_id: runId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+    onSuccess: (run) => onReproduced(run.id),
+  });
+
   // Merge REST backfill + live WS points into chart series.
   const merged = new Map<string, Map<number, number>>();
   for (const s of metrics.data ?? []) {
@@ -393,6 +421,7 @@ function RunDetail({ projectId, runId }: { projectId: string; runId: string }) {
   const isActive = status === "running" || status === "starting" || status === "queued";
   const canPause = status === "running" || status === "starting";
   const canResume = status === "paused";
+  const isFinished = status === "succeeded" || status === "failed" || status === "stopped";
 
   return (
     <div className="flex flex-col gap-4">
@@ -422,6 +451,16 @@ function RunDetail({ projectId, runId }: { projectId: string; runId: string }) {
               Pause
             </Button>
           )}
+          {isFinished && (
+            <Button
+              variant="ghost"
+              title="Re-run with the same model version, dataset version, config and seed"
+              onClick={() => reproduce.mutate()}
+              disabled={reproduce.isPending}
+            >
+              {reproduce.isPending ? "Reproducing…" : "Reproduce"}
+            </Button>
+          )}
           {isActive && (
             <Button
               variant="danger"
@@ -443,6 +482,9 @@ function RunDetail({ projectId, runId }: { projectId: string; runId: string }) {
           </pre>
         </Card>
       )}
+
+      {status === "failed" && <DiagnosisCard runId={runId} />}
+      <ErrorText>{reproduce.error ? errorMessage(reproduce.error) : null}</ErrorText>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card className="p-4">

@@ -1,0 +1,540 @@
+"use client";
+
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRef, useState } from "react";
+
+import { Button, ErrorText, Input } from "@/components/ui";
+import { api, errorMessage } from "@/lib/api/client";
+import {
+  METHOD_LABEL,
+  attentionOpacity,
+  barPercent,
+  methodsFor,
+  parseNumberList,
+  safePngSrc,
+  scalePoints,
+  stripDataUriPrefix,
+  toModality,
+  type AttentionSample,
+  type EmbeddingPoint,
+  type ExplainMethod,
+  type ExplanationResult,
+  type HeatSample,
+  type ImportanceRow,
+  type Modality,
+} from "@/lib/explain";
+
+type Explanation = {
+  id: string;
+  method: string;
+  status: string;
+  error: string | null;
+  result: ExplanationResult | null;
+};
+
+/** Dataset modality of a registry version: run → dataset version → dataset. */
+function useModality(runId: string | null): Modality | null {
+  const run = useQuery({
+    queryKey: ["run", runId],
+    enabled: !!runId,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/runs/{run_id}", {
+        params: { path: { run_id: runId! } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+  const datasetVersionId = run.data?.dataset_version_id ?? null;
+  const version = useQuery({
+    queryKey: ["dataset-version", datasetVersionId],
+    enabled: !!datasetVersionId,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/dataset-versions/{version_id}", {
+        params: { path: { version_id: datasetVersionId! } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+  const datasetId = version.data?.dataset_id ?? null;
+  const dataset = useQuery({
+    queryKey: ["dataset", datasetId],
+    enabled: !!datasetId,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/datasets/{dataset_id}", {
+        params: { path: { dataset_id: datasetId! } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+  if (!runId || !datasetVersionId) return "tabular";
+  if (!dataset.data) return null;
+  return toModality(dataset.data.modality);
+}
+
+export function ExplainPanel({
+  versionId,
+  runId,
+}: {
+  versionId: string;
+  runId: string | null;
+}) {
+  const queryClient = useQueryClient();
+  const modality = useModality(runId);
+  const [picked, setPicked] = useState<ExplainMethod | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const explanations = useQuery({
+    queryKey: ["explanations", versionId],
+    queryFn: async () => {
+      const { data, error } = await api.GET(
+        "/api/v1/registry-versions/{version_id}/explanations",
+        { params: { path: { version_id: versionId } } },
+      );
+      if (error) throw error;
+      return data as Explanation[];
+    },
+    refetchInterval: (q) =>
+      (q.state.data ?? []).some((e) => e.status === "running") ? 2000 : false,
+  });
+
+  const explain = useMutation({
+    mutationFn: async (method: ExplainMethod) => {
+      const { error } = await api.POST("/api/v1/registry-versions/{version_id}/explain", {
+        params: { path: { version_id: versionId } },
+        body: { method },
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      setError(null);
+      void queryClient.invalidateQueries({ queryKey: ["explanations", versionId] });
+    },
+    onError: (e) => setError(errorMessage(e)),
+  });
+
+  if (!modality) return <p className="mt-2 text-xs text-fg-muted">Loading…</p>;
+
+  const methods = methodsFor(modality);
+  const method = picked && methods.includes(picked) ? picked : methods[0];
+  // The list is newest-first, so find() yields the latest run of this method.
+  const latest = explanations.data?.find((e) => e.method === method);
+  const busy = explain.isPending || latest?.status === "running";
+
+  return (
+    <div className="mt-2 flex flex-col gap-3 border-t border-white/8 pt-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-1">
+          {methods.map((m) => (
+            <button
+              key={m}
+              onClick={() => setPicked(m)}
+              className={`rounded-md px-2 py-0.5 text-xs transition-colors ${
+                m === method
+                  ? "bg-primary/15 text-primary"
+                  : "text-fg-secondary hover:bg-white/5 hover:text-fg"
+              }`}
+            >
+              {METHOD_LABEL[m]}
+            </button>
+          ))}
+        </div>
+        <button
+          className="rounded px-2 py-0.5 text-xs text-primary hover:bg-white/5 disabled:opacity-40"
+          disabled={busy}
+          onClick={() => explain.mutate(method)}
+        >
+          {latest ? "Recompute" : "Compute"}
+        </button>
+      </div>
+
+      <ErrorText>{error}</ErrorText>
+      {latest?.status === "failed" && (
+        <p className="text-xs text-danger">{latest.error ?? "Explanation failed."}</p>
+      )}
+      {latest?.status === "running" && <p className="text-xs text-fg-muted">Computing…</p>}
+      {!latest && (
+        <p className="text-xs text-fg-muted">
+          No {METHOD_LABEL[method].toLowerCase()} yet — compute one to see what drives
+          predictions.
+        </p>
+      )}
+      {latest?.status === "ready" && latest.result && <ResultView result={latest.result} />}
+
+      <PredictionInspector versionId={versionId} modality={modality} />
+    </div>
+  );
+}
+
+function ResultView({ result }: { result: ExplanationResult }) {
+  switch (result.method) {
+    case "permutation_importance":
+      return (
+        <ImportanceBars
+          rows={result.features ?? []}
+          caption={
+            result.baseline_accuracy != null
+              ? `Accuracy drop when a feature is shuffled · baseline ${result.baseline_accuracy.toFixed(3)}`
+              : "Accuracy drop when a feature is shuffled"
+          }
+        />
+      );
+    case "shap":
+      return <ShapView result={result} />;
+    case "grad_cam":
+    case "saliency":
+      return <HeatGrid samples={(result.samples ?? []) as HeatSample[]} layer={result.layer} />;
+    case "activation_maps":
+      return <ActivationMaps samples={(result.samples ?? []) as HeatSample[]} />;
+    case "attention":
+      return <AttentionView samples={(result.samples ?? []) as AttentionSample[]} />;
+    case "embedding_projection":
+      return <EmbeddingScatter points={result.points ?? []} />;
+    default:
+      return <p className="text-xs text-fg-muted">Unrecognised result format.</p>;
+  }
+}
+
+function ImportanceBars({ rows, caption }: { rows: ImportanceRow[]; caption: string }) {
+  const max = Math.max(0.0001, ...rows.map((r) => Math.abs(r.importance)));
+  return (
+    <div className="flex flex-col gap-1">
+      <span className="text-xs text-fg-muted">{caption}</span>
+      {rows.map((f) => (
+        <div key={f.feature} className="flex items-center gap-2">
+          <span className="w-24 shrink-0 truncate font-mono text-[11px] text-fg-secondary">
+            {f.feature}
+          </span>
+          <div className="h-3 flex-1 overflow-hidden rounded bg-white/5">
+            <div
+              className="h-full rounded bg-accent/70"
+              style={{ width: `${barPercent(f.importance, max)}%` }}
+            />
+          </div>
+          <span className="w-12 shrink-0 text-right font-mono text-[11px] text-accent">
+            {f.importance.toFixed(3)}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ShapView({ result }: { result: ExplanationResult }) {
+  const [row, setRow] = useState(0);
+  const local = result.local_explanations ?? [];
+  const current = local.find((l) => l.row === row) ?? local[0];
+  const max = Math.max(0.0001, ...(current?.contributions ?? []).map((c) => Math.abs(c.contribution)));
+  return (
+    <div className="flex flex-col gap-3">
+      <ImportanceBars
+        rows={result.global_importance ?? []}
+        caption="Mean |SHAP value| per feature (global)"
+      />
+      {current && (
+        <div className="flex flex-col gap-1">
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-fg-muted">Why this row? (local, signed)</span>
+            <select
+              value={current.row}
+              onChange={(e) => setRow(Number(e.target.value))}
+              className="rounded border border-white/10 bg-elevated px-1.5 py-0.5 text-xs text-fg"
+            >
+              {local.map((l) => (
+                <option key={l.row} value={l.row}>
+                  row {l.row}
+                </option>
+              ))}
+            </select>
+          </div>
+          {current.contributions.map((c) => (
+            <div key={c.feature} className="flex items-center gap-2">
+              <span className="w-24 shrink-0 truncate font-mono text-[11px] text-fg-secondary">
+                {c.feature}
+              </span>
+              <div className="relative h-3 flex-1 rounded bg-white/5">
+                <div className="absolute inset-y-0 left-1/2 w-px bg-white/20" />
+                <div
+                  className={`absolute inset-y-0 rounded ${
+                    c.contribution >= 0 ? "bg-success/70" : "bg-danger/70"
+                  }`}
+                  style={{
+                    width: `${(Math.abs(c.contribution) / max) * 50}%`,
+                    left: c.contribution >= 0 ? "50%" : undefined,
+                    right: c.contribution < 0 ? "50%" : undefined,
+                  }}
+                />
+              </div>
+              <span className="w-14 shrink-0 text-right font-mono text-[11px] text-fg-secondary">
+                {c.contribution > 0 ? "+" : ""}
+                {c.contribution.toFixed(3)}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PngImage({ src, alt }: { src: unknown; alt: string }) {
+  const safe = safePngSrc(src);
+  if (!safe) return null;
+  // eslint-disable-next-line @next/next/no-img-element -- worker-generated data: URI
+  return <img src={safe} alt={alt} className="size-full rounded object-cover [image-rendering:pixelated]" />;
+}
+
+function HeatGrid({ samples, layer }: { samples: HeatSample[]; layer?: string }) {
+  if (samples.length === 0) return <p className="text-xs text-fg-muted">No samples.</p>;
+  return (
+    <div className="flex flex-col gap-2">
+      {layer && <span className="text-xs text-fg-muted">Attribution target: {layer}</span>}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+        {samples.map((s, i) => (
+          <figure key={i} className="flex flex-col gap-1">
+            <div className="grid grid-cols-2 gap-1">
+              <div className="aspect-square">
+                <PngImage src={s.original_png} alt={`${s.true_class} original`} />
+              </div>
+              <div className="aspect-square">
+                <PngImage src={s.heatmap_png} alt={`${s.true_class} attribution`} />
+              </div>
+            </div>
+            <figcaption className="text-[11px] text-fg-muted">
+              <span className="text-fg-secondary">{s.true_class}</span>
+              {s.predicted_class && (
+                <>
+                  {" → "}
+                  <span
+                    className={
+                      s.predicted_class === s.true_class ? "text-success" : "text-danger"
+                    }
+                  >
+                    {s.predicted_class}
+                  </span>
+                </>
+              )}
+              {s.confidence != null && ` · ${(s.confidence * 100).toFixed(0)}%`}
+            </figcaption>
+          </figure>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function ActivationMaps({ samples }: { samples: HeatSample[] }) {
+  if (samples.length === 0) return <p className="text-xs text-fg-muted">No samples.</p>;
+  return (
+    <div className="flex flex-col gap-3">
+      {samples.map((s, i) => (
+        <div key={i} className="flex flex-col gap-1">
+          <span className="text-[11px] text-fg-secondary">{s.true_class}</span>
+          <div className="flex gap-2 overflow-x-auto">
+            <figure className="w-20 shrink-0">
+              <div className="aspect-square">
+                <PngImage src={s.original_png} alt={`${s.true_class} original`} />
+              </div>
+              <figcaption className="text-[10px] text-fg-muted">input</figcaption>
+            </figure>
+            {(s.layers ?? []).map((l) => (
+              <figure key={l.layer} className="w-20 shrink-0">
+                <div className="aspect-square">
+                  <PngImage src={l.heatmap_png} alt={`${l.layer} activation`} />
+                </div>
+                <figcaption className="truncate text-[10px] text-fg-muted">{l.layer}</figcaption>
+              </figure>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function AttentionView({ samples }: { samples: AttentionSample[] }) {
+  if (samples.length === 0) return <p className="text-xs text-fg-muted">No samples.</p>;
+  return (
+    <div className="flex flex-col gap-3">
+      {samples.map((s, i) => {
+        const opacity = attentionOpacity(s.attention);
+        return (
+          <div key={i} className="flex flex-col gap-1">
+            <div className="flex flex-wrap gap-1">
+              {s.tokens.map((tok, j) => (
+                <span
+                  key={j}
+                  title={`attention ${s.attention[j]?.toFixed(3) ?? "0"}`}
+                  className="rounded px-1 py-0.5 font-mono text-[11px] text-fg"
+                  style={{ backgroundColor: `rgba(124, 92, 255, ${0.08 + 0.7 * (opacity[j] ?? 0)})` }}
+                >
+                  {tok}
+                </span>
+              ))}
+            </div>
+            <span className="text-[11px] text-fg-muted">
+              {s.true_class} →{" "}
+              <span className={s.predicted_class === s.true_class ? "text-success" : "text-danger"}>
+                {s.predicted_class}
+              </span>
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const PALETTE = ["#7c5cff", "#22d3ee", "#34d399", "#fbbf24", "#f87171", "#f472b6", "#a3e635", "#60a5fa"];
+
+function EmbeddingScatter({ points }: { points: EmbeddingPoint[] }) {
+  const SIZE = 280;
+  const labels = [...new Set(points.map((p) => p.label))];
+  const scaled = scalePoints(points, SIZE);
+  if (scaled.length === 0) return <p className="text-xs text-fg-muted">No points.</p>;
+  return (
+    <div className="flex flex-col gap-2">
+      <span className="text-xs text-fg-muted">
+        2-D projection of the penultimate layer · {points.length} samples
+      </span>
+      <svg
+        viewBox={`0 0 ${SIZE} ${SIZE}`}
+        role="img"
+        aria-label="Embedding projection"
+        className="w-full max-w-sm rounded-lg bg-base"
+      >
+        {scaled.map((p, i) => (
+          <circle
+            key={i}
+            cx={p.cx}
+            cy={p.cy}
+            r={3.5}
+            fill={PALETTE[labels.indexOf(p.label) % PALETTE.length]}
+            fillOpacity={0.8}
+          >
+            <title>{p.label}</title>
+          </circle>
+        ))}
+      </svg>
+      <div className="flex flex-wrap gap-3">
+        {labels.map((l, i) => (
+          <span key={l} className="flex items-center gap-1 text-[11px] text-fg-secondary">
+            <span
+              className="size-2 rounded-full"
+              style={{ backgroundColor: PALETTE[i % PALETTE.length] }}
+            />
+            {l}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function PredictionInspector({
+  versionId,
+  modality,
+}: {
+  versionId: string;
+  modality: Modality;
+}) {
+  const [text, setText] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const predict = useMutation({
+    mutationFn: async (input: { inputs?: number[]; image_base64?: string; text?: string }) => {
+      const { data, error } = await api.POST(
+        "/api/v1/registry-versions/{version_id}/predict-sample",
+        { params: { path: { version_id: versionId } }, body: input },
+      );
+      if (error) throw error;
+      return data;
+    },
+    onSuccess: () => setError(null),
+    onError: (e) => setError(errorMessage(e)),
+  });
+
+  function submit() {
+    if (modality === "tabular") {
+      const inputs = parseNumberList(text);
+      if (!inputs) return setError("Enter numbers separated by commas, e.g. 0.2, 1.5, -3.");
+      predict.mutate({ inputs });
+    } else if (modality === "text") {
+      if (!text.trim()) return setError("Enter some text.");
+      predict.mutate({ text });
+    }
+  }
+
+  function onImage(file: File) {
+    const reader = new FileReader();
+    reader.onload = () =>
+      predict.mutate({ image_base64: stripDataUriPrefix(String(reader.result)) });
+    reader.onerror = () => setError("Could not read that file.");
+    reader.readAsDataURL(file);
+  }
+
+  const result = predict.data;
+  return (
+    <div className="flex flex-col gap-2 border-t border-white/8 pt-3">
+      <span className="text-xs font-medium text-fg-secondary">Prediction inspector</span>
+      <div className="flex gap-2">
+        {modality === "image" ? (
+          <>
+            <Button variant="ghost" onClick={() => fileRef.current?.click()}>
+              Choose image…
+            </Button>
+            <input
+              ref={fileRef}
+              type="file"
+              hidden
+              accept="image/*"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) onImage(f);
+                e.target.value = "";
+              }}
+            />
+          </>
+        ) : (
+          <>
+            <Input
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder={modality === "text" ? "Type a sentence" : "0.2, 1.5, -3"}
+              onKeyDown={(e) => e.key === "Enter" && submit()}
+            />
+            <Button onClick={submit} disabled={predict.isPending}>
+              Inspect
+            </Button>
+          </>
+        )}
+      </div>
+      <ErrorText>{error}</ErrorText>
+      {result && (
+        <div className="flex flex-col gap-1">
+          <span className="text-xs text-fg-secondary">
+            Predicted{" "}
+            <strong className="text-fg">{String(result.predicted_class)}</strong> ·{" "}
+            {(result.confidence * 100).toFixed(1)}% confident
+          </span>
+          {result.probabilities.map((p, i) => (
+            <div key={i} className="flex items-center gap-2">
+              <span className="w-20 shrink-0 truncate font-mono text-[11px] text-fg-secondary">
+                {result.classes?.[i] ?? `class ${i}`}
+              </span>
+              <div className="h-2.5 flex-1 overflow-hidden rounded bg-white/5">
+                <div className="h-full rounded bg-primary/70" style={{ width: `${p * 100}%` }} />
+              </div>
+              <span className="w-12 shrink-0 text-right font-mono text-[11px] text-fg-muted">
+                {(p * 100).toFixed(1)}%
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

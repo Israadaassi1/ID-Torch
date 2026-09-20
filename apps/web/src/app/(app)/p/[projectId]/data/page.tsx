@@ -6,6 +6,7 @@ import { useParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
+import { SplitsCard } from "@/components/splits-card";
 import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { API_URL, useAuth } from "@/lib/auth-store";
@@ -212,7 +213,7 @@ function DatasetDetail({
       )}
 
       {active ? (
-        <VersionDetail version={active} />
+        <VersionDetail version={active} onSelectVersion={onSelectVersion} />
       ) : (
         <Card className="p-8 text-center text-sm text-fg-secondary">
           No versions yet — upload a file to create v1.
@@ -274,9 +275,13 @@ function UploadButton({ datasetId }: { datasetId: string }) {
 
 function VersionDetail({
   version,
+  onSelectVersion,
 }: {
+  onSelectVersion: (id: string) => void;
   version: {
     id: string;
+    dataset_id: string;
+    splits: Record<string, unknown> | null;
     status: string;
     num_samples: number | null;
     size_bytes: number | null;
@@ -351,6 +356,15 @@ function VersionDetail({
       )}
 
       <SchemaCard schema={version.schema_info} />
+
+      <SplitsCard
+        key={version.id}
+        datasetId={version.dataset_id}
+        versionId={version.id}
+        numSamples={version.num_samples}
+        splits={version.splits}
+        onCreated={onSelectVersion}
+      />
 
       {analysis.data?.viz_manifest && (
         <ChartsSection

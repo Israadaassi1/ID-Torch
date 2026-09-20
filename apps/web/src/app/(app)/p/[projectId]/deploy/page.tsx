@@ -6,6 +6,9 @@ import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import { CommentsThread } from "@/components/comments";
+import { DriftPanel } from "@/components/drift-panel";
+import { ExplainPanel } from "@/components/explain-panel";
+import { RedeployMenu } from "@/components/redeploy-menu";
 import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { API_URL } from "@/lib/auth-store";
@@ -300,6 +303,7 @@ type Version = {
   id: string;
   version: number;
   stage: string;
+  run_id: string | null;
   metrics: { value?: number } | null;
 };
 
@@ -370,7 +374,7 @@ function VersionRow({
           </a>
         </div>
       </div>
-      {explainOpen && <ExplainPanel versionId={version.id} />}
+      {explainOpen && <ExplainPanel versionId={version.id} runId={version.run_id} />}
       {discussOpen && (
         <CommentsThread
           projectId={projectId}
@@ -379,104 +383,6 @@ function VersionRow({
         />
       )}
     </li>
-  );
-}
-
-type Explanation = {
-  id: string;
-  status: string;
-  error: string | null;
-  result: {
-    baseline_accuracy?: number;
-    features?: { feature: string; importance: number }[];
-  } | null;
-};
-
-function ExplainPanel({ versionId }: { versionId: string }) {
-  const queryClient = useQueryClient();
-  const [error, setError] = useState<string | null>(null);
-
-  const explanations = useQuery({
-    queryKey: ["explanations", versionId],
-    queryFn: async () => {
-      const { data, error } = await api.GET(
-        "/api/v1/registry-versions/{version_id}/explanations",
-        { params: { path: { version_id: versionId } } },
-      );
-      if (error) throw error;
-      return data as Explanation[];
-    },
-    refetchInterval: (q) =>
-      (q.state.data ?? []).some((e) => e.status === "running") ? 2000 : false,
-  });
-
-  const explain = useMutation({
-    mutationFn: async () => {
-      const { error } = await api.POST("/api/v1/registry-versions/{version_id}/explain", {
-        params: { path: { version_id: versionId } },
-      });
-      if (error) throw error;
-    },
-    onSuccess: () => {
-      setError(null);
-      void queryClient.invalidateQueries({ queryKey: ["explanations", versionId] });
-    },
-    onError: (e) => setError(errorMessage(e)),
-  });
-
-  const latest = explanations.data?.[0];
-  const features = latest?.result?.features ?? [];
-  const maxImportance = Math.max(0.0001, ...features.map((f) => f.importance));
-
-  return (
-    <div className="mt-2 border-t border-white/8 pt-2">
-      <div className="mb-2 flex items-center justify-between">
-        <span className="text-xs text-fg-muted">
-          Permutation feature importance
-          {latest?.result?.baseline_accuracy != null &&
-            ` · baseline acc ${latest.result.baseline_accuracy.toFixed(3)}`}
-        </span>
-        <button
-          className="rounded px-2 py-0.5 text-xs text-primary hover:bg-white/5 disabled:opacity-40"
-          disabled={explain.isPending || latest?.status === "running"}
-          onClick={() => explain.mutate()}
-        >
-          {latest ? "Recompute" : "Compute"}
-        </button>
-      </div>
-      <ErrorText>{error}</ErrorText>
-      {latest?.status === "failed" && (
-        <p className="text-xs text-danger">{latest.error ?? "Explanation failed."}</p>
-      )}
-      {latest && latest.status !== "ready" && latest.status !== "failed" && (
-        <p className="text-xs text-fg-muted">Computing…</p>
-      )}
-      {features.length > 0 && (
-        <div className="flex flex-col gap-1">
-          {features.map((f) => (
-            <div key={f.feature} className="flex items-center gap-2">
-              <span className="w-24 shrink-0 truncate font-mono text-[11px] text-fg-secondary">
-                {f.feature}
-              </span>
-              <div className="h-3 flex-1 overflow-hidden rounded bg-white/5">
-                <div
-                  className="h-full rounded bg-accent/70"
-                  style={{ width: `${Math.max(2, (f.importance / maxImportance) * 100)}%` }}
-                />
-              </div>
-              <span className="w-12 shrink-0 text-right font-mono text-[11px] text-accent">
-                {f.importance.toFixed(3)}
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
-      {!latest && (
-        <p className="text-xs text-fg-muted">
-          No explanation yet — compute one to rank which features drive predictions.
-        </p>
-      )}
-    </div>
   );
 }
 
@@ -516,12 +422,14 @@ function DeploymentCard({
     id: string;
     slug: string;
     status: string;
+    registry_version_id: string;
     previous_build_id: string | null;
   };
 }) {
   const queryClient = useQueryClient();
   const [key, setKey] = useState<string | null>(null);
   const [tryOut, setTryOut] = useState(false);
+  const [driftOpen, setDriftOpen] = useState(false);
 
   const rollback = useMutation({
     mutationFn: async () => {
@@ -568,16 +476,6 @@ function DeploymentCard({
     },
   });
 
-  const driftCheck = useMutation({
-    mutationFn: async () => {
-      const { error } = await api.POST(
-        "/api/v1/deployments/{deployment_id}/drift-check",
-        { params: { path: { deployment_id: deployment.id } } },
-      );
-      if (error) throw error;
-    },
-  });
-
   return (
     <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}>
       <Card className="p-4">
@@ -595,6 +493,10 @@ function DeploymentCard({
           >
             Rollback
           </button>
+          <RedeployMenu
+            deploymentId={deployment.id}
+            currentVersionId={deployment.registry_version_id}
+          />
           <button
             className="rounded px-2 py-0.5 text-xs text-danger hover:bg-white/5"
             onClick={() => stop.mutate()}
@@ -616,10 +518,12 @@ function DeploymentCard({
                 Try it
               </button>
               <button
-                className="rounded px-2 py-0.5 text-xs text-fg-secondary hover:bg-white/5"
-                onClick={() => driftCheck.mutate()}
+                className={`rounded px-2 py-0.5 text-xs hover:bg-white/5 ${
+                  driftOpen ? "text-accent" : "text-fg-secondary"
+                }`}
+                onClick={() => setDriftOpen((v) => !v)}
               >
-                Check drift
+                Drift
               </button>
             </>
           )}
@@ -632,6 +536,7 @@ function DeploymentCard({
           </p>
         )}
         {tryOut && <TryEndpoint slug={deployment.slug} apiKey={key} />}
+        {driftOpen && <DriftPanel deploymentId={deployment.id} />}
       </Card>
     </motion.div>
   );

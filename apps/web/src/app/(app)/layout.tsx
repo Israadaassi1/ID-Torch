@@ -2,11 +2,14 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useMutation } from "@tanstack/react-query";
 
 import { AgentPanel } from "@/components/agent-panel";
 import { PresenceDots } from "@/components/presence";
+import { api } from "@/lib/api/client";
 import { useAuth } from "@/lib/auth-store";
+import { loginHref } from "@/lib/team";
 
 /** Project-scoped items activate once the user is inside a project. */
 type RailHref = (projectId: string) => string;
@@ -30,8 +33,21 @@ const RAIL: readonly {
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
-  const { user, refreshToken, logout } = useAuth();
+  const { user, refreshToken, logout, setUser } = useAuth();
+  const learning = user?.learning_mode_default ?? false;
+  const toggleLearning = useMutation({
+    mutationFn: async () => {
+      const { data, error } = await api.PATCH("/api/v1/me", {
+        body: { learning_mode_default: !learning },
+      });
+      if (error) throw error;
+      return data;
+    },
+    onSuccess: setUser,
+  });
   const [agentOpen, setAgentOpen] = useState(true);
+  // An explicit sign-out goes to plain /login, not /login?next=<current page>.
+  const signedOut = useRef(false);
   // The AI panel is project-scoped — omnipresent inside a project.
   const projectId = pathname.match(/^\/p\/([^/]+)/)?.[1] ?? null;
   // Avoid a hydration flash: zustand-persist rehydrates after first render.
@@ -42,8 +58,8 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   );
 
   useEffect(() => {
-    if (hydrated && !refreshToken) router.replace("/login");
-  }, [hydrated, refreshToken, router]);
+    if (hydrated && !refreshToken && !signedOut.current) router.replace(loginHref(pathname));
+  }, [hydrated, refreshToken, router, pathname]);
 
   if (!hydrated || !refreshToken) return null;
 
@@ -69,9 +85,21 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
               ✦ AI
             </button>
           )}
+          <button
+            onClick={() => toggleLearning.mutate()}
+            disabled={toggleLearning.isPending}
+            aria-pressed={learning}
+            title="Learning mode: explain layers and concepts as you build"
+            className={`rounded-md px-2 py-1 text-sm transition-colors ${
+              learning ? "bg-accent/15 text-accent" : "text-fg-muted hover:text-fg"
+            }`}
+          >
+            ◎ Learn
+          </button>
           <span className="text-sm text-fg-secondary">{user?.name}</span>
           <button
             onClick={() => {
+              signedOut.current = true;
               logout();
               router.replace("/login");
             }}

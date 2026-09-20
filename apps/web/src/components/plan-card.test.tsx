@@ -5,8 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const get = vi.fn();
 const post = vi.fn();
+const patch = vi.fn();
 vi.mock("@/lib/api/client", () => ({
-  api: { GET: (...a: unknown[]) => get(...a), POST: (...a: unknown[]) => post(...a) },
+  api: {
+    GET: (...a: unknown[]) => get(...a),
+    POST: (...a: unknown[]) => post(...a),
+    PATCH: (...a: unknown[]) => patch(...a),
+  },
   errorMessage: (e: unknown) => String(e),
 }));
 
@@ -55,7 +60,9 @@ function lastPostBody(re: RegExp): Record<string, unknown> {
 beforeEach(() => {
   get.mockReset();
   post.mockReset();
+  patch.mockReset();
   post.mockResolvedValue({ error: undefined });
+  patch.mockResolvedValue({ error: undefined });
 });
 afterEach(cleanup);
 
@@ -93,5 +100,59 @@ describe("PlanCard approval gate", () => {
     await waitFor(() =>
       expect(post).toHaveBeenCalledWith(expect.stringMatching(/reject/), expect.anything()),
     );
+  });
+});
+
+describe("PlanCard step argument editing", () => {
+  const withArgs = {
+    ...PLAN,
+    steps: [
+      { ...step("s1", "Start training", true), tool_args: { epochs: 5 } },
+      { ...step("s3", "Read metrics", false), tool_args: { run_id: "r1" } },
+    ],
+  };
+
+  it("offers editing only for mutating steps while awaiting approval", async () => {
+    get.mockResolvedValue({ data: withArgs });
+    renderCard();
+    await screen.findByText("Start training");
+    expect(screen.getAllByRole("button", { name: /edit args/i })).toHaveLength(1);
+    // Read-only step still shows what it will run with.
+    expect(screen.getByText('{"run_id":"r1"}')).toBeTruthy();
+  });
+
+  it("PATCHes the edited arguments for that step", async () => {
+    get.mockResolvedValue({ data: withArgs });
+    renderCard();
+    fireEvent.click(await screen.findByRole("button", { name: /edit args/i }));
+    fireEvent.change(screen.getByLabelText(/step arguments/i), {
+      target: { value: '{"epochs": 10}' },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+    await waitFor(() => expect(patch).toHaveBeenCalledTimes(1));
+    const [path, init] = patch.mock.calls[0] as [string, { params: { path: unknown }; body: unknown }];
+    expect(path).toMatch(/steps\/\{step_id\}/);
+    expect(init.params.path).toEqual({ plan_id: "plan1", step_id: "s1" });
+    expect(init.body).toEqual({ tool_args: { epochs: 10 } });
+  });
+
+  it("blocks invalid JSON without calling the API", async () => {
+    get.mockResolvedValue({ data: withArgs });
+    renderCard();
+    fireEvent.click(await screen.findByRole("button", { name: /edit args/i }));
+    fireEvent.change(screen.getByLabelText(/step arguments/i), { target: { value: "[1, 2]" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+    expect(await screen.findByText(/must be a JSON object/i)).toBeTruthy();
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("offers Dismiss instead of Approve once a plan is no longer awaiting", async () => {
+    get.mockResolvedValue({ data: { ...withArgs, status: "completed" } });
+    renderCard();
+    expect(await screen.findByRole("button", { name: /dismiss/i })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /edit args/i })).toBeNull();
   });
 });
