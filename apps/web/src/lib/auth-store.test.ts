@@ -62,6 +62,35 @@ describe("useAuth.ensureFreshToken", () => {
   });
 });
 
+describe("useAuth.loginWithTokens", () => {
+  it("stores the tokens and fetches the profile (FR-1.1, OAuth hand-off)", async () => {
+    const me = { id: "u1", email: "a@b.co", name: "A", avatar_url: null, learning_mode_default: false };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, json: async () => me })),
+    );
+
+    await useAuth
+      .getState()
+      .loginWithTokens({ access_token: "AT", refresh_token: "RT", expires_in: 900 });
+
+    expect(useAuth.getState().accessToken).toBe("AT");
+    expect(useAuth.getState().refreshToken).toBe("RT");
+    expect(useAuth.getState().user).toEqual(me);
+  });
+
+  it("stores the tokens even if the profile fetch fails, without throwing", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 401 })));
+
+    await useAuth
+      .getState()
+      .loginWithTokens({ access_token: "AT", refresh_token: "RT", expires_in: 900 });
+
+    expect(useAuth.getState().accessToken).toBe("AT");
+    expect(useAuth.getState().user).toBeNull();
+  });
+});
+
 describe("useAuth.setUser", () => {
   it("replaces the cached profile, e.g. after the learning-mode toggle", () => {
     const base = {

@@ -7,6 +7,7 @@ import { LayerExplainer } from "@/components/layer-explainer";
 import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { useAuth } from "@/lib/auth-store";
+import { estimateCost, formatBytes, formatFlops } from "@/lib/ir-cost";
 import {
   LAYER_GROUPS,
   LAYERS,
@@ -52,8 +53,11 @@ export function ModelBuilder({
   const [selected, setSelected] = useState<string | null>(initialIr.nodes[0]?.id ?? null);
   const [shapeText, setShapeText] = useState(initialIr.input_shape.join(", "));
   const [error, setError] = useState<string | null>(null);
+  const [batch, setBatch] = useState(32);
+  const [optimizer, setOptimizer] = useState<"adam" | "sgd">("adam");
 
   const shapes = useMemo(() => inferShapes(ir), [ir]);
+  const cost = useMemo(() => estimateCost(ir, shapes, { batch, optimizer }), [ir, shapes, batch, optimizer]);
   const problems = useMemo(() => structureProblems(ir), [ir]);
   const dirty = JSON.stringify(ir) !== JSON.stringify(initialIr);
   const shapeByNode = new Map(shapes.nodes.map((n) => [n.id, n]));
@@ -133,6 +137,16 @@ export function ModelBuilder({
           </Button>
         </div>
       </div>
+
+      {shapes.nodes.length > 0 && (
+        <CostEstimate
+          cost={cost}
+          batch={batch}
+          optimizer={optimizer}
+          onBatch={setBatch}
+          onOptimizer={setOptimizer}
+        />
+      )}
 
       {(shapes.error || problems.length > 0) && (
         <Card className="border-warning/30 p-3 text-sm">
@@ -428,5 +442,72 @@ function SizeField({
         }}
       />
     </label>
+  );
+}
+
+/** Rough compute and memory cost of the graph as drawn (docs/07-ui-ux-spec.md §4.3).
+ * Estimated from layer shapes only; real usage adds framework overhead. */
+function CostEstimate({
+  cost,
+  batch,
+  optimizer,
+  onBatch,
+  onOptimizer,
+}: {
+  cost: ReturnType<typeof estimateCost>;
+  batch: number;
+  optimizer: "adam" | "sgd";
+  onBatch: (n: number) => void;
+  onOptimizer: (o: "adam" | "sgd") => void;
+}) {
+  const stat = (label: string, value: string, title: string) => (
+    <div title={title}>
+      <dt className="text-[11px] text-fg-muted">{label}</dt>
+      <dd className="font-mono text-sm text-fg">≈ {value}</dd>
+    </div>
+  );
+  return (
+    <Card className="flex flex-wrap items-end gap-x-6 gap-y-2 px-4 py-3">
+      <dl className="flex flex-wrap gap-x-6 gap-y-2">
+        {stat("Forward", formatFlops(cost.flopsPerSample) + " / sample", "Multiply-accumulates count as 2 FLOPs")}
+        {stat("Training step", formatFlops(cost.trainFlopsPerSample) + " / sample", "Forward plus a backward pass of about twice the forward cost")}
+        {stat(
+          "Training memory",
+          formatBytes(cost.trainingBytes),
+          "Weights, gradients, optimizer state and activations kept for backprop, in float32",
+        )}
+        {stat("Inference memory", formatBytes(cost.inferenceBytes), "Weights plus the largest layer's input and output for one batch")}
+      </dl>
+      <div className="ml-auto flex items-end gap-3">
+        <label className="flex flex-col gap-0.5 text-[11px] text-fg-muted">
+          Batch size
+          <Input
+            type="number"
+            min={1}
+            className="py-1 font-mono text-xs"
+            style={{ width: "5.5rem" }}
+            value={batch}
+            onChange={(e) => {
+              const n = e.target.valueAsNumber;
+              if (Number.isFinite(n)) onBatch(Math.max(1, Math.floor(n)));
+            }}
+          />
+        </label>
+        <label className="flex flex-col gap-0.5 text-[11px] text-fg-muted">
+          Optimizer
+          <select
+            value={optimizer}
+            onChange={(e) => onOptimizer(e.target.value === "sgd" ? "sgd" : "adam")}
+            className="rounded-lg border border-white/10 bg-elevated px-2 py-1 text-xs text-fg"
+          >
+            <option value="adam">Adam</option>
+            <option value="sgd">SGD + momentum</option>
+          </select>
+        </label>
+      </div>
+      <p className="basis-full text-[10px] text-fg-muted">
+        Estimates from layer shapes (float32); framework overhead is not included.
+      </p>
+    </Card>
   );
 }

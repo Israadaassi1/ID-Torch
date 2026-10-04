@@ -807,7 +807,7 @@ async def get_layer_explainer(
     from studio_api.learning.explainers import get_explainer
 
     try:
-        data = await get_explainer(str(args["layer_type"]))
+        data = await get_explainer(session, str(args["layer_type"]))
     except ApiError as exc:
         return {"summary": exc.message, "error": True}
     return {"summary": data["purpose"], **data}

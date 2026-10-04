@@ -27,6 +27,9 @@ export class StudioSocket {
   private closedByUser = false;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private reconnectAttempts = 0;
+  // FR-16.6 "viewing what" presence: the server carries this forward across
+  // heartbeats, so it only needs to be sent again when it actually changes.
+  private section: string | null = null;
 
   subscribe(channel: string, handler: Handler): () => void {
     let set = this.handlers.get(channel);
@@ -109,7 +112,19 @@ export class StudioSocket {
   private startHeartbeat(): void {
     this.stopHeartbeat();
     // Keeps the connection warm and refreshes server-side presence (FR-16.6).
-    this.heartbeat = setInterval(() => this.send({ op: "ping" }), HEARTBEAT_MS);
+    this.heartbeat = setInterval(
+      () => this.send({ op: "ping", section: this.section }),
+      HEARTBEAT_MS,
+    );
+  }
+
+  /** Report the section the user is currently viewing (FR-16.6). Sent right
+   * away rather than waiting for the next heartbeat, so a teammate's view
+   * updates promptly when someone switches pages. */
+  setSection(section: string | null): void {
+    if (section === this.section) return;
+    this.section = section;
+    this.send({ op: "ping", section });
   }
 
   private stopHeartbeat(): void {

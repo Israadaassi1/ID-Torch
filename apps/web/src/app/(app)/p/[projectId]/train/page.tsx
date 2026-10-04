@@ -1,13 +1,20 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useParams } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useParams, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useRef, useState } from "react";
 
 import { LineChart, type Series } from "@/components/line-chart";
+import { LiveRegion, runStatusMessage } from "@/components/live-region";
+import { RunProgressCard } from "@/components/run-progress";
+import { RunProvenance } from "@/components/run-provenance";
+import { Discussion } from "@/components/discussion";
 import { DiagnosisCard } from "@/components/run-diagnosis";
 import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
+import { LOG_PAGE_SIZE, fetchAllLogs, mergeLogs, tailLines } from "@/lib/log-pages";
+import { resolveSelection, type Pick } from "@/lib/selection";
+import { bestEpoch, runProgress } from "@/lib/training-progress";
 import { studioSocket, type WsEnvelope } from "@/lib/ws";
 
 const STATUS_TONE: Record<string, Tone> = {
@@ -21,9 +28,22 @@ const STATUS_TONE: Record<string, Tone> = {
 };
 
 export default function TrainPage() {
+  // useSearchParams needs a Suspense boundary or the production build fails.
+  return (
+    <Suspense>
+      <TrainWorkspace />
+    </Suspense>
+  );
+}
+
+function TrainWorkspace() {
   const { projectId } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
-  const [selectedRun, setSelectedRun] = useState<string | null>(null);
+  // `?run=<id>` (from a plan step's link) selects a run until the user picks another.
+  const runFromUrl = useSearchParams().get("run");
+  const [pick, setPick] = useState<Pick | null>(null);
+  const selectedRun = resolveSelection(runFromUrl, pick);
+  const setSelectedRun = (id: string) => setPick({ id, urlAtPick: runFromUrl });
   const [launching, setLaunching] = useState(false);
 
   useEffect(() => {
@@ -87,7 +107,9 @@ export default function TrainPage() {
           )}
         </ul>
       </aside>
-      <main className="min-w-0 flex-1">
+      {/* A `div`, not `main`: the app shell (`layout.tsx`) already owns the
+          page's one `<main>` landmark. */}
+      <div className="min-w-0 flex-1">
         {active ? (
           <RunDetail
             key={active.id}
@@ -103,7 +125,7 @@ export default function TrainPage() {
             Launch a training run to watch it live.
           </Card>
         )}
-      </main>
+      </div>
     </div>
   );
 }
@@ -202,6 +224,9 @@ function LaunchPanel({
             val_fraction: 0.2,
             label_column: String(form.get("label_column") || "label"),
             task: chosenModelTask === "tabular_regression" ? "regression" : "classification",
+            early_stop_patience: form.get("early_stop_patience")
+              ? Number(form.get("early_stop_patience"))
+              : null,
           },
         },
       });
@@ -259,6 +284,17 @@ function LaunchPanel({
           <Input name="batch_size" type="number" defaultValue={32} min={1} title="batch size" />
         </div>
         {isTabular && <Input name="label_column" defaultValue="label" title="label column" />}
+        <label className="text-xs text-fg-muted">
+          Early stop patience (epochs without improvement, optional)
+        </label>
+        <Input
+          name="early_stop_patience"
+          type="number"
+          min={1}
+          max={100}
+          placeholder="off"
+          title="early stop patience"
+        />
         <Button type="submit" disabled={launch.isPending || compatible.length === 0}>
           {launch.isPending ? "Launching…" : "Launch training"}
         </Button>
@@ -308,13 +344,18 @@ function RunDetail({
 
   const logs = useQuery({
     queryKey: ["run-logs", runId],
-    queryFn: async () => {
-      const { data, error } = await api.GET("/api/v1/runs/{run_id}/logs", {
-        params: { path: { run_id: runId } },
-      });
-      if (error) throw error;
-      return data;
-    },
+    // The API caps each response, so a long run needs several pages.
+    queryFn: () =>
+      fetchAllLogs(async (afterSeq) => {
+        const { data, error } = await api.GET("/api/v1/runs/{run_id}/logs", {
+          params: { path: { run_id: runId }, query: { after_seq: afterSeq, limit: LOG_PAGE_SIZE } },
+        });
+        if (error) throw error;
+        return {
+          lines: data.lines.map((l) => ({ seq: l.seq as number, line: l.line as string })),
+          last_seq: data.last_seq,
+        };
+      }),
   });
 
   useEffect(() => {
@@ -409,13 +450,8 @@ function RunDetail({
   const lossSeries = seriesFor(["train/loss", "val/loss"]);
   const accSeries = seriesFor(["val/accuracy", "val/mse"]);
 
-  const logLines = [
-    ...(logs.data?.lines ?? []).map((l) => ({ seq: l.seq as number, line: l.line as string })),
-    ...liveLogs,
-  ];
-  const dedupedLogs = [...new Map(logLines.map((l) => [l.seq, l])).values()].sort(
-    (a, b) => a.seq - b.seq,
-  );
+  const dedupedLogs = mergeLogs(logs.data?.lines ?? [], liveLogs);
+  const { shown: shownLogs, hidden: hiddenLogs } = tailLines(dedupedLogs);
 
   const status = run.data?.status ?? "…";
   const isActive = status === "running" || status === "starting" || status === "queued";
@@ -425,6 +461,7 @@ function RunDetail({
 
   return (
     <div className="flex flex-col gap-4">
+      <LiveRegion message={runStatusMessage(run.data?.name, run.data?.status)} />
       <div className="flex items-center gap-3">
         <h2 className="text-lg font-semibold text-fg">{run.data?.name}</h2>
         <Badge tone={STATUS_TONE[status] ?? "default"}>{status}</Badge>
@@ -473,6 +510,15 @@ function RunDetail({
         </div>
       </div>
 
+      {run.data && (
+        <RunProvenance
+          seed={run.data.seed}
+          datasetVersionId={run.data.dataset_version_id}
+          environment={run.data.environment}
+          codeHash={run.data.code_hash}
+        />
+      )}
+
       {run.data?.failure && (
         <Card className="border-danger/30 p-4">
           <p className="mb-2 text-sm font-medium text-danger">Run failed</p>
@@ -483,30 +529,49 @@ function RunDetail({
         </Card>
       )}
 
-      {status === "failed" && <DiagnosisCard runId={runId} />}
+      <RunProgressCard
+        status={status}
+        progress={runProgress(
+          merged,
+          (run.data?.config as Record<string, unknown> | undefined)?.epochs,
+          status,
+        )}
+        best={bestEpoch(merged, run.data?.best_metric?.name as string | undefined)}
+      />
+
+      {status === "failed" && <DiagnosisCard runId={runId} onApplied={onReproduced} />}
       <ErrorText>{reproduce.error ? errorMessage(reproduce.error) : null}</ErrorText>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card className="p-4">
           <h3 className="mb-2 text-sm font-medium text-fg-secondary">Loss</h3>
-          <LineChart series={lossSeries} />
+          <LineChart series={lossSeries} title="Loss" />
         </Card>
         <Card className="p-4">
           <h3 className="mb-2 text-sm font-medium text-fg-secondary">Validation</h3>
-          <LineChart series={accSeries} />
+          <LineChart series={accSeries} title="Validation" />
         </Card>
       </div>
 
       <Card className="p-4">
         <h3 className="mb-2 text-sm font-medium text-fg-secondary">Logs</h3>
         <div className="h-48 overflow-y-auto rounded-lg bg-base p-3 font-mono text-xs leading-relaxed text-fg-secondary">
-          {dedupedLogs.map((l) => (
+          {(hiddenLogs > 0 || logs.data?.truncated) && (
+            <div className="mb-2 text-fg-muted">
+              {hiddenLogs > 0
+                ? `Showing the latest ${shownLogs.length.toLocaleString()} of ${dedupedLogs.length.toLocaleString()} loaded lines.`
+                : "Only the first part of a very long log was loaded."}
+            </div>
+          )}
+          {shownLogs.map((l) => (
             <div key={l.seq}>{l.line}</div>
           ))}
           {dedupedLogs.length === 0 && <span className="text-fg-muted">no output yet</span>}
           <div ref={logsEnd} />
         </div>
       </Card>
+
+      <Discussion projectId={projectId} targetType="run" targetId={runId} />
     </div>
   );
 }

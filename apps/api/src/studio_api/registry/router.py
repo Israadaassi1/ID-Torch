@@ -68,6 +68,8 @@ class RegistryVersionResponse(BaseModel):
     metrics: dict[str, Any] | None
     size_bytes: int | None
     created_at: datetime
+    promotion_requested_by: uuid.UUID | None
+    promotion_requested_at: datetime | None
 
 
 async def _resolve_model(
@@ -157,15 +159,37 @@ async def set_stage(
     # Production promotion may require admin approval (FR-16.4, per-project).
     project = await _project(session, model.project_id)
     require_admin = bool(project.settings.get("require_prod_approval"))
-    if body.stage == Stage.production and require_admin and ROLE_ORDER[role] < ROLE_ORDER[
-        Role.admin
-    ]:
+    if (
+        body.stage == Stage.production
+        and require_admin
+        and ROLE_ORDER[role] < ROLE_ORDER[Role.admin]
+    ):
         raise ApiError(
             "rbac.forbidden",
             "Promoting to production requires an admin in this project.",
             403,
         )
     updated = await service.set_stage(session, version, model, body.stage, user.id)
+    return RegistryVersionResponse.model_validate(updated)
+
+
+@router.post("/registry-versions/{version_id}/request-promotion")
+async def request_promotion(
+    version_id: uuid.UUID, user: CurrentUser, session: Session
+) -> RegistryVersionResponse:
+    """R7.5: the editor-facing half of the approval gate `set_stage` already
+    enforces — asks an admin to do what this actor isn't allowed to."""
+    version, model, _role = await _resolve_version(session, version_id, user.id, Role.editor)
+    updated = await service.request_promotion(session, version, model, user.id)
+    return RegistryVersionResponse.model_validate(updated)
+
+
+@router.post("/registry-versions/{version_id}/reject-promotion")
+async def reject_promotion(
+    version_id: uuid.UUID, user: CurrentUser, session: Session
+) -> RegistryVersionResponse:
+    version, model, _role = await _resolve_version(session, version_id, user.id, Role.admin)
+    updated = await service.reject_promotion(session, version, model, user.id)
     return RegistryVersionResponse.model_validate(updated)
 
 

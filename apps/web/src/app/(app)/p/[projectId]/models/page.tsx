@@ -2,14 +2,17 @@
 
 import Editor from "@monaco-editor/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useParams, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useState } from "react";
 
+import { commentsQueryKey, CommentsThread, fetchComments } from "@/components/comments";
 import { LayerExplainer } from "@/components/layer-explainer";
+import { LiveRegion } from "@/components/live-region";
 import { ModelBuilder } from "@/components/model-builder";
 import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { irFromJson, type ModelIr } from "@/lib/ir";
+import { resolveSelection, type Pick } from "@/lib/selection";
 import { studioSocket } from "@/lib/ws";
 
 type ShapeReport = {
@@ -20,9 +23,22 @@ type ShapeReport = {
 };
 
 export default function ModelsPage() {
+  // useSearchParams needs a Suspense boundary or the production build fails.
+  return (
+    <Suspense>
+      <ModelsWorkspace />
+    </Suspense>
+  );
+}
+
+function ModelsWorkspace() {
   const { projectId } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
-  const [selectedModel, setSelectedModel] = useState<string | null>(null);
+  // `?model=<id>` (from a plan step's link) selects a model until the user picks another.
+  const modelFromUrl = useSearchParams().get("model");
+  const [pick, setPick] = useState<Pick | null>(null);
+  const selectedModel = resolveSelection(modelFromUrl, pick);
+  const setSelectedModel = (id: string) => setPick({ id, urlAtPick: modelFromUrl });
 
   useEffect(() => {
     return studioSocket.subscribe(`project:${projectId}`, (envelope) => {
@@ -56,15 +72,23 @@ export default function ModelsPage() {
           onSelect={setSelectedModel}
         />
       </aside>
-      <main className="min-w-0 flex-1">
+      {/* A `div`, not `main`: the app shell (`layout.tsx`) already owns the
+          page's one `<main>` landmark. */}
+      <div className="min-w-0 flex-1">
         {active ? (
-          <ModelDetail key={active.id} modelId={active.id} name={active.name} task={active.task} />
+          <ModelDetail
+            key={active.id}
+            projectId={projectId}
+            modelId={active.id}
+            name={active.name}
+            task={active.task}
+          />
         ) : (
           <Card className="p-10 text-center text-sm text-fg-secondary">
             Create a model from a template to get started.
           </Card>
         )}
-      </main>
+      </div>
     </div>
   );
 }
@@ -117,6 +141,7 @@ function ModelList({
   const [creating, setCreating] = useState(false);
   const [template, setTemplate] = useState<TemplateName>("image_classification_cnn");
   const [error, setError] = useState<string | null>(null);
+  const [announce, setAnnounce] = useState("");
   const spec = TEMPLATES[template];
 
   const create = useMutation({
@@ -136,9 +161,10 @@ function ModelList({
       if (error) throw error;
       return data;
     },
-    onSuccess: (data) => {
+    onSuccess: (data, form) => {
       setCreating(false);
       setError(null);
+      setAnnounce(`Created model ${String(form.get("name"))}.`);
       void queryClient.invalidateQueries({ queryKey: ["models", projectId] });
       onSelect(data.ml_model_id);
     },
@@ -147,6 +173,7 @@ function ModelList({
 
   return (
     <div className="flex flex-col gap-3">
+      <LiveRegion message={announce} />
       <div className="flex items-center justify-between">
         <h1 className="text-sm font-semibold text-fg">Models</h1>
         <Button variant="ghost" onClick={() => setCreating((v) => !v)}>
@@ -209,10 +236,12 @@ function ModelList({
 }
 
 function ModelDetail({
+  projectId,
   modelId,
   name,
   task,
 }: {
+  projectId: string;
   modelId: string;
   name: string;
   task: string;
@@ -280,6 +309,7 @@ function ModelDetail({
 
       {active && tab === "code" && (
         <CodeTab
+          projectId={projectId}
           modelId={modelId}
           versionId={active.id}
           onSaved={() => {
@@ -308,16 +338,20 @@ function ModelDetail({
 }
 
 function CodeTab({
+  projectId,
   modelId,
   versionId,
   onSaved,
 }: {
+  projectId: string;
   modelId: string;
   versionId: string;
   onSaved: () => void;
 }) {
   const [buffer, setBuffer] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [cursorLine, setCursorLine] = useState(1);
+  const [openLine, setOpenLine] = useState<number | null>(null);
 
   const files = useQuery({
     queryKey: ["model-files", versionId],
@@ -329,6 +363,21 @@ function CodeTab({
       return data.files;
     },
   });
+
+  // Shares the CommentsThread panel's own query key, so this list and the
+  // open thread below read from one cache entry — no extra network round trip.
+  const comments = useQuery({
+    queryKey: commentsQueryKey(projectId, "code_file", versionId),
+    queryFn: () => fetchComments(projectId, "code_file", versionId),
+  });
+  const commentedLines = Array.from(
+    new Set(
+      (comments.data ?? [])
+        .filter((c) => c.parent_id === null && c.anchor?.file === "model.py")
+        .map((c) => c.anchor?.line)
+        .filter((line): line is number => typeof line === "number"),
+    ),
+  ).sort((a, b) => a - b);
 
   const save = useMutation({
     mutationFn: async (content: string) => {
@@ -370,6 +419,10 @@ function CodeTab({
         theme="vs-dark"
         value={source}
         onChange={(value) => setBuffer(value ?? "")}
+        onMount={(editor) => {
+          setCursorLine(editor.getPosition()?.lineNumber ?? 1);
+          editor.onDidChangeCursorPosition((e) => setCursorLine(e.position.lineNumber));
+        }}
         options={{
           minimap: { enabled: false },
           fontSize: 13,
@@ -377,6 +430,39 @@ function CodeTab({
           fontFamily: "var(--font-jetbrains), monospace",
         }}
       />
+
+      <div className="flex flex-wrap items-center gap-2 border-t border-white/8 px-4 py-2">
+        <button
+          className="rounded px-2 py-0.5 text-xs text-primary hover:bg-white/5"
+          onClick={() => setOpenLine(cursorLine)}
+        >
+          Comment on line {cursorLine}
+        </button>
+        {commentedLines.map((line) => (
+          <button
+            key={line}
+            onClick={() => setOpenLine(line)}
+            className={`rounded-full border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+              openLine === line
+                ? "border-primary/50 bg-primary/10 text-primary"
+                : "border-white/10 text-fg-secondary hover:bg-white/5"
+            }`}
+          >
+            L{line}
+          </button>
+        ))}
+      </div>
+
+      {openLine !== null && (
+        <div className="border-t border-white/8 px-4 py-2">
+          <CommentsThread
+            projectId={projectId}
+            targetType="code_file"
+            targetId={versionId}
+            anchor={{ file: "model.py", line: openLine }}
+          />
+        </div>
+      )}
     </Card>
   );
 }
@@ -438,7 +524,7 @@ function StructureTab({ report }: { report: ShapeReport | null }) {
         </span>
       </div>
       <p className="text-xs text-fg-muted">Click a layer to see what it does.</p>
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,32rem)_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,26rem)_minmax(0,1fr)]">
         <div className="flex flex-col items-stretch gap-0">
           {report.nodes.map((node, i) => (
             <div key={node.id} className="flex flex-col items-center">

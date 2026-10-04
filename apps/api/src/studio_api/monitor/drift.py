@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from studio_api.agent import llm_client
+from studio_api.email import send_email
 from studio_api.events.service import emit
 from studio_api.jobs.runtime import JobContext, job_handler
 from studio_api.models import (
@@ -25,7 +25,9 @@ from studio_api.models import (
     DriftReport,
     DriftSeverity,
     PredictionLog,
+    Project,
     RegistryVersion,
+    User,
 )
 
 PSI_WARNING = 0.1
@@ -74,6 +76,125 @@ def severity_for(max_psi: float) -> DriftSeverity:
     return DriftSeverity.ok
 
 
+KS_SIGNIFICANCE = 0.05
+
+
+def ks_statistic(baseline: list[float], recent: list[float]) -> float:
+    """Two-sample Kolmogorov-Smirnov statistic: the largest vertical gap
+    between the two samples' empirical CDFs. A second, independent test
+    alongside PSI (R6.2) — PSI can be tuned by bin count and floors small
+    bins, where KS makes no binning choice at all."""
+    if not baseline or not recent:
+        return 0.0
+    a = sorted(baseline)
+    b = sorted(recent)
+    na, nb = len(a), len(b)
+    ia = ib = 0
+    max_gap = 0.0
+    for v in sorted(set(a) | set(b)):
+        while ia < na and a[ia] <= v:
+            ia += 1
+        while ib < nb and b[ib] <= v:
+            ib += 1
+        max_gap = max(max_gap, abs(ia / na - ib / nb))
+    return max_gap
+
+
+def ks_p_value(statistic: float, n1: int, n2: int) -> float:
+    """Asymptotic two-sided p-value for a KS statistic, via the standard
+    Kolmogorov distribution series (the same approximation scipy falls back
+    to for large samples) — implemented directly so this module keeps no
+    dependency beyond the stdlib for its statistics, matching psi()."""
+    if n1 == 0 or n2 == 0:
+        return 1.0
+    n_eff = n1 * n2 / (n1 + n2)
+    lam = (math.sqrt(n_eff) + 0.12 + 0.11 / math.sqrt(n_eff)) * statistic
+    if lam < 0.2:
+        return 1.0
+    total = 0.0
+    for k in range(1, 101):
+        term = (-1) ** (k - 1) * math.exp(-2 * k * k * lam * lam)
+        total += term
+        if abs(term) < 1e-10:
+            break
+    return max(0.0, min(1.0, 2 * total))
+
+
+def categorical_psi(baseline: Sequence[Any], recent: Sequence[Any]) -> float:
+    """PSI over categorical values (R6.2: prediction drift on the model's own
+    `argmax` class distribution) — proportions per category directly, no
+    continuous binning. A category present in only one side is floored the
+    same way `psi()` floors an empty bin, not divided by zero."""
+    if not baseline or not recent:
+        return 0.0
+    b_total = len(baseline)
+    r_total = len(recent)
+    score = 0.0
+    for category in set(baseline) | set(recent):
+        b = max(baseline.count(category) / b_total, 1e-4)
+        r = max(recent.count(category) / r_total, 1e-4)
+        score += (r - b) * math.log(r / b)
+    return score
+
+
+def out_of_range_rate(baseline_col: list[float], recent_col: list[float]) -> float:
+    """R6.2 data quality: the fraction of recent values that fall outside the
+    baseline's observed [min, max] — extrapolation beyond the training
+    distribution, a simpler and different signal than PSI's shape shift."""
+    if not baseline_col or not recent_col:
+        return 0.0
+    lo, hi = min(baseline_col), max(baseline_col)
+    outside = sum(1 for v in recent_col if v < lo or v > hi)
+    return outside / len(recent_col)
+
+
+def data_quality_report(
+    baseline: list[list[float]], recent: list[list[float]], error_rate: float
+) -> dict[str, Any]:
+    """R6.2: per-feature out-of-range rate plus the endpoint's own error rate
+    over the same recent window — both were previously never written despite
+    `DriftReport.data_quality` existing as a column since day one."""
+    n_features = len(baseline[0]) if baseline else 0
+    per_feature: dict[str, float] = {}
+    for f in range(n_features):
+        base_col = [row[f] for row in baseline if len(row) > f]
+        recent_col = [row[f] for row in recent if len(row) > f]
+        if base_col and recent_col:
+            per_feature[f"feature_{f}"] = round(out_of_range_rate(base_col, recent_col), 4)
+    return {"error_rate": round(error_rate, 4), "out_of_range_rate": per_feature}
+
+
+def flatten_argmax(predictions: Sequence[Any]) -> list[int]:
+    """Each `PredictionLog.prediction` dict's `argmax` is one int per sample
+    in that call's batch (never a bare scalar — `inference.predict` always
+    unsqueezes to a batch of at least 1). Flattens across rows and tolerates
+    the field being absent (older logs, or a non-classification response)."""
+    out: list[int] = []
+    for prediction in predictions:
+        if not isinstance(prediction, dict):
+            continue
+        argmax = prediction.get("argmax")
+        if argmax is None:
+            continue
+        if isinstance(argmax, list):
+            out.extend(int(x) for x in argmax)
+        else:
+            out.append(int(argmax))
+    return out
+
+
+def prediction_drift_report(prior: Sequence[Any], recent: Sequence[Any]) -> dict[str, Any] | None:
+    """R6.2: has the model's own *output* distribution shifted since the
+    endpoint's earliest logged predictions? Tracked via the predicted class
+    (`argmax`), which is always well-defined for classification; for a
+    regression head it is always 0 on both sides (see `flatten_argmax`), so
+    this correctly reports no drift rather than a misleading number."""
+    if not prior or not recent:
+        return None
+    score = categorical_psi(prior, recent)
+    return {"psi": round(score, 4), "severity": severity_for(score).value}
+
+
 class DriftRecommendation(BaseModel):
     summary: str = Field(description="One or two sentences: what drifted and the risk")
     recommended_action: str = Field(
@@ -94,21 +215,18 @@ async def _baseline_inputs(
     from studio_api.models import DatasetVersion
     from studio_api.storage import service as storage
 
-    registry_version = await session.get(
-        RegistryVersion, deployment.registry_version_id
-    )
+    registry_version = await session.get(RegistryVersion, deployment.registry_version_id)
     if registry_version is None or registry_version.dataset_version_id is None:
         return None
-    dataset_version = await session.get(
-        DatasetVersion, registry_version.dataset_version_id
-    )
+    dataset_version = await session.get(DatasetVersion, registry_version.dataset_version_id)
     if dataset_version is None:
         return None
 
     schema = dataset_version.schema_info or {}
     label = schema.get("label_column") or "label"
     columns = [
-        c["name"] for c in schema.get("columns", [])
+        c["name"]
+        for c in schema.get("columns", [])
         if c.get("dtype", "").startswith(("int", "float")) and c["name"] != label
     ]
     if not columns:
@@ -169,6 +287,28 @@ async def _run_drift(
                 .limit(500)
             )
         ).all()
+        # R6.2: error rate and prediction drift, over independent queries so
+        # the input-drift path above (already relied on for alerting) is
+        # untouched either way.
+        recent_calls = (
+            await session.execute(
+                select(PredictionLog.prediction, PredictionLog.is_error)
+                .where(PredictionLog.deployment_id == deployment_id)
+                .order_by(PredictionLog.created_at.desc())
+                .limit(500)
+            )
+        ).all()
+        prior_predictions = (
+            await session.scalars(
+                select(PredictionLog.prediction)
+                .where(
+                    PredictionLog.deployment_id == deployment_id,
+                    PredictionLog.is_error.is_(False),
+                )
+                .order_by(PredictionLog.created_at.asc())
+                .limit(500)
+            )
+        ).all()
         baseline = await _baseline_inputs(session, deployment)
         project_id = deployment.project_id
 
@@ -178,33 +318,61 @@ async def _run_drift(
 
     n_features = len(baseline[0])
     per_feature: dict[str, float] = {}
+    per_feature_ks_p: dict[str, float] = {}
     for f in range(n_features):
         base_col = [row[f] for row in baseline if len(row) > f]
         recent_col = [row[f] for row in recent if len(row) > f]
         if base_col and recent_col:
             per_feature[f"feature_{f}"] = round(psi(base_col, recent_col), 4)
+            statistic = ks_statistic(base_col, recent_col)
+            per_feature_ks_p[f"feature_{f}"] = round(
+                ks_p_value(statistic, len(base_col), len(recent_col)), 4
+            )
 
     max_psi = max(per_feature.values(), default=0.0)
     severity = severity_for(max_psi)
+    ks_significant_features = sorted(
+        name for name, p in per_feature_ks_p.items() if p < KS_SIGNIFICANCE
+    )
 
+    error_rate = sum(1 for _, is_err in recent_calls if is_err) / len(recent_calls)
+    quality = data_quality_report(baseline, recent, error_rate)
+    pred_drift = prediction_drift_report(
+        flatten_argmax(prior_predictions),
+        flatten_argmax([p for p, is_err in recent_calls if not is_err]),
+    )
+
+    # Lazy (matches learning/explainers.py's _ai_explainer): keeps this
+    # module's pure PSI/severity logic importable without the AI client's
+    # dependencies pulled in for every caller, most of which never hit this.
     narrative: str | None = None
-    if severity != DriftSeverity.ok and llm_client.is_configured():
-        rec, usage = await llm_client.generate_structured(
-            DriftRecommendation,
-            system=SYSTEM_PROMPT,
-            user_content=(
-                "Per-feature input drift (PSI):\n"
-                + "\n".join(f"{k}: {v}" for k, v in per_feature.items())
-            ),
-        )
-        narrative = f"**{rec.summary}**\n\n{rec.recommended_action}"
+    if severity != DriftSeverity.ok:
+        from studio_api.agent import llm_client
+
+        if llm_client.is_configured():
+            rec, usage = await llm_client.generate_structured(
+                DriftRecommendation,
+                system=SYSTEM_PROMPT,
+                user_content=(
+                    "Per-feature input drift (PSI):\n"
+                    + "\n".join(f"{k}: {v}" for k, v in per_feature.items())
+                ),
+            )
+            narrative = f"**{rec.summary}**\n\n{rec.recommended_action}"
 
     async with sessions() as session:
         report = DriftReport(
             deployment_id=deployment_id,
             job_id=ctx.job_id,
             window={"n_recent": len(recent), "n_baseline": len(baseline)},
-            input_drift={"per_feature_psi": per_feature, "max_psi": max_psi},
+            input_drift={
+                "per_feature_psi": per_feature,
+                "max_psi": max_psi,
+                "ks_p_values": per_feature_ks_p,
+                "ks_significant_features": ks_significant_features,
+            },
+            prediction_drift=pred_drift,
+            data_quality=quality,
             severity=severity,
             narrative_md=narrative,
         )
@@ -228,6 +396,18 @@ async def _run_drift(
                 )
             )
         await session.commit()
+
+        if severity != DriftSeverity.ok:
+            project = await session.get(Project, project_id)
+            owner = await session.get(User, project.owner_id) if project is not None else None
+            if project is not None and owner is not None:
+                await send_email(
+                    owner.email,
+                    f"[{severity.value.title()}] Input drift detected in {project.name}",
+                    "Feature distributions for a deployed model have shifted from the "
+                    f"training baseline (max PSI {max_psi:.3f}). Review the alert in "
+                    "Studio for details and recommended actions.",
+                )
 
     await emit(
         None,

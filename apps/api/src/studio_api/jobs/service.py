@@ -3,14 +3,16 @@
 import asyncio
 import contextlib
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.errors import ApiError
+from studio_api.events.service import emit
 from studio_api.jobs.celery_app import QUEUES, celery_app
-from studio_api.jobs.runtime import registered_kinds
+from studio_api.jobs.runtime import STALE_RUNNING_SECONDS, registered_kinds
 from studio_api.models import Job, JobStatus
 from studio_api.models.job import TERMINAL_STATUSES
 from studio_api.settings import get_settings
@@ -82,3 +84,54 @@ async def cancel_job(session: AsyncSession, job: Job) -> Job:
             celery_app.control.revoke(job.celery_task_id)
     await session.refresh(job)
     return job
+
+
+REAP_ERROR = (
+    f"No heartbeat for over {STALE_RUNNING_SECONDS // 60} minutes — presumed stuck "
+    "or its worker died without the broker noticing a lost task. Marked failed; retry it."
+)
+
+
+async def reap_stale_jobs(session: AsyncSession) -> list[uuid.UUID]:
+    """R1.3 (NFR-3): a job whose worker crashes hard enough for the broker to
+    notice gets redelivered and resumed (runtime.is_stale_running), but a
+    worker that just hangs instead of crashing — stuck I/O, a deadlock, a
+    visibility timeout that never fires — is never redelivered, since the
+    broker still believes that worker holds the task. Nothing before this
+    ever revisited a row like that again.
+
+    This does NOT re-dispatch the job: a hung-but-not-actually-dead worker
+    could still write to it later, and firing a second execute_job for the
+    same job_id risks two attempts running concurrently (duplicate
+    checkpoints, double-counted resources, racing status writes). Instead
+    it marks the job failed outright, with the same atomic
+    "only if still running, as of this check" UPDATE runtime._finish uses
+    for every other terminal transition — so a worker that does wake up and
+    write again right before this runs always wins the race rather than
+    being silently overwritten afterwards.
+    """
+    cutoff = datetime.now(UTC) - timedelta(seconds=STALE_RUNNING_SECONDS)
+    rows = await session.scalars(
+        select(Job).where(Job.status == JobStatus.running, Job.updated_at < cutoff)
+    )
+    candidates = [(job.id, job.kind, job.project_id) for job in rows]
+
+    reaped: list[uuid.UUID] = []
+    for job_id, kind, project_id in candidates:
+        result = await session.execute(
+            update(Job)
+            .where(Job.id == job_id, Job.status == JobStatus.running, Job.updated_at < cutoff)
+            .values(status=JobStatus.failed, error=REAP_ERROR, finished_at=datetime.now(UTC))
+        )
+        if getattr(result, "rowcount", 0):
+            reaped.append(job_id)
+            if project_id is not None:
+                await emit(
+                    session,
+                    event="job.status_changed",
+                    project_id=project_id,
+                    payload={"job_id": str(job_id), "kind": kind, "status": "failed"},
+                )
+    if reaped:
+        await session.commit()
+    return reaped

@@ -46,6 +46,10 @@ class PredictSampleRequest(BaseModel):
     # (e.g. SendMessageRequest.content, agent/router.py).
     image_base64: str | None = Field(default=None, max_length=8_000_000)
     text: str | None = Field(default=None, max_length=20_000)
+    # FR-11.5: opt-in — Grad-CAM/saliency add a real backward pass, and not
+    # every image model has a Conv2d layer to hang Grad-CAM off of, so this
+    # stays None (no explanation computed) unless the caller asks for one.
+    explain_method: str | None = Field(default=None, pattern="^(grad_cam|saliency)$")
 
 
 class PredictSampleResponse(BaseModel):
@@ -53,6 +57,9 @@ class PredictSampleResponse(BaseModel):
     confidence: float
     probabilities: list[float]
     classes: list[str] | None = None
+    # FR-11.5: only set for an image model when explain_method was given.
+    original_png: str | None = None
+    heatmap_png: str | None = None
 
 
 class ExplanationResponse(BaseModel):

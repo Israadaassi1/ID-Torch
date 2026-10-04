@@ -19,6 +19,7 @@ All documents are version 1.0, dated 2026-07-12, and form the baseline for v1.0 
 | 8 | [Security](08-security.md) | Threat model, sandbox hardening, auth details, AI-specific security, testing gates | Continuously |
 | 9 | [Testing Strategy](09-testing-strategy.md) | Test pyramid, ML determinism tactics, AI eval harness, E2E journeys, release gates | Before writing tests |
 | 10 | [DevOps & Deployment](10-devops-deployment.md) | Environments, CI/CD, images, prod topology, observability, backups, runbooks | Infra work |
+| 11 | [Progress Audit & Remaining Roadmap](11-remaining-roadmap.md) | Requirement-by-requirement status against the code, findings that change the plan, and the remaining work in dependency order | Deciding what to build next |
 | — | [**ROADMAP**](ROADMAP.md) | **Phase-by-phase build plan (P0–P11): work packages, effort, dependencies, exit criteria, risks** | Planning every sprint |
 
 ## Quick Facts

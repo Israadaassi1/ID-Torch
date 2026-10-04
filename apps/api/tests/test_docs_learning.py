@@ -82,6 +82,50 @@ async def test_docgen_with_stubbed_llm_and_versioning(
     assert "project_state" in captured["user_content"]
 
 
+async def test_document_history_lists_every_version_newest_first(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6.6: regeneration never deleted superseded rows, but nothing exposed
+    them — `/documents` (latest_documents) only ever returned the newest."""
+
+    async def fake_generate(
+        schema: type[Any], system: str, user_content: str, **kw: Any
+    ) -> tuple[Any, LlmUsage]:
+        return GeneratedDoc(title="Report", content_md="# Report\n\nv?"), USAGE
+
+    monkeypatch.setattr(llm_client, "is_configured", lambda: True)
+    monkeypatch.setattr(llm_client, "generate_structured", fake_generate)
+
+    async with client:
+        user = await make_user(client, "writer3")
+        pid = await make_project(client, user)
+
+        for _ in range(3):
+            r = await client.post(
+                f"/api/v1/projects/{pid}/documents/generate",
+                json={"kind": "experiment_report"},
+                headers=user["headers"],
+            )
+            assert r.status_code == 201, r.text
+
+        r = await client.get(
+            f"/api/v1/projects/{pid}/documents/experiment_report/history",
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+        versions = [d["version"] for d in r.json()]
+        assert versions == [3, 2, 1]
+
+        # A kind nothing was generated for has an empty history, not a 404 —
+        # "no versions yet" is a legitimate, not exceptional, answer.
+        r = await client.get(
+            f"/api/v1/projects/{pid}/documents/deploy_guide/history",
+            headers=user["headers"],
+        )
+        assert r.status_code == 200
+        assert r.json() == []
+
+
 async def test_document_access_scoped_to_members(client: httpx.AsyncClient) -> None:
     async with client:
         owner = await make_user(client, "owner")
@@ -96,6 +140,90 @@ async def test_document_access_scoped_to_members(client: httpx.AsyncClient) -> N
 
         r = await client.get(f"/api/v1/documents/{doc_id}", headers=outsider["headers"])
         assert r.status_code == 404  # existence not leaked
+
+
+async def test_pinned_section_survives_regeneration(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6.6: a pinned H2 section's text is restored after regeneration, even
+    though the (stubbed) model produced different content for it — pinning
+    carries forward to the new version automatically."""
+    calls = 0
+
+    async def fake_generate(
+        schema: type[Any], system: str, user_content: str, **kw: Any
+    ) -> tuple[Any, LlmUsage]:
+        nonlocal calls
+        calls += 1
+        return (
+            GeneratedDoc(
+                title="Vision demo",
+                content_md=(
+                    "# Vision demo\n\n"
+                    f"## Datasets\n\nGeneration {calls}: dataset info.\n\n"
+                    f"## Models\n\nGeneration {calls}: model info.\n"
+                ),
+            ),
+            USAGE,
+        )
+
+    monkeypatch.setattr(llm_client, "is_configured", lambda: True)
+    monkeypatch.setattr(llm_client, "generate_structured", fake_generate)
+
+    async with client:
+        user = await make_user(client, "pinner")
+        pid = await make_project(client, user)
+
+        r = await client.post(
+            f"/api/v1/projects/{pid}/documents/generate",
+            json={"kind": "readme"},
+            headers=user["headers"],
+        )
+        assert r.status_code == 201, r.text
+        doc = r.json()
+        assert "Generation 1: dataset info." in doc["content_md"]
+        assert doc["pinned_sections"] == []
+
+        r = await client.post(
+            f"/api/v1/documents/{doc['id']}/pin",
+            json={"heading": "Datasets", "pinned": True},
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["pinned_sections"] == ["Datasets"]
+
+        r = await client.post(
+            f"/api/v1/projects/{pid}/documents/generate",
+            json={"kind": "readme"},
+            headers=user["headers"],
+        )
+        assert r.status_code == 201, r.text
+        doc2 = r.json()
+        assert doc2["version"] == 2
+        # Pinned section kept its OLD text...
+        assert "Generation 1: dataset info." in doc2["content_md"]
+        assert "Generation 2: dataset info." not in doc2["content_md"]
+        # ...but the unpinned section reflects the new generation.
+        assert "Generation 2: model info." in doc2["content_md"]
+        # Pinning carries forward to the new version automatically.
+        assert doc2["pinned_sections"] == ["Datasets"]
+
+        # Pinning a heading that doesn't exist in the doc is rejected.
+        r = await client.post(
+            f"/api/v1/documents/{doc2['id']}/pin",
+            json={"heading": "Nonexistent", "pinned": True},
+            headers=user["headers"],
+        )
+        assert r.status_code == 422, r.text
+
+        # Unpinning works too.
+        r = await client.post(
+            f"/api/v1/documents/{doc2['id']}/pin",
+            json={"heading": "Datasets", "pinned": False},
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["pinned_sections"] == []
 
 
 # --- Learning mode -----------------------------------------------------------
@@ -157,3 +285,43 @@ async def test_unknown_layer_ai_fallback(
         assert r.status_code == 200
         assert r.json()["source"] == "ai"
         assert r.json()["purpose"] == "A hypothetical layer."
+
+
+async def test_ai_explainer_is_persisted_not_regenerated(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R7.8: a second request for the same unknown layer must be served from
+    the DB row the first request wrote, not call the LLM again — that's the
+    whole point of persisting it (the old in-process cache already avoided a
+    second call *within a process*; this proves it's no longer memory-only)."""
+    calls = 0
+
+    async def fake_generate(
+        schema: type[Any], system: str, user_content: str, **kw: Any
+    ) -> tuple[Any, LlmUsage]:
+        nonlocal calls
+        calls += 1
+        return (
+            schema(
+                purpose="A hypothetical layer.",
+                operation="y = f(x)",
+                computational_cost="unknown",
+                alternatives=["Linear"],
+                best_practices=["Use sparingly."],
+            ),
+            USAGE,
+        )
+
+    monkeypatch.setattr(llm_client, "is_configured", lambda: True)
+    monkeypatch.setattr(llm_client, "generate_structured", fake_generate)
+
+    async with client:
+        user = await make_user(client, "learner4")
+        for _ in range(2):
+            r = await client.get(
+                "/api/v1/layer-explainers/PersistedLayer", headers=user["headers"]
+            )
+            assert r.status_code == 200
+            assert r.json()["source"] == "ai"
+            assert r.json()["purpose"] == "A hypothetical layer."
+        assert calls == 1, "second request regenerated instead of reading the persisted row"

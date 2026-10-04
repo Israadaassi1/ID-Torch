@@ -442,10 +442,20 @@ function PredictionInspector({
 }) {
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // FR-11.5: Grad-CAM/saliency for the exact uploaded sample. Defaults on
+  // for images — the whole point of an "inspector" is seeing why, not just
+  // what; a real backward pass isn't free, so it stays a per-request choice
+  // rather than something the backend always computes.
+  const [explainMethod, setExplainMethod] = useState<"grad_cam" | "saliency" | "">("grad_cam");
   const fileRef = useRef<HTMLInputElement>(null);
 
   const predict = useMutation({
-    mutationFn: async (input: { inputs?: number[]; image_base64?: string; text?: string }) => {
+    mutationFn: async (input: {
+      inputs?: number[];
+      image_base64?: string;
+      text?: string;
+      explain_method?: string;
+    }) => {
       const { data, error } = await api.POST(
         "/api/v1/registry-versions/{version_id}/predict-sample",
         { params: { path: { version_id: versionId } }, body: input },
@@ -471,7 +481,10 @@ function PredictionInspector({
   function onImage(file: File) {
     const reader = new FileReader();
     reader.onload = () =>
-      predict.mutate({ image_base64: stripDataUriPrefix(String(reader.result)) });
+      predict.mutate({
+        image_base64: stripDataUriPrefix(String(reader.result)),
+        ...(explainMethod ? { explain_method: explainMethod } : {}),
+      });
     reader.onerror = () => setError("Could not read that file.");
     reader.readAsDataURL(file);
   }
@@ -486,6 +499,16 @@ function PredictionInspector({
             <Button variant="ghost" onClick={() => fileRef.current?.click()}>
               Choose image…
             </Button>
+            <select
+              value={explainMethod}
+              onChange={(e) => setExplainMethod(e.target.value as typeof explainMethod)}
+              aria-label="Explanation method"
+              className="rounded-lg border border-white/10 bg-elevated px-2 text-xs text-fg-secondary"
+            >
+              <option value="grad_cam">Explain: Grad-CAM</option>
+              <option value="saliency">Explain: Saliency</option>
+              <option value="">No explanation</option>
+            </select>
             <input
               ref={fileRef}
               type="file"
@@ -520,6 +543,16 @@ function PredictionInspector({
             <strong className="text-fg">{String(result.predicted_class)}</strong> ·{" "}
             {(result.confidence * 100).toFixed(1)}% confident
           </span>
+          {(result.original_png ?? result.heatmap_png) && (
+            <div className="my-1 grid w-40 grid-cols-2 gap-1.5">
+              <div className="aspect-square">
+                <PngImage src={result.original_png} alt="Uploaded sample" />
+              </div>
+              <div className="aspect-square">
+                <PngImage src={result.heatmap_png} alt="Attribution heatmap for this prediction" />
+              </div>
+            </div>
+          )}
           {result.probabilities.map((p, i) => (
             <div key={i} className="flex items-center gap-2">
               <span className="w-20 shrink-0 truncate font-mono text-[11px] text-fg-secondary">

@@ -150,3 +150,82 @@ async def test_drift_skips_without_enough_samples(
             f"/api/v1/deployments/{deployment_id}/drift-reports", headers=user["headers"]
         )
         assert r.json() == []
+
+
+# --- Serving alerts (R6.3) ----------------------------------------------------
+
+
+async def test_high_error_rate_raises_a_serving_alert(client: httpx.AsyncClient) -> None:
+    async with client:
+        user = await make_user(client, "flaky")
+        pid = await make_project(client, user)
+        deployment_id, slug, key = await _deployed_endpoint(client, user, pid)
+
+        # The model expects 2 features; sending 4 fails inside the forward
+        # pass, which log_prediction records as is_error=True (deploy/
+        # router.py's endpoint_predict). 12 failures clears both
+        # MIN_REQUESTS_FOR_ALERT and DEFAULT_ERROR_RATE.
+        for _ in range(12):
+            await client.post(
+                f"/api/v1/endpoints/{slug}/predict",
+                json={"inputs": [0.0, 0.0, 0.0, 0.0]},
+                headers={"x-endpoint-key": key},
+            )
+
+        r = await client.post(
+            f"/api/v1/deployments/{deployment_id}/serving-alert-check", headers=user["headers"]
+        )
+        assert r.status_code == 202, r.text
+
+        r = await client.get(f"/api/v1/projects/{pid}/alerts", headers=user["headers"])
+        alerts = r.json()
+        assert len(alerts) == 1
+        assert "error rate" in alerts[0]["title"].lower()
+        assert alerts[0]["severity"] == "critical"  # 100% error rate >= CRITICAL_ERROR_RATE
+
+
+async def test_a_repeat_check_does_not_duplicate_an_unresolved_alert(
+    client: httpx.AsyncClient,
+) -> None:
+    async with client:
+        user = await make_user(client, "flaky2")
+        pid = await make_project(client, user)
+        deployment_id, slug, key = await _deployed_endpoint(client, user, pid)
+
+        for _ in range(12):
+            await client.post(
+                f"/api/v1/endpoints/{slug}/predict",
+                json={"inputs": [0.0, 0.0, 0.0, 0.0]},
+                headers={"x-endpoint-key": key},
+            )
+
+        for _ in range(2):
+            await client.post(
+                f"/api/v1/deployments/{deployment_id}/serving-alert-check",
+                headers=user["headers"],
+            )
+
+        r = await client.get(f"/api/v1/projects/{pid}/alerts", headers=user["headers"])
+        assert len(r.json()) == 1  # not two — the second check saw a still-open alert
+
+
+async def test_healthy_traffic_raises_no_serving_alert(client: httpx.AsyncClient) -> None:
+    async with client:
+        user = await make_user(client, "healthy")
+        pid = await make_project(client, user)
+        deployment_id, slug, key = await _deployed_endpoint(client, user, pid)
+
+        for _ in range(12):
+            await client.post(
+                f"/api/v1/endpoints/{slug}/predict",
+                json={"inputs": [0.0, 0.0]},
+                headers={"x-endpoint-key": key},
+            )
+
+        r = await client.post(
+            f"/api/v1/deployments/{deployment_id}/serving-alert-check", headers=user["headers"]
+        )
+        assert r.status_code == 202
+
+        r = await client.get(f"/api/v1/projects/{pid}/alerts", headers=user["headers"])
+        assert r.json() == []

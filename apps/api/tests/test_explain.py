@@ -8,6 +8,7 @@ import random
 from typing import Any
 
 import httpx
+import pytest
 from PIL import Image
 
 from helpers import make_project, make_user
@@ -553,6 +554,58 @@ async def test_predict_sample_image(client: httpx.AsyncClient) -> None:
         assert body["predicted_class"] in {"red", "blue"}
         assert body["classes"] == ["blue", "red"]
         assert len(body["probabilities"]) == 2
+        # FR-11.5: no explanation was asked for, so none is computed.
+        assert body["original_png"] is None
+        assert body["heatmap_png"] is None
+
+
+@pytest.mark.parametrize("method", ["grad_cam", "saliency"])
+async def test_predict_sample_image_with_explanation(
+    client: httpx.AsyncClient, method: str
+) -> None:
+    """FR-11.5: explaining the exact sample just uploaded, not a stored
+    dataset sample — opt-in via explain_method, reusing the same
+    attribution core as the dataset-sample Grad-CAM/saliency explainer."""
+    import base64
+
+    async with client:
+        user = await make_user(client, f"inspector-{method}")
+        pid = await make_project(client, user)
+        version_id = await _registered_image_model(client, user, pid)
+
+        red_b64 = base64.b64encode(_png((220, 20, 20))).decode()
+        r = await client.post(
+            f"/api/v1/registry-versions/{version_id}/predict-sample",
+            json={"image_base64": red_b64, "explain_method": method},
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["predicted_class"] in {"red", "blue"}
+        for key in ("original_png", "heatmap_png"):
+            assert body[key].startswith("data:image/png;base64,"), body[key][:40]
+            decoded = base64.b64decode(body[key].split(",", 1)[1])
+            assert decoded[:4] == b"\x89PNG", "not a PNG (bad magic bytes)"
+            assert len(decoded) > 200, "suspiciously small PNG"
+
+
+async def test_predict_sample_rejects_unknown_explain_method(
+    client: httpx.AsyncClient,
+) -> None:
+    import base64
+
+    async with client:
+        user = await make_user(client, "inspector-bad-method")
+        pid = await make_project(client, user)
+        version_id = await _registered_image_model(client, user, pid)
+
+        red_b64 = base64.b64encode(_png((220, 20, 20))).decode()
+        r = await client.post(
+            f"/api/v1/registry-versions/{version_id}/predict-sample",
+            json={"image_base64": red_b64, "explain_method": "nonsense"},
+            headers=user["headers"],
+        )
+        assert r.status_code == 422
 
 
 async def test_predict_sample_text(client: httpx.AsyncClient) -> None:

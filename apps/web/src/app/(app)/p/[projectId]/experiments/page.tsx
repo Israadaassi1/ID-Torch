@@ -6,6 +6,8 @@ import { useParams } from "next/navigation";
 import { useState } from "react";
 import ReactMarkdown from "react-markdown";
 
+import { CompareResults } from "@/components/compare-results";
+import { LiveRegion } from "@/components/live-region";
 import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 
@@ -127,6 +129,7 @@ export default function ExperimentsPage() {
         <CompareDrawer
           projectId={projectId}
           runIds={[...selected]}
+          runNames={Object.fromEntries((runs.data ?? []).map((r) => [r.id, r.name]))}
           onClose={() => setComparing(false)}
         />
       )}
@@ -146,6 +149,7 @@ function NlSearchBar({
   active: boolean;
 }) {
   const [error, setError] = useState<string | null>(null);
+  const [announce, setAnnounce] = useState("");
   const search = useMutation({
     mutationFn: async (question: string) => {
       const { data, error } = await api.POST("/api/v1/projects/{project_id}/nl-search", {
@@ -157,13 +161,20 @@ function NlSearchBar({
     },
     onSuccess: (data) => {
       setError(null);
-      onResult(data.runs as Run[]);
+      const runs = data.runs as Run[];
+      setAnnounce(
+        runs.length === 0
+          ? "No runs matched."
+          : `Found ${runs.length} matching run${runs.length === 1 ? "" : "s"}.`,
+      );
+      onResult(runs);
     },
     onError: (err) => setError(errorMessage(err)),
   });
 
   return (
     <div>
+      <LiveRegion message={announce} />
       <form
         className="flex gap-2"
         onSubmit={(e) => {
@@ -198,15 +209,24 @@ type Comparison = {
     changed_hyperparameters: string[];
     overfitting_notes: string;
   } | null;
+  significance: {
+    key: string;
+    group_a_mean: number;
+    group_b_mean: number;
+    p_value: number;
+    significant: boolean;
+  }[];
 };
 
 function CompareDrawer({
   projectId,
   runIds,
+  runNames,
   onClose,
 }: {
   projectId: string;
   runIds: string[];
+  runNames: Record<string, string>;
   onClose: () => void;
 }) {
   const comparison = useQuery({
@@ -226,7 +246,7 @@ function CompareDrawer({
       <motion.div
         initial={{ x: 40, opacity: 0 }}
         animate={{ x: 0, opacity: 1 }}
-        className="h-full w-[520px] overflow-y-auto border-l border-white/10 bg-surface p-6"
+        className="h-full w-[640px] max-w-full overflow-y-auto border-l border-white/10 bg-surface p-6"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
@@ -260,48 +280,35 @@ function CompareDrawer({
           </Card>
         )}
 
-        {comparison.data && (
-          <>
-            <h3 className="mb-2 text-sm font-medium text-fg-secondary">Config diff</h3>
-            {comparison.data.config_diff.length === 0 ? (
-              <p className="mb-4 text-xs text-fg-muted">Configs are identical.</p>
-            ) : (
-              <Card className="mb-4 overflow-x-auto p-3">
-                <table className="w-full text-left text-xs">
-                  <tbody>
-                    {comparison.data.config_diff.map((d) => (
-                      <tr key={d.key} className="border-b border-white/5">
-                        <td className="py-1 pr-3 font-mono text-fg">{d.key}</td>
-                        {runIds.map((rid) => (
-                          <td key={rid} className="py-1 pr-3 text-fg-secondary">
-                            {String(d.values[rid] ?? "—")}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </Card>
-            )}
+        {comparison.data && comparison.data.significance.length > 0 && (
+          <Card className="mb-4 p-4">
+            <h3 className="mb-2 text-sm font-medium text-fg-secondary">
+              Significance (2 groups × ≥3 seeds, Welch&apos;s t-test)
+            </h3>
+            <div className="flex flex-col gap-1.5">
+              {comparison.data.significance.map((s) => (
+                <div key={s.key} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-mono text-fg-secondary">{s.key}</span>
+                  <span className="text-fg-muted">
+                    {s.group_a_mean.toFixed(4)} vs {s.group_b_mean.toFixed(4)}
+                  </span>
+                  <Badge tone={s.significant ? "success" : "default"}>
+                    p={s.p_value.toFixed(4)}
+                    {s.significant ? " — significant" : " — not significant"}
+                  </Badge>
+                </div>
+              ))}
+            </div>
+          </Card>
+        )}
 
-            <h3 className="mb-2 text-sm font-medium text-fg-secondary">Final metrics</h3>
-            <Card className="overflow-x-auto p-3">
-              <table className="w-full text-left text-xs">
-                <tbody>
-                  {comparison.data.metric_deltas.map((m) => (
-                    <tr key={m.key} className="border-b border-white/5">
-                      <td className="py-1 pr-3 font-mono text-fg">{m.key}</td>
-                      {runIds.map((rid) => (
-                        <td key={rid} className="py-1 pr-3 font-mono text-accent">
-                          {m.finals[rid] != null ? m.finals[rid].toFixed(4) : "—"}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </Card>
-          </>
+        {comparison.data && (
+          <CompareResults
+            runIds={runIds}
+            runNames={runNames}
+            configDiff={comparison.data.config_diff}
+            metricDeltas={comparison.data.metric_deltas}
+          />
         )}
       </motion.div>
     </div>

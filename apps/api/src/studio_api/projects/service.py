@@ -10,10 +10,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.audit.service import audit
+from studio_api.email import send_email
 from studio_api.errors import ApiError
 from studio_api.events.service import emit
-from studio_api.models import ActorType, Invitation, Project, ProjectMember, Role, User
+from studio_api.models import ActorType, AuditLog, Invitation, Project, ProjectMember, Role, User
 from studio_api.models.project import ROLE_ORDER
+from studio_api.settings import get_settings
+
+SETTINGS_CHANGED_ACTION = "project.settings_changed"
+SETTINGS_HISTORY_LIMIT = 50
 
 INVITE_PREFIX = "psi_"
 INVITE_TTL_DAYS = 7
@@ -109,6 +114,64 @@ async def update_project(
     return project
 
 
+async def update_project_settings(
+    session: AsyncSession,
+    project: Project,
+    updates: dict[str, bool],
+    actor_id: uuid.UUID,
+) -> Project:
+    """R5.2: agent.orchestrator._auto_approve_enabled and registry/router.py's
+    production-approval gate already *read* `project.settings`; this was the
+    missing write path (previously DB-only). Merges rather than replaces —
+    other, currently-unrelated keys in this JSONB blob must survive a
+    partial update, and future ones will too."""
+    merged = dict(project.settings)
+    merged.update(updates)
+    project.settings = merged
+    session.add(project)
+    await session.commit()
+    await session.refresh(project)
+    await emit(
+        session,
+        event=SETTINGS_CHANGED_ACTION,
+        project_id=project.id,
+        payload=updates,
+        actor_type=ActorType.user,
+        actor_id=actor_id,
+    )
+    await audit(
+        session,
+        SETTINGS_CHANGED_ACTION,
+        actor_id=actor_id,
+        target=f"project:{project.id}",
+        payload=updates,
+    )
+    return project
+
+
+async def settings_history(
+    session: AsyncSession, project_id: uuid.UUID
+) -> list[tuple[AuditLog, str | None]]:
+    """FR-16.3: every settings change for this project, newest first, joined
+    with the actor's current display name. Best-effort name: AuditLog keeps
+    no FK to users by design (a row must stay attributable by id even after
+    the actor is gone), so a deleted user's rows still return with a null
+    name rather than disappearing or erroring."""
+    rows = (
+        await session.execute(
+            select(AuditLog, User.name)
+            .outerjoin(User, User.id == AuditLog.actor_id)
+            .where(
+                AuditLog.action == SETTINGS_CHANGED_ACTION,
+                AuditLog.target == f"project:{project_id}",
+            )
+            .order_by(AuditLog.created_at.desc())
+            .limit(SETTINGS_HISTORY_LIMIT)
+        )
+    ).all()
+    return [(log, name) for log, name in rows]
+
+
 async def soft_delete_project(
     session: AsyncSession,
     project: Project,
@@ -126,9 +189,34 @@ async def soft_delete_project(
     session.add(project)
     await session.commit()
     await audit(
-        session, "project.deleted", actor_id=actor_id,
-        target=f"project:{project.id}", payload={"name": project.name},
+        session,
+        "project.deleted",
+        actor_id=actor_id,
+        target=f"project:{project.id}",
+        payload={"name": project.name},
     )
+
+
+PURGE_AFTER_DAYS = 30
+
+
+async def purge_deleted_projects(session: AsyncSession) -> list[uuid.UUID]:
+    """R7.3: soft_delete_project only ever set deleted_at — nothing has ever
+    hard-deleted a project once its grace period elapsed. Every child table
+    already has ondelete="CASCADE" on project_id, so deleting the Project
+    row is the whole job; this doesn't touch object storage (a separate
+    concern, not FK-cascadable)."""
+    cutoff = _now() - timedelta(days=PURGE_AFTER_DAYS)
+    rows = await session.scalars(
+        select(Project).where(Project.deleted_at.is_not(None), Project.deleted_at < cutoff)
+    )
+    purged: list[uuid.UUID] = []
+    for project in rows:
+        purged.append(project.id)
+        await session.delete(project)
+    if purged:
+        await session.commit()
+    return purged
 
 
 async def list_members(
@@ -172,7 +260,9 @@ async def change_member_role(
     session.add(member)
     await session.commit()
     await audit(
-        session, "project.member_role_changed", actor_id=actor_id,
+        session,
+        "project.member_role_changed",
+        actor_id=actor_id,
         target=f"project:{project.id}",
         payload={
             "user_id": str(target_user_id),
@@ -204,7 +294,9 @@ async def remove_member(
     await session.delete(member)
     await session.commit()
     await audit(
-        session, "project.member_removed", actor_id=actor_id,
+        session,
+        "project.member_removed",
+        actor_id=actor_id,
         target=f"project:{project.id}",
         payload={"user_id": str(target_user_id), "self_removal": is_self},
     )
@@ -239,14 +331,27 @@ async def create_invitation(
     session.add(invitation)
     await session.commit()
     await session.refresh(invitation)
+    await audit(
+        session,
+        "project.member_invited",
+        actor_id=inviter_id,
+        target=f"project:{project.id}",
+        payload={"email": email, "role": role.value},
+    )
+    link = f"{get_settings().web_base_url}/invite/{plain}"
+    await send_email(
+        email,
+        f"You've been invited to {project.name} on Studio",
+        f"You've been invited to join \"{project.name}\" as {role.value}.\n\n"
+        f"Accept the invitation: {link}\n\n"
+        f"This link expires in {INVITE_TTL_DAYS} days.",
+    )
     return invitation, plain
 
 
 async def accept_invitation(session: AsyncSession, user: User, token_plain: str) -> Invitation:
     token_hash = hashlib.sha256(token_plain.encode()).hexdigest()
-    invitation = await session.scalar(
-        select(Invitation).where(Invitation.token_hash == token_hash)
-    )
+    invitation = await session.scalar(select(Invitation).where(Invitation.token_hash == token_hash))
     if invitation is None or invitation.accepted_at is not None:
         raise ApiError("resource.not_found", "Invitation not found.", 404)
     if invitation.expires_at <= _now():
@@ -263,9 +368,7 @@ async def accept_invitation(session: AsyncSession, user: User, token_plain: str)
     already = await session.get(ProjectMember, (invitation.project_id, user.id))
     if already is None:
         session.add(
-            ProjectMember(
-                project_id=invitation.project_id, user_id=user.id, role=invitation.role
-            )
+            ProjectMember(project_id=invitation.project_id, user_id=user.id, role=invitation.role)
         )
     invitation.accepted_at = _now()
     session.add(invitation)
@@ -277,5 +380,12 @@ async def accept_invitation(session: AsyncSession, user: User, token_plain: str)
         payload={"user_id": str(user.id), "role": invitation.role.value},
         actor_type=ActorType.user,
         actor_id=user.id,
+    )
+    await audit(
+        session,
+        "project.member_added",
+        actor_id=user.id,
+        target=f"project:{invitation.project_id}",
+        payload={"role": invitation.role.value, "via_invitation": str(invitation.id)},
     )
     return invitation

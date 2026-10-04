@@ -47,6 +47,10 @@ class RunConfig(BaseModel):
     val_fraction: float = Field(default=0.2, gt=0, lt=0.9)
     label_column: str = Field(default="label", max_length=120)
     task: str = Field(default="classification", pattern="^(classification|regression)$")
+    # R2.3: opt-in — None (the default) never stops early, preserving every
+    # existing run's behavior. When set, training stops once the validation
+    # score hasn't improved for this many consecutive epochs.
+    early_stop_patience: int | None = Field(default=None, ge=1, le=100)
 
 
 class CreateRunRequest(BaseModel):
@@ -69,6 +73,8 @@ class RunResponse(BaseModel):
     seed: int
     status: RunStatus
     config: dict[str, Any]
+    environment: dict[str, Any] | None  # R2.4: python/torch/device the run used
+    code_hash: str | None = None  # R2.4: sha256 of the pinned model version's code snapshot
     best_metric: dict[str, Any] | None
     failure: dict[str, Any] | None
     created_at: datetime
@@ -112,6 +118,25 @@ async def _resolve_run(
             "rbac.forbidden", f"This action requires the '{min_role.value}' role or higher.", 403
         )
     return run
+
+
+def _code_hash(snapshot_key: str | None) -> str | None:
+    """`ModelVersion.code_snapshot_key` is `{project_id}/{sha256_hex}.json`;
+    surface just the hash, which is what identifies the code, not the path."""
+    if not snapshot_key:
+        return None
+    name = snapshot_key.rsplit("/", 1)[-1]
+    return name[: -len(".json")] if name.endswith(".json") else name
+
+
+async def _run_response(
+    session: AsyncSession, run: Run, version: ModelVersion | None = None
+) -> RunResponse:
+    if version is None:
+        version = await session.get(ModelVersion, run.model_version_id)
+    resp = RunResponse.model_validate(run)
+    resp.code_hash = _code_hash(version.code_snapshot_key) if version else None
+    return resp
 
 
 @router.post("/projects/{project_id}/runs", status_code=status.HTTP_201_CREATED)
@@ -168,27 +193,35 @@ async def create_run(body: CreateRunRequest, ctx: ProjectEditor) -> RunResponse:
         actor_type=ActorType.user,
         actor_id=ctx.user_id,
     )
-    return RunResponse.model_validate(run)
+    return await _run_response(ctx.session, run, version)
 
 
 @router.get("/projects/{project_id}/runs")
 async def list_runs(ctx: ProjectViewer) -> list[RunResponse]:
-    rows = await ctx.session.scalars(
-        select(Run).where(Run.project_id == ctx.project.id).order_by(Run.created_at.desc())
-    )
-    return [RunResponse.model_validate(r) for r in rows.all()]
+    rows = (
+        await ctx.session.scalars(
+            select(Run).where(Run.project_id == ctx.project.id).order_by(Run.created_at.desc())
+        )
+    ).all()
+    version_ids = {r.model_version_id for r in rows}
+    versions = (
+        await ctx.session.scalars(select(ModelVersion).where(ModelVersion.id.in_(version_ids)))
+    ).all()
+    hash_by_version = {v.id: _code_hash(v.code_snapshot_key) for v in versions}
+    responses = [RunResponse.model_validate(r) for r in rows]
+    for resp, r in zip(responses, rows, strict=True):
+        resp.code_hash = hash_by_version.get(r.model_version_id)
+    return responses
 
 
 @router.get("/runs/{run_id}")
 async def get_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> RunResponse:
     run = await _resolve_run(session, run_id, user.id, Role.viewer)
-    return RunResponse.model_validate(run)
+    return await _run_response(session, run)
 
 
 @router.post("/runs/{run_id}/reproduce", status_code=status.HTTP_201_CREATED)
-async def reproduce_run(
-    run_id: uuid.UUID, user: CurrentUser, session: Session
-) -> RunResponse:
+async def reproduce_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> RunResponse:
     """Re-launch with the identical model version, dataset version, config,
     and seed (FR-8.5). Model versions are immutable, so pinning the same
     version_id reproduces the exact code snapshot."""
@@ -225,7 +258,69 @@ async def reproduce_run(
         actor_type=ActorType.user,
         actor_id=user.id,
     )
-    return RunResponse.model_validate(run)
+    return await _run_response(session, run)
+
+
+class ApplyFixRequest(BaseModel):
+    fix_index: int = Field(default=0, ge=0)
+
+
+@router.post("/runs/{run_id}/apply-fix", status_code=status.HTTP_201_CREATED)
+async def apply_fix(
+    run_id: uuid.UUID, body: ApplyFixRequest, user: CurrentUser, session: Session
+) -> RunResponse:
+    """FR-9.1 "applyable plan": re-launch a failed run with a diagnosed fix's
+    config patch applied — "lower the learning rate" becomes an actual new
+    run pinned to the concrete new value, not just advice to act on by hand.
+    Only fixes the debugger could compute a patch for (build_fixes) carry
+    one; most fixes (a code edit, an installed package) don't and stay
+    suggestion-only, so this 422s for those rather than silently no-op'ing."""
+    source = await _resolve_run(session, run_id, user.id, Role.editor)
+    diagnosis = await session.scalar(select(Diagnosis).where(Diagnosis.run_id == run_id))
+    if diagnosis is None:
+        raise ApiError("resource.not_found", "No diagnosis for this run yet.", 404)
+    if body.fix_index >= len(diagnosis.fixes):
+        raise ApiError("validation.failed", "No fix at that index.", 422)
+    fix = diagnosis.fixes[body.fix_index]
+    patch = fix.get("config_patch")
+    if not patch:
+        raise ApiError(
+            "validation.failed", "This fix has no applyable configuration change.", 422
+        )
+
+    run = Run(
+        project_id=source.project_id,
+        ml_model_id=source.ml_model_id,
+        model_version_id=source.model_version_id,
+        dataset_version_id=source.dataset_version_id,
+        name=f"{source.name} (fix: {fix['title']})"[:120],
+        seed=source.seed,
+        config={**source.config, **patch},
+        created_by=user.id,
+    )
+    session.add(run)
+    await session.commit()
+    await session.refresh(run)
+    job = await jobs_service.enqueue_job(
+        session,
+        "training.run",
+        {"run_id": str(run.id)},
+        project_id=source.project_id,
+        created_by=user.id,
+    )
+    run.job_id = job.id
+    session.add(run)
+    await session.commit()
+    await session.refresh(run)
+    await emit(
+        session,
+        event="run.created",
+        project_id=source.project_id,
+        payload={"run_id": str(run.id), "name": run.name, "fix_applied_to": str(run_id)},
+        actor_type=ActorType.user,
+        actor_id=user.id,
+    )
+    return await _run_response(session, run)
 
 
 @router.post("/runs/{run_id}/stop")
@@ -244,7 +339,7 @@ async def stop_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> Ru
         session.add(run)
         await session.commit()
     await session.refresh(run)
-    return RunResponse.model_validate(run)
+    return await _run_response(session, run)
 
 
 @router.post("/runs/{run_id}/pause")
@@ -262,7 +357,7 @@ async def pause_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> R
         if job is not None and job.status in (JobStatus.queued, JobStatus.running):
             await jobs_service.cancel_job(session, job)
     await session.refresh(run)
-    return RunResponse.model_validate(run)
+    return await _run_response(session, run)
 
 
 @router.post("/runs/{run_id}/resume")
@@ -274,14 +369,17 @@ async def resume_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> 
     session.add(run)
     await session.commit()
     job = await jobs_service.enqueue_job(
-        session, "training.run", {"run_id": str(run.id)},
-        project_id=run.project_id, created_by=user.id,
+        session,
+        "training.run",
+        {"run_id": str(run.id)},
+        project_id=run.project_id,
+        created_by=user.id,
     )
     run.job_id = job.id
     session.add(run)
     await session.commit()
     await session.refresh(run)
-    return RunResponse.model_validate(run)
+    return await _run_response(session, run)
 
 
 @router.get("/runs/{run_id}/metrics")
@@ -313,9 +411,7 @@ async def get_diagnosis(
     run_id: uuid.UUID, user: CurrentUser, session: Session
 ) -> DiagnosisResponse:
     await _resolve_run(session, run_id, user.id, Role.viewer)
-    diagnosis = await session.scalar(
-        select(Diagnosis).where(Diagnosis.run_id == run_id)
-    )
+    diagnosis = await session.scalar(select(Diagnosis).where(Diagnosis.run_id == run_id))
     if diagnosis is None:
         raise ApiError(
             "resource.not_found",

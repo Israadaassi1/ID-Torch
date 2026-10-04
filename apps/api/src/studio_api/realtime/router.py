@@ -92,13 +92,15 @@ def _project_channel_id(channel: str) -> uuid.UUID | None:
 @router.get("/projects/{project_id}/presence")
 async def get_presence(
     ctx: Annotated[ProjectCtx, Depends(require_project_role(Role.viewer))],
-) -> list[dict[str, str]]:
-    """Users currently active in the project (FR-16.6)."""
-    user_ids = await presence.active_user_ids(get_redis(), ctx.project.id)
-    if not user_ids:
+) -> list[dict[str, str | None]]:
+    """Users currently active in the project, each with the section they last
+    reported viewing (FR-16.6)."""
+    pairs = await presence.active_presence(get_redis(), ctx.project.id)
+    if not pairs:
         return []
-    rows = await ctx.session.scalars(select(User).where(User.id.in_(user_ids)))
-    return [{"id": str(u.id), "name": u.name} for u in rows.all()]
+    sections = dict(pairs)
+    rows = await ctx.session.scalars(select(User).where(User.id.in_(sections)))
+    return [{"id": str(u.id), "name": u.name, "section": sections[u.id]} for u in rows.all()]
 
 
 @router.websocket("/ws")
@@ -128,13 +130,21 @@ async def websocket_gateway(websocket: WebSocket) -> None:
 
         # Projects this socket is present in; refreshed on every heartbeat.
         present_in: set[uuid.UUID] = set()
+        # "Viewing what" (FR-16.6): the client reports its current section
+        # (e.g. "models") on ping/subscribe frames; carried forward across
+        # frames that don't repeat it, so a plain ping keeps the last-known
+        # section fresh rather than clearing it.
+        current_section: str | None = None
 
         while True:
             frame = await websocket.receive_json()
             op = frame.get("op")
+            section = frame.get("section")
+            if isinstance(section, str):
+                current_section = section
             if op == "ping":
                 for project_id in present_in:
-                    await presence.mark_present(redis, project_id, user_id)
+                    await presence.mark_present(redis, project_id, user_id, current_section)
                 await websocket.send_json({"op": "pong"})
             elif op in ("subscribe", "unsubscribe"):
                 requested = [c for c in frame.get("channels", []) if isinstance(c, str)]
@@ -156,7 +166,7 @@ async def websocket_gateway(websocket: WebSocket) -> None:
                         pid = _project_channel_id(channel)
                         if pid is not None:
                             present_in.add(pid)
-                            await presence.mark_present(redis, pid, user_id)
+                            await presence.mark_present(redis, pid, user_id, current_section)
                     else:
                         denied.append(channel)
                 await websocket.send_json(

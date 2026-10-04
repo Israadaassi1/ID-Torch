@@ -7,10 +7,12 @@ import { useState } from "react";
 
 import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
+import { splitProjects } from "@/lib/projects";
 
 export default function ProjectsPage() {
   const queryClient = useQueryClient();
   const [creating, setCreating] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const projects = useQuery({
@@ -37,6 +39,10 @@ export default function ProjectsPage() {
     },
     onError: (err) => setError(errorMessage(err)),
   });
+
+  const { active, archived } = splitProjects(projects.data ?? []);
+  const visible = showArchived ? [...active, ...archived] : active;
+  const archivedCount = archived.length;
 
   return (
     <div className="mx-auto max-w-4xl">
@@ -81,8 +87,17 @@ export default function ProjectsPage() {
         </Card>
       )}
 
+      {archivedCount > 0 && (
+        <button
+          onClick={() => setShowArchived((v) => !v)}
+          className="mb-4 text-sm text-accent hover:underline"
+        >
+          {showArchived ? "Hide archived" : `Show archived (${archivedCount})`}
+        </button>
+      )}
+
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        {projects.data?.map((project, i) => (
+        {visible.map((project, i) => (
           <motion.div
             key={project.id}
             initial={{ opacity: 0, y: 8 }}

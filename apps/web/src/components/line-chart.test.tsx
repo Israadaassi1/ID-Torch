@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { LineChart, type Series } from "@/components/line-chart";
@@ -54,5 +54,48 @@ describe("LineChart", () => {
     expect(polys).toHaveLength(6);
     // 6th series (index 5) wraps (5 % 5 === 0) to the first series' color.
     expect(polys[5].getAttribute("stroke")).toBe(polys[0].getAttribute("stroke"));
+  });
+
+  it("names the chart and describes it with a text summary", () => {
+    render(
+      <LineChart
+        title="Loss"
+        valueFormat={(v) => v.toFixed(2)}
+        series={[{ label: "train/loss", points: [[1, 0.9], [2, 0.3]] }]}
+      />,
+    );
+    const chart = screen.getByRole("img", { name: "Loss" });
+    const described = chart.getAttribute("aria-describedby")!;
+    expect(document.getElementById(described)!.textContent).toBe(
+      "train/loss: 2 points, from 0.90 to 0.30; lowest 0.30 at step 2, highest 0.90 at step 1.",
+    );
+  });
+
+  it("offers the same numbers as a table, with gaps shown as a dash", () => {
+    render(
+      <LineChart
+        title="Validation"
+        valueFormat={(v) => v.toFixed(1)}
+        series={[
+          { label: "train", points: [[1, 0.9], [3, 0.5]] },
+          { label: "val", points: [[2, 0.8]] },
+        ]}
+      />,
+    );
+    const table = screen.getByRole("table", { name: "Validation" });
+    const rows = within(table)
+      .getAllByRole("row")
+      .map((r) => [...r.querySelectorAll("th, td")].map((c) => c.textContent));
+    expect(rows).toEqual([
+      ["step", "train", "val"],
+      ["1", "0.9", "—"],
+      ["2", "—", "0.8"],
+      ["3", "0.5", "—"],
+    ]);
+  });
+
+  it("renders no table when there is no data", () => {
+    render(<LineChart series={[]} />);
+    expect(screen.queryByRole("table")).toBeNull();
   });
 });

@@ -18,7 +18,6 @@ scope here.
 """
 
 import asyncio
-import os
 import subprocess
 import sys
 import tempfile
@@ -29,6 +28,7 @@ from pydantic import BaseModel, Field
 
 from studio_api.agent import llm_client
 from studio_api.agent.llm_client import LlmUsage
+from studio_api.sandbox_env import child_env
 
 MAX_FILE_BYTES = 64 * 1024
 LINT_TEST_TIMEOUT_SECONDS = 60
@@ -128,17 +128,10 @@ def _write_workspace(workspace: Path, files: dict[str, str]) -> None:
         target.write_text(content[:MAX_FILE_BYTES], encoding="utf-8")
 
 
-def _inherited_env() -> dict[str, str]:
-    # Same secret-stripping seam as training.executor._inherited_env: the
-    # sandboxed process needs the interpreter environment but no credentials.
-    blocked = ("KEY", "SECRET", "TOKEN", "PASSWORD")
-    return {k: v for k, v in os.environ.items() if not any(b in k.upper() for b in blocked)}
-
-
 def _run_sandboxed(workspace: Path) -> SandboxGateResult:
     """Synchronous: ruff lint, then pytest, both as subprocesses of the
     worker with a scratch workspace and no injected credentials."""
-    env = _inherited_env()
+    env = child_env()
     lint = subprocess.run(
         [sys.executable, "-m", "ruff", "check", "."],
         cwd=str(workspace), capture_output=True, text=True,

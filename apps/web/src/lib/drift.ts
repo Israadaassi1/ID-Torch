@@ -7,7 +7,7 @@ export const PSI_CRITICAL = 0.25;
 /** The drift job needs this many logged predictions before it writes a report. */
 export const MIN_RECENT_PREDICTIONS = 20;
 
-export type FeatureDrift = { name: string; psi: number };
+export type FeatureDrift = { name: string; psi: number; ksSignificant: boolean };
 
 export function psiLevel(psi: number): "ok" | "warning" | "critical" {
   if (psi >= PSI_CRITICAL) return "critical";
@@ -15,18 +15,24 @@ export function psiLevel(psi: number): "ok" | "warning" | "critical" {
   return "ok";
 }
 
-/** Per-feature PSI from a report's loosely-typed `input_drift`, worst first.
- * Non-numeric entries are dropped rather than rendered as NaN. */
+/** Per-feature PSI from a report's loosely-typed `input_drift`, worst first,
+ * each flagged with whether an independent two-sample KS test also found it
+ * significant (p < 0.05, per `ks_significant_features` — a second signal
+ * alongside PSI, since PSI's binning choice can mask or manufacture shifts
+ * that a binning-free test wouldn't). Non-numeric entries are dropped rather
+ * than rendered as NaN. */
 export function featureDrift(inputDrift: Record<string, unknown> | null | undefined): {
   max: number;
   features: FeatureDrift[];
 } {
   const raw = inputDrift?.per_feature_psi;
+  const significant = inputDrift?.ks_significant_features;
+  const significantNames = new Set(Array.isArray(significant) ? significant : []);
   const features =
     raw && typeof raw === "object"
       ? Object.entries(raw as Record<string, unknown>)
           .filter((e): e is [string, number] => typeof e[1] === "number" && Number.isFinite(e[1]))
-          .map(([name, psi]) => ({ name, psi }))
+          .map(([name, psi]) => ({ name, psi, ksSignificant: significantNames.has(name) }))
           .sort((a, b) => b.psi - a.psi)
       : [];
   const reported = inputDrift?.max_psi;

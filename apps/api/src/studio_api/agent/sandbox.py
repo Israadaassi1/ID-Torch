@@ -12,7 +12,6 @@ deployment until that lands (docs/08-security.md risk register, P11.1).
 
 import asyncio
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -20,6 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
+
+from studio_api.sandbox_env import child_env
 
 MAX_OUTPUT_CHARS = 4000
 TIMEOUT_SECONDS = 10
@@ -39,11 +40,6 @@ class SandboxRunResult(BaseModel):
     timed_out: bool
 
 
-def _inherited_env() -> dict[str, str]:
-    blocked = ("KEY", "SECRET", "TOKEN", "PASSWORD")
-    return {k: v for k, v in os.environ.items() if not any(b in k.upper() for b in blocked)}
-
-
 def _run(code: str, inputs: dict[str, Any]) -> SandboxRunResult:
     with tempfile.TemporaryDirectory() as tmp:
         workspace = Path(tmp)
@@ -53,7 +49,7 @@ def _run(code: str, inputs: dict[str, Any]) -> SandboxRunResult:
             proc = subprocess.run(
                 [sys.executable, "snippet.py"],
                 cwd=str(workspace), capture_output=True, text=True,
-                timeout=TIMEOUT_SECONDS, env=_inherited_env(),
+                timeout=TIMEOUT_SECONDS, env=child_env(),
             )
         except subprocess.TimeoutExpired as exc:
             return SandboxRunResult(

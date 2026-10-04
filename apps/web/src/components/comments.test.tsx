@@ -108,3 +108,88 @@ describe("CommentsThread", () => {
     );
   });
 });
+
+describe("CommentsThread with an anchor (R7.6 line-anchored code comments)", () => {
+  const LINE_12_ROOT = {
+    id: "a1",
+    author_name: "Ada",
+    body_md: "Off-by-one here?",
+    parent_id: null,
+    resolved_at: null,
+    created_at: "2026-01-01T00:00:00Z",
+    anchor: { file: "model.py", line: 12 },
+  };
+  const LINE_12_REPLY = {
+    id: "a2",
+    author_name: "Bru",
+    body_md: "Fixed in the next version.",
+    parent_id: "a1",
+    resolved_at: null,
+    created_at: "2026-01-01T00:01:00Z",
+    anchor: null,
+  };
+  const LINE_40_ROOT = {
+    id: "a3",
+    author_name: "Ada",
+    body_md: "Unrelated, different line.",
+    parent_id: null,
+    resolved_at: null,
+    created_at: "2026-01-01T00:02:00Z",
+    anchor: { file: "model.py", line: 40 },
+  };
+
+  function renderAnchored(line: number) {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return render(
+      <QueryClientProvider client={client}>
+        <CommentsThread
+          projectId="p1"
+          targetType="code_file"
+          targetId="v1"
+          anchor={{ file: "model.py", line }}
+        />
+      </QueryClientProvider>,
+    );
+  }
+
+  it("shows only the thread anchored to the given line, with its reply", async () => {
+    get.mockResolvedValue({ data: [LINE_12_ROOT, LINE_12_REPLY, LINE_40_ROOT] });
+    renderAnchored(12);
+
+    expect(await screen.findByText("Off-by-one here?")).toBeTruthy();
+    expect(screen.getByText("Fixed in the next version.")).toBeTruthy();
+    expect(screen.queryByText("Unrelated, different line.")).toBeNull();
+    expect(screen.getByText(/Line 12 \(2\)/)).toBeTruthy();
+  });
+
+  it("posts a new root comment carrying the anchor", async () => {
+    get.mockResolvedValue({ data: [] });
+    post.mockResolvedValue({ data: {} });
+    renderAnchored(7);
+
+    const input = await screen.findByPlaceholderText("Add a comment…");
+    fireEvent.change(input, { target: { value: "Watch this line." } });
+    fireEvent.submit(input.closest("form")!);
+
+    await vi.waitFor(() =>
+      expect(post).toHaveBeenCalledWith(
+        "/api/v1/projects/{project_id}/comments",
+        expect.objectContaining({
+          body: expect.objectContaining({
+            body_md: "Watch this line.",
+            parent_id: null,
+            anchor: { file: "model.py", line: 7 },
+          }),
+        }),
+      ),
+    );
+  });
+
+  it("never shows the Summarize button for an anchored thread", async () => {
+    get.mockResolvedValue({ data: [LINE_12_ROOT] });
+    renderAnchored(12);
+
+    await screen.findByText("Off-by-one here?");
+    expect(screen.queryByText(/Summarize/)).toBeNull();
+  });
+});

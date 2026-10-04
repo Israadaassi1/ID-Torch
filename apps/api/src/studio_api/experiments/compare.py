@@ -11,6 +11,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.agent import llm_client
+from studio_api.experiments.significance import (
+    SignificanceResult,
+    compute_significance,
+    group_by_config,
+)
 from studio_api.models import Run, RunMetric
 
 
@@ -40,6 +45,10 @@ class ComparisonResult(BaseModel):
     config_diff: list[ConfigDiff]
     metric_deltas: list[MetricDelta]
     narrative: ComparisonNarrative | None
+    # FR-8.3: only populated when the compared runs split into exactly two
+    # config-identical-except-seed groups with >=3 seeds each — otherwise
+    # there's no sound basis for a significance claim (see significance.py).
+    significance: list[SignificanceResult]
 
 
 async def _final_metrics(session: AsyncSession, run_id: uuid.UUID) -> dict[str, float]:
@@ -138,6 +147,12 @@ async def compare_runs(
         )
         await llm_client.record_usage(session, usage, "run_comparison", project_id=project_id)
 
+    significance = compute_significance(group_by_config(runs), finals_by_run)
+
     return ComparisonResult(
-        run_ids=run_ids, config_diff=diffs, metric_deltas=deltas, narrative=narrative
+        run_ids=run_ids,
+        config_diff=diffs,
+        metric_deltas=deltas,
+        narrative=narrative,
+        significance=significance,
     )

@@ -2,6 +2,7 @@ import enum
 import uuid
 
 from sqlalchemy import Enum, ForeignKey, Integer, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from studio_api.db import Base
@@ -14,6 +15,8 @@ class DocKind(enum.StrEnum):
     model_card = "model_card"
     experiment_report = "experiment_report"
     deploy_guide = "deploy_guide"
+    api_reference = "api_reference"
+    architecture_diagram = "architecture_diagram"
 
 
 doc_kind_enum = Enum(DocKind, name="doc_kind", values_callable=lambda e: [m.value for m in e])
@@ -33,3 +36,6 @@ class Document(TimestampMixin, Base):
     title: Mapped[str] = mapped_column(String(200))
     content_md: Mapped[str] = mapped_column(Text)
     version: Mapped[int] = mapped_column(Integer, default=1)
+    # R6.6: H2 section headings a user pinned so regeneration can't clobber
+    # them. Carried forward to each new version by generate_document().
+    pinned_sections: Mapped[list[str]] = mapped_column(JSONB, default=list)

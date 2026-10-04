@@ -18,8 +18,12 @@ async def _succeeded_run(client: httpx.AsyncClient, user: dict[str, Any], pid: s
     dsv = r.json()["id"]
     r = await client.post(
         f"/api/v1/projects/{pid}/models",
-        json={"name": "mlp", "task": "tabular_classification", "template": "tabular_mlp",
-              "template_params": {"num_features": 2, "num_outputs": 2}},
+        json={
+            "name": "mlp",
+            "task": "tabular_classification",
+            "template": "tabular_mlp",
+            "template_params": {"num_features": 2, "num_outputs": 2},
+        },
         headers=user["headers"],
     )
     mv = r.json()["id"]
@@ -48,14 +52,20 @@ async def test_register_and_stage_lifecycle(client: httpx.AsyncClient) -> None:
         model_id = r.json()["id"]
 
         # Register two versions from the same run.
-        v1 = (await client.post(
-            f"/api/v1/registry/{model_id}/versions",
-            json={"run_id": run_id}, headers=user["headers"],
-        )).json()
-        v2 = (await client.post(
-            f"/api/v1/registry/{model_id}/versions",
-            json={"run_id": run_id}, headers=user["headers"],
-        )).json()
+        v1 = (
+            await client.post(
+                f"/api/v1/registry/{model_id}/versions",
+                json={"run_id": run_id},
+                headers=user["headers"],
+            )
+        ).json()
+        v2 = (
+            await client.post(
+                f"/api/v1/registry/{model_id}/versions",
+                json={"run_id": run_id},
+                headers=user["headers"],
+            )
+        ).json()
         assert v1["version"] == 1 and v2["version"] == 2
         assert v1["stage"] == "none"
         assert v1["signature"]["total_params"] > 0  # captured from shape report
@@ -63,14 +73,16 @@ async def test_register_and_stage_lifecycle(client: httpx.AsyncClient) -> None:
         # Promote v1 to production.
         r = await client.post(
             f"/api/v1/registry-versions/{v1['id']}/stage",
-            json={"stage": "production"}, headers=user["headers"],
+            json={"stage": "production"},
+            headers=user["headers"],
         )
         assert r.status_code == 200 and r.json()["stage"] == "production"
 
         # Promote v2 → v1 is auto-demoted (single-production invariant).
         await client.post(
             f"/api/v1/registry-versions/{v2['id']}/stage",
-            json={"stage": "production"}, headers=user["headers"],
+            json={"stage": "production"},
+            headers=user["headers"],
         )
         r = await client.get(f"/api/v1/registry-versions/{v1['id']}", headers=user["headers"])
         assert r.json()["stage"] == "none"
@@ -80,7 +92,8 @@ async def test_register_and_stage_lifecycle(client: httpx.AsyncClient) -> None:
         # Rollback = promote v1 again.
         await client.post(
             f"/api/v1/registry-versions/{v1['id']}/stage",
-            json={"stage": "production"}, headers=user["headers"],
+            json={"stage": "production"},
+            headers=user["headers"],
         )
         r = await client.get(f"/api/v1/registry-versions/{v2['id']}", headers=user["headers"])
         assert r.json()["stage"] == "none"
@@ -98,20 +111,27 @@ async def test_only_succeeded_runs_registerable(client: httpx.AsyncClient) -> No
         user = await make_user(client, "reg2")
         pid = await make_project(client, user)
         await _succeeded_run(client, user, pid)
-        model_id = (await client.post(
-            f"/api/v1/projects/{pid}/registry", json={"name": "m"}, headers=user["headers"],
-        )).json()["id"]
+        model_id = (
+            await client.post(
+                f"/api/v1/projects/{pid}/registry",
+                json={"name": "m"},
+                headers=user["headers"],
+            )
+        ).json()["id"]
 
         # A fabricated random run id → 404.
         r = await client.post(
             f"/api/v1/registry/{model_id}/versions",
-            json={"run_id": str(uuid.uuid4())}, headers=user["headers"],
+            json={"run_id": str(uuid.uuid4())},
+            headers=user["headers"],
         )
         assert r.status_code == 404
 
         # Duplicate registry model name → conflict.
         r = await client.post(
-            f"/api/v1/projects/{pid}/registry", json={"name": "m"}, headers=user["headers"],
+            f"/api/v1/projects/{pid}/registry",
+            json={"name": "m"},
+            headers=user["headers"],
         )
         assert r.status_code == 409
 
@@ -132,29 +152,125 @@ async def test_production_approval_gate(client: httpx.AsyncClient, db_session: A
         await db_session.commit()
 
         run_id = await _succeeded_run(client, owner, pid)
-        model_id = (await client.post(
-            f"/api/v1/projects/{pid}/registry", json={"name": "gated"}, headers=owner["headers"],
-        )).json()["id"]
-        version = (await client.post(
-            f"/api/v1/registry/{model_id}/versions",
-            json={"run_id": run_id}, headers=owner["headers"],
-        )).json()
+        model_id = (
+            await client.post(
+                f"/api/v1/projects/{pid}/registry",
+                json={"name": "gated"},
+                headers=owner["headers"],
+            )
+        ).json()["id"]
+        version = (
+            await client.post(
+                f"/api/v1/registry/{model_id}/versions",
+                json={"run_id": run_id},
+                headers=owner["headers"],
+            )
+        ).json()
 
         # Editor can stage to staging, but not to production.
         r = await client.post(
             f"/api/v1/registry-versions/{version['id']}/stage",
-            json={"stage": "staging"}, headers=editor["headers"],
+            json={"stage": "staging"},
+            headers=editor["headers"],
         )
         assert r.status_code == 200
         r = await client.post(
             f"/api/v1/registry-versions/{version['id']}/stage",
-            json={"stage": "production"}, headers=editor["headers"],
+            json={"stage": "production"},
+            headers=editor["headers"],
         )
         assert r.status_code == 403
 
         # Owner (admin+) can.
         r = await client.post(
             f"/api/v1/registry-versions/{version['id']}/stage",
-            json={"stage": "production"}, headers=owner["headers"],
+            json={"stage": "production"},
+            headers=owner["headers"],
         )
         assert r.status_code == 200
+
+
+async def test_promotion_request_and_reject_flow(
+    client: httpx.AsyncClient, db_session: Any
+) -> None:
+    """R7.5: the editor-facing half of the same gate — ask, don't just get
+    blocked. Rejecting is admin-only; any stage change (including a later
+    approval, which is just an admin promoting directly) clears the request."""
+    async with client:
+        owner = await make_user(client, "owner")
+        editor = await make_user(client, "editor")
+        pid = await make_project(client, owner)
+        await add_member(client, pid, owner, editor, "editor")
+
+        from studio_api.models import Project
+
+        project = await db_session.get(Project, uuid.UUID(pid))
+        project.settings = {"require_prod_approval": True}
+        db_session.add(project)
+        await db_session.commit()
+
+        run_id = await _succeeded_run(client, owner, pid)
+        model_id = (
+            await client.post(
+                f"/api/v1/projects/{pid}/registry",
+                json={"name": "gated2"},
+                headers=owner["headers"],
+            )
+        ).json()["id"]
+        version = (
+            await client.post(
+                f"/api/v1/registry/{model_id}/versions",
+                json={"run_id": run_id},
+                headers=owner["headers"],
+            )
+        ).json()
+
+        # Editor can request; the response reflects the pending request.
+        r = await client.post(
+            f"/api/v1/registry-versions/{version['id']}/request-promotion",
+            headers=editor["headers"],
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["promotion_requested_by"] == editor["id"]
+        assert r.json()["promotion_requested_at"] is not None
+
+        # An alert landed for admins to see.
+        r = await client.get(f"/api/v1/projects/{pid}/alerts", headers=owner["headers"])
+        assert any("promotion requested" in a["title"] for a in r.json())
+
+        # Editor cannot reject (admin+ only).
+        r = await client.post(
+            f"/api/v1/registry-versions/{version['id']}/reject-promotion",
+            headers=editor["headers"],
+        )
+        assert r.status_code == 403
+
+        # Owner rejects — the request clears.
+        r = await client.post(
+            f"/api/v1/registry-versions/{version['id']}/reject-promotion",
+            headers=owner["headers"],
+        )
+        assert r.status_code == 200
+        assert r.json()["promotion_requested_by"] is None
+
+        # Rejecting again with nothing pending is a conflict.
+        r = await client.post(
+            f"/api/v1/registry-versions/{version['id']}/reject-promotion",
+            headers=owner["headers"],
+        )
+        assert r.status_code == 409
+
+        # Editor requests again; this time the owner approves by promoting
+        # directly — that also clears the request as a side effect.
+        await client.post(
+            f"/api/v1/registry-versions/{version['id']}/request-promotion",
+            headers=editor["headers"],
+        )
+        r = await client.post(
+            f"/api/v1/registry-versions/{version['id']}/stage",
+            json={"stage": "production"},
+            headers=owner["headers"],
+        )
+        assert r.status_code == 200
+        assert r.json()["stage"] == "production"
+        assert r.json()["promotion_requested_by"] is None
