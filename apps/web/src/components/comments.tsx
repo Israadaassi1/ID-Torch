@@ -9,6 +9,8 @@ import { api, errorMessage } from "@/lib/api/client";
 
 type TargetType = "run" | "registry_version" | "dataset" | "code_file";
 
+export type CommentAnchor = { file: string; line: number };
+
 type Comment = {
   id: string;
   author_name: string | null;
@@ -16,38 +18,58 @@ type Comment = {
   parent_id: string | null;
   resolved_at: string | null;
   created_at: string;
+  anchor?: Record<string, unknown> | null;
 };
 
 type Summary = { summary_md: string; action_items: string[] };
 
-/** Reusable threaded discussion for any commentable target (FR-16.2/16.5). */
+/** Shared with callers that only need the raw list (e.g. to compute which
+ * code lines have comments) — same query key, so it's one cache entry. */
+export function commentsQueryKey(projectId: string, targetType: TargetType, targetId: string) {
+  return ["comments", projectId, targetType, targetId];
+}
+
+export async function fetchComments(
+  projectId: string,
+  targetType: TargetType,
+  targetId: string,
+): Promise<Comment[]> {
+  const { data, error } = await api.GET("/api/v1/projects/{project_id}/comments", {
+    params: {
+      path: { project_id: projectId },
+      query: { target_type: targetType, target_id: targetId },
+    },
+  });
+  if (error) throw error;
+  return data as Comment[];
+}
+
+/** Reusable threaded discussion for any commentable target (FR-16.2/16.5).
+ * When `anchor` is given (line-anchored code comments, R7.6), only root
+ * comments anchored to that exact file+line are shown, and new root
+ * comments are posted with that anchor; replies never carry their own
+ * anchor since they belong to the anchored root. Omitting `anchor` keeps
+ * the original unfiltered behavior for run/dataset/registry_version. */
 export function CommentsThread({
   projectId,
   targetType,
   targetId,
+  anchor,
 }: {
   projectId: string;
   targetType: TargetType;
   targetId: string;
+  anchor?: CommentAnchor;
 }) {
   const queryClient = useQueryClient();
-  const key = ["comments", projectId, targetType, targetId];
+  const key = commentsQueryKey(projectId, targetType, targetId);
   const [replyTo, setReplyTo] = useState<string | null>(null);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const comments = useQuery({
     queryKey: key,
-    queryFn: async () => {
-      const { data, error } = await api.GET("/api/v1/projects/{project_id}/comments", {
-        params: {
-          path: { project_id: projectId },
-          query: { target_type: targetType, target_id: targetId },
-        },
-      });
-      if (error) throw error;
-      return data as Comment[];
-    },
+    queryFn: () => fetchComments(projectId, targetType, targetId),
   });
 
   const post = useMutation({
@@ -59,6 +81,7 @@ export function CommentsThread({
           target_id: targetId,
           body_md: args.body,
           parent_id: args.parentId,
+          anchor: args.parentId === null && anchor ? anchor : null,
         },
       });
       if (error) throw error;
@@ -104,14 +127,22 @@ export function CommentsThread({
   });
 
   const all = comments.data ?? [];
-  const roots = all.filter((c) => c.parent_id === null);
-  const repliesOf = (id: string) => all.filter((c) => c.parent_id === id);
+  const isInScope = (c: Comment): boolean => {
+    if (!anchor) return true;
+    const root = c.parent_id === null ? c : all.find((r) => r.id === c.parent_id);
+    return root != null && root.anchor?.file === anchor.file && root.anchor?.line === anchor.line;
+  };
+  const scoped = all.filter(isInScope);
+  const roots = scoped.filter((c) => c.parent_id === null);
+  const repliesOf = (id: string) => scoped.filter((c) => c.parent_id === id);
 
   return (
     <div className="mt-2 border-t border-white/8 pt-2">
       <div className="mb-2 flex items-center justify-between">
-        <span className="text-xs text-fg-muted">Discussion ({all.length})</span>
-        {all.length > 0 && (
+        <span className="text-xs text-fg-muted">
+          {anchor ? `Line ${anchor.line}` : "Discussion"} ({scoped.length})
+        </span>
+        {!anchor && all.length > 0 && (
           <button
             className="rounded px-2 py-0.5 text-xs text-primary hover:bg-white/5 disabled:opacity-40"
             disabled={summarize.isPending}

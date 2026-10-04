@@ -3,6 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
+import { LiveRegion } from "@/components/live-region";
 import { ErrorText } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 
@@ -18,6 +19,7 @@ export function RedeployMenu({
 }) {
   const queryClient = useQueryClient();
   const [error, setError] = useState<string | null>(null);
+  const [announce, setAnnounce] = useState("");
 
   const current = useQuery({
     queryKey: ["registry-version", currentVersionId],
@@ -51,8 +53,12 @@ export function RedeployMenu({
       });
       if (error) throw error;
     },
-    onSuccess: () => {
+    onSuccess: (_data, versionId) => {
       setError(null);
+      const version = versions.data?.find((v) => v.id === versionId)?.version;
+      setAnnounce(
+        version ? `Redeploying v${version}. Serving continues until it is healthy.` : "Redeploying.",
+      );
       void queryClient.invalidateQueries({ queryKey: ["deployments"] });
     },
     onError: (e) => setError(errorMessage(e)),
@@ -83,6 +89,7 @@ export function RedeployMenu({
         ))}
       </select>
       <ErrorText>{error}</ErrorText>
+      <LiveRegion message={announce} />
     </>
   );
 }

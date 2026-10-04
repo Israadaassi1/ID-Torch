@@ -2,12 +2,15 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion } from "motion/react";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
+import { HpoCharts } from "@/components/hpo-charts";
+import { LiveRegion } from "@/components/live-region";
 import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
+import { formatAxisValue, type Trial } from "@/lib/hpo";
 import { studioSocket } from "@/lib/ws";
 
 const STUDY_TONE: Record<string, Tone> = {
@@ -20,6 +23,12 @@ const STUDY_TONE: Record<string, Tone> = {
 export default function TunePage() {
   const { projectId } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
+  // Kept here, not inside NewStudy: that component's own root swaps between
+  // a <div> and a <Card> depending on whether the form is open, and a
+  // <LiveRegion> that unmounts and remounts already-populated in the same
+  // render isn't guaranteed to be announced (see live-region.tsx). This
+  // parent's root never changes shape, so the region stays mounted.
+  const [announce, setAnnounce] = useState("");
 
   useEffect(() => {
     return studioSocket.subscribe(`project:${projectId}`, (envelope) => {
@@ -32,6 +41,7 @@ export default function TunePage() {
 
   return (
     <div className="mx-auto flex max-w-4xl flex-col gap-8">
+      <LiveRegion message={announce} />
       <div>
         <h1 className="mb-1 text-xl font-semibold text-fg">Hyperparameter Tuning</h1>
         <p className="text-sm text-fg-secondary">
@@ -39,13 +49,19 @@ export default function TunePage() {
           trial is promoted with an AI-written recommendation.
         </p>
       </div>
-      <NewStudy projectId={projectId} />
-      <StudyList projectId={projectId} />
+      <NewStudy projectId={projectId} onAnnounce={setAnnounce} />
+      <StudyList projectId={projectId} onAnnounce={setAnnounce} />
     </div>
   );
 }
 
-function NewStudy({ projectId }: { projectId: string }) {
+function NewStudy({
+  projectId,
+  onAnnounce,
+}: {
+  projectId: string;
+  onAnnounce: (message: string) => void;
+}) {
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
   const [datasetId, setDatasetId] = useState("");
@@ -90,9 +106,10 @@ function NewStudy({ projectId }: { projectId: string }) {
       });
       if (error) throw error;
     },
-    onSuccess: () => {
+    onSuccess: (_data, form) => {
       setOpen(false);
       setError(null);
+      onAnnounce(`Launched tuning sweep ${String(form.get("name"))}.`);
       void queryClient.invalidateQueries({ queryKey: ["hpo-studies", projectId] });
     },
     onError: (e) => setError(errorMessage(e)),
@@ -193,7 +210,13 @@ function NewStudy({ projectId }: { projectId: string }) {
   );
 }
 
-function StudyList({ projectId }: { projectId: string }) {
+function StudyList({
+  projectId,
+  onAnnounce,
+}: {
+  projectId: string;
+  onAnnounce: (message: string) => void;
+}) {
   const studies = useQuery({
     queryKey: ["hpo-studies", projectId],
     queryFn: async () => {
@@ -220,7 +243,7 @@ function StudyList({ projectId }: { projectId: string }) {
   return (
     <div className="flex flex-col gap-3">
       {studies.data?.map((s) => (
-        <StudyCard key={s.id} study={s} />
+        <StudyCard key={s.id} study={s} projectId={projectId} onAnnounce={onAnnounce} />
       ))}
     </div>
   );
@@ -238,7 +261,15 @@ type Study = {
   objective: Record<string, unknown>;
 };
 
-function StudyCard({ study }: { study: Study }) {
+function StudyCard({
+  study,
+  projectId,
+  onAnnounce,
+}: {
+  study: Study;
+  projectId: string;
+  onAnnounce: (message: string) => void;
+}) {
   const [expanded, setExpanded] = useState(false);
   const direction = String(study.objective.direction ?? "maximize");
 
@@ -270,10 +301,19 @@ function StudyCard({ study }: { study: Study }) {
                 key={k}
                 className="rounded-md bg-elevated px-2 py-0.5 font-mono text-[11px] text-fg-secondary"
               >
-                {k}={typeof v === "number" ? Number(v.toFixed(4)) : String(v)}
+                {k}={typeof v === "number" ? formatAxisValue(v) : String(v)}
               </span>
             ))}
           </div>
+        )}
+
+        {study.status === "completed" && study.best_params && (
+          <PromoteAction
+            studyId={study.id}
+            studyName={study.name}
+            projectId={projectId}
+            onAnnounce={onAnnounce}
+          />
         )}
 
         {study.summary_md && (
@@ -285,6 +325,104 @@ function StudyCard({ study }: { study: Study }) {
         {expanded && <TrialsTable studyId={study.id} direction={direction} />}
       </Card>
     </motion.div>
+  );
+}
+
+function PromoteAction({
+  studyId,
+  studyName,
+  projectId,
+  onAnnounce,
+}: {
+  studyId: string;
+  studyName: string;
+  projectId: string;
+  onAnnounce: (message: string) => void;
+}) {
+  const router = useRouter();
+  const [open, setOpen] = useState(false);
+  const [modelId, setModelId] = useState("");
+
+  const models = useQuery({
+    queryKey: ["models", projectId],
+    enabled: open,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}/models", {
+        params: { path: { project_id: projectId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const chosenModel = modelId || models.data?.[0]?.id || "";
+
+  const versions = useQuery({
+    queryKey: ["model-versions", chosenModel],
+    enabled: !!chosenModel,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/models/{model_id}/versions", {
+        params: { path: { model_id: chosenModel } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const promote = useMutation({
+    mutationFn: async () => {
+      // Versions are returned newest-first — [0] is the model's latest.
+      const version = versions.data?.[0];
+      if (!version) throw new Error("That model has no version yet.");
+      const { data, error } = await api.POST("/api/v1/hpo-studies/{study_id}/promote", {
+        params: { path: { study_id: studyId } },
+        body: { model_version_id: version.id },
+      });
+      if (error) throw error;
+      return data;
+    },
+    onSuccess: (run) => {
+      setOpen(false);
+      onAnnounce(`Promoted ${studyName}'s best config to run ${run.name}.`);
+      router.push(`/p/${projectId}/train?run=${run.id}`);
+    },
+  });
+
+  if (!open) {
+    return (
+      <div className="mt-2">
+        <Button variant="ghost" onClick={() => setOpen(true)}>
+          Promote to run
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2">
+      <select
+        value={chosenModel}
+        onChange={(e) => setModelId(e.target.value)}
+        className="rounded-lg border border-white/10 bg-elevated px-3 py-1.5 text-sm text-fg"
+      >
+        {models.data?.map((m) => (
+          <option key={m.id} value={m.id}>
+            {m.name}
+          </option>
+        ))}
+        {models.data?.length === 0 && <option value="">no model in this project yet</option>}
+      </select>
+      <Button
+        onClick={() => promote.mutate()}
+        disabled={promote.isPending || !chosenModel}
+      >
+        {promote.isPending ? "Launching…" : "Launch run"}
+      </Button>
+      <Button variant="ghost" onClick={() => setOpen(false)}>
+        Cancel
+      </Button>
+      <ErrorText>{promote.error ? errorMessage(promote.error) : null}</ErrorText>
+    </div>
   );
 }
 
@@ -316,7 +454,16 @@ function TrialsTable({ studyId, direction }: { studyId: string; direction: strin
       : null;
 
   return (
-    <div className="mt-3 overflow-x-auto border-t border-white/8 pt-3">
+    <div className="mt-3 border-t border-white/8 pt-3">
+      {trials.data && (
+        <div className="mb-4">
+          <HpoCharts
+            trials={trials.data as Trial[]}
+            direction={direction === "minimize" ? "minimize" : "maximize"}
+          />
+        </div>
+      )}
+      <div className="overflow-x-auto">
       <table className="w-full text-left text-xs">
         <thead>
           <tr className="text-fg-muted">
@@ -332,7 +479,7 @@ function TrialsTable({ studyId, direction }: { studyId: string; direction: strin
               <td className="py-1 pr-3 font-mono text-fg-secondary">{t.number}</td>
               <td className="py-1 pr-3 font-mono text-fg-secondary">
                 {Object.entries(t.params)
-                  .map(([k, v]) => `${k}=${typeof v === "number" ? Number(v.toFixed(3)) : v}`)
+                  .map(([k, v]) => `${k}=${typeof v === "number" ? formatAxisValue(v) : v}`)
                   .join(" ")}
               </td>
               <td
@@ -354,6 +501,7 @@ function TrialsTable({ studyId, direction }: { studyId: string; direction: strin
           )}
         </tbody>
       </table>
+      </div>
     </div>
   );
 }

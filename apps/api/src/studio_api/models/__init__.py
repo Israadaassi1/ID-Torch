@@ -40,6 +40,7 @@ from studio_api.models.hpo import (
     TrialState,
 )
 from studio_api.models.job import Job, JobStatus
+from studio_api.models.learning import LayerExplainer
 from studio_api.models.mlmodel import MlModel, ModelTask, ModelVersion, VersionAuthor
 from studio_api.models.monitor import (
     Alert,
@@ -60,12 +61,13 @@ from studio_api.models.run import (
     RunMetric,
     RunStatus,
 )
-from studio_api.models.user import RefreshToken, User
+from studio_api.models.user import ApiKey, RefreshToken, User
 
 __all__ = [
     "ActivityEvent",
     "ActorType",
     "AiUsage",
+    "ApiKey",
     "Artifact",
     "AuditLog",
     "Conversation",
@@ -104,6 +106,7 @@ __all__ = [
     "Invitation",
     "Job",
     "JobStatus",
+    "LayerExplainer",
     "Alert",
     "AlertSeverity",
     "DriftReport",

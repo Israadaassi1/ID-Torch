@@ -2,13 +2,24 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion } from "motion/react";
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
+import { LiveRegion } from "@/components/live-region";
 import { PlanStepArgs } from "@/components/plan-step-args";
 import { Badge, Button, type Tone } from "@/components/ui";
+import { useAgentInbox } from "@/lib/agent-inbox";
 import { api, errorMessage } from "@/lib/api/client";
+import {
+  conversationLabel,
+  isBlank,
+  loadSelectedConversation,
+  pickConversation,
+  saveSelectedConversation,
+} from "@/lib/conversations";
 import { loadPendingPlan, savePendingPlan } from "@/lib/plan";
+import { refLinks } from "@/lib/refs";
 import { studioSocket, type WsEnvelope } from "@/lib/ws";
 
 type Block = {
@@ -27,6 +38,8 @@ type Step = {
   mutating: boolean;
   status: string;
   result_summary: string | null;
+  result_refs?: Record<string, unknown> | null;
+  error?: string | null;
 };
 type Plan = {
   id: string;
@@ -49,6 +62,7 @@ export function AgentPanel({ projectId }: { projectId: string }) {
   const [streamingText, setStreamingText] = useState("");
   const [toolActivity, setToolActivity] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
   const scrollEnd = useRef<HTMLDivElement>(null);
   // The pending plan is remembered in sessionStorage so it survives a reload;
   // `planTick` just forces a re-read when it changes.
@@ -58,24 +72,48 @@ export function AgentPanel({ projectId }: { projectId: string }) {
     setPlanTick((n) => n + 1);
   };
 
-  // Ensure a conversation exists for this project — get-or-create in one
-  // query so there is no setState-in-effect dance.
-  const conversation = useQuery({
-    queryKey: ["conversation", projectId],
+  // All conversations for the project, newest first. A project always has at
+  // least one, so an empty list creates the first in the same query rather
+  // than via a setState-in-effect.
+  const conversations = useQuery({
+    queryKey: ["conversations", projectId],
     queryFn: async () => {
       const list = await api.GET("/api/v1/projects/{project_id}/conversations", {
         params: { path: { project_id: projectId } },
       });
       if (list.error) throw list.error;
-      if (list.data.length > 0) return list.data[0];
+      if (list.data.length > 0) return list.data;
       const created = await api.POST("/api/v1/projects/{project_id}/conversations", {
         params: { path: { project_id: projectId } },
       });
       if (created.error) throw created.error;
-      return created.data;
+      return [created.data];
     },
   });
-  const conversationId = conversation.data?.id ?? null;
+  // The chosen conversation is remembered per tab; `convTick` forces a re-read.
+  const [, setConvTick] = useState(0);
+  const allConversations = conversations.data ?? [];
+  const current = pickConversation(allConversations, loadSelectedConversation(projectId));
+  const conversationId = current?.id ?? null;
+  const selectConversation = (id: string) => {
+    saveSelectedConversation(projectId, id);
+    setStreamingText("");
+    setToolActivity(null);
+    setConvTick((n) => n + 1);
+  };
+  const startConversation = useMutation({
+    mutationFn: async () => {
+      const { data, error } = await api.POST("/api/v1/projects/{project_id}/conversations", {
+        params: { path: { project_id: projectId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+    onSuccess: async (created) => {
+      await queryClient.invalidateQueries({ queryKey: ["conversations", projectId] });
+      selectConversation(created.id);
+    },
+  });
   const pendingPlanId = conversationId ? loadPendingPlan(conversationId) : null;
 
   const messages = useQuery({
@@ -106,6 +144,9 @@ export function AgentPanel({ projectId }: { projectId: string }) {
       } else if (envelope.event === "plan.created" && data.auto_approved === false) {
         // Also reaches collaborators in the same conversation.
         setPendingPlan(conversationId, String(data.plan_id));
+      } else if (envelope.event === "message.created") {
+        // A message posted outside a live turn — e.g. a run diagnosis (R5.5).
+        void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
       }
     };
     return studioSocket.subscribe(`conv:${conversationId}`, handler);
@@ -127,12 +168,17 @@ export function AgentPanel({ projectId }: { projectId: string }) {
     onMutate: () => {
       setBusy(true);
       setStreamingText("");
+      setAnnouncement("The assistant is working.");
     },
     onSettled: () => {
       setBusy(false);
+      // onSend overrides this when the turn ends in a plan or an error.
+      setAnnouncement("The assistant finished responding.");
       setStreamingText("");
       setToolActivity(null);
       void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
+      // The server titles a conversation from its first message.
+      void queryClient.invalidateQueries({ queryKey: ["conversations", projectId] });
     },
   });
 
@@ -145,17 +191,59 @@ export function AgentPanel({ projectId }: { projectId: string }) {
       const result = await send.mutateAsync(text);
       if (result.status === "awaiting_approval" && result.plan && conversationId) {
         setPendingPlan(conversationId, result.plan.id);
+        setAnnouncement("The assistant proposed a plan and is waiting for your approval.");
       }
     } catch (err) {
       setError(errorMessage(err));
+      setAnnouncement("The assistant could not respond.");
     }
   }
+
+  // A prompt handed over from the command palette: send it once the
+  // conversation is ready and the panel is idle.
+  const inbox = useAgentInbox((s) => s.prompt);
+  useEffect(() => {
+    if (!inbox || !conversationId || busy) return;
+    const timer = setTimeout(() => {
+      useAgentInbox.getState().clear();
+      void onSend(inbox);
+    }, 0);
+    return () => clearTimeout(timer);
+  });
 
   return (
     <div className="flex h-full flex-col">
       <div className="flex items-center gap-2 border-b border-white/8 px-4 py-2.5">
         <span className="text-primary">✦</span>
-        <span className="text-sm font-medium text-fg">AI Engineer</span>
+        <span className="shrink-0 text-sm font-medium text-fg">AI Engineer</span>
+        {allConversations.length > 0 && (
+          <select
+            aria-label="Conversation"
+            value={conversationId ?? ""}
+            disabled={busy}
+            onChange={(e) => selectConversation(e.target.value)}
+            className="ml-auto min-w-0 flex-1 truncate rounded-md border border-white/10 bg-elevated px-2 py-1 text-xs text-fg-secondary disabled:opacity-50"
+          >
+            {allConversations.map((c) => (
+              <option key={c.id} value={c.id}>
+                {conversationLabel(c)}
+              </option>
+            ))}
+          </select>
+        )}
+        <button
+          onClick={() => startConversation.mutate()}
+          disabled={busy || startConversation.isPending || !current || isBlank(current)}
+          title={
+            current && isBlank(current)
+              ? "This conversation is still empty"
+              : "Start a new conversation"
+          }
+          aria-label="New conversation"
+          className="shrink-0 rounded-md px-2 py-1 text-sm text-fg-muted transition-colors hover:bg-white/5 hover:text-fg disabled:opacity-40"
+        >
+          +
+        </button>
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 py-4">
@@ -184,6 +272,10 @@ export function AgentPanel({ projectId }: { projectId: string }) {
           {pendingPlanId && (
             <PlanCard
               planId={pendingPlanId}
+              projectId={projectId}
+              onExecuted={() =>
+                void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] })
+              }
               onResolved={() => {
                 if (conversationId) setPendingPlan(conversationId, null);
                 void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
@@ -194,6 +286,7 @@ export function AgentPanel({ projectId }: { projectId: string }) {
         </div>
       </div>
 
+      <LiveRegion message={announcement} />
       <Composer disabled={busy || !conversationId} error={error} onSend={onSend} />
     </div>
   );
@@ -239,7 +332,20 @@ function MessageBubble({ message }: { message: Message }) {
   );
 }
 
-export function PlanCard({ planId, onResolved }: { planId: string; onResolved: () => void }) {
+export function PlanCard({
+  planId,
+  projectId,
+  onResolved,
+  onExecuted,
+}: {
+  planId: string;
+  /** Enables links to the entities a finished step created or changed. */
+  projectId?: string;
+  /** The plan was rejected or dismissed: remove the card. */
+  onResolved: () => void;
+  /** The plan was approved and its steps have run; the card stays to show results. */
+  onExecuted?: () => void;
+}) {
   const queryClient = useQueryClient();
   const [selected, setSelected] = useState<Set<string> | null>(null);
 
@@ -267,8 +373,10 @@ export function PlanCard({ planId, onResolved }: { planId: string; onResolved: (
       if (error) throw error;
     },
     onSuccess: () => {
+      // The approve request runs the steps before it returns, so results are
+      // ready. Keep the card up to show them; Dismiss removes it.
       void queryClient.invalidateQueries({ queryKey: ["plan", planId] });
-      onResolved();
+      onExecuted?.();
     },
   });
 
@@ -339,6 +447,12 @@ export function PlanCard({ planId, onResolved }: { planId: string; onResolved: (
                 {step.result_summary && (
                   <p className="mt-1 text-xs text-success">{step.result_summary}</p>
                 )}
+                {step.status === "failed" && step.error && (
+                  <p className="mt-1 text-xs text-danger">{step.error}</p>
+                )}
+                {projectId && step.status === "succeeded" && (
+                  <StepRefs projectId={projectId} refs={step.result_refs} />
+                )}
               </div>
             </li>
           );
@@ -382,7 +496,11 @@ function Composer({
   const [value, setValue] = useState("");
   return (
     <div className="border-t border-white/8 p-3">
-      {error && <p className="mb-2 text-xs text-danger">{error}</p>}
+      {error && (
+        <p role="alert" className="mb-2 text-xs text-danger">
+          {error}
+        </p>
+      )}
       <form
         className="flex gap-2"
         onSubmit={(e) => {
@@ -414,5 +532,27 @@ function Composer({
         </Button>
       </form>
     </div>
+  );
+}
+
+/** "Changed: Run · Model" — links to where the step's results live (FR-2.6). */
+function StepRefs({
+  projectId,
+  refs,
+}: {
+  projectId: string;
+  refs: Record<string, unknown> | null | undefined;
+}) {
+  const links = refLinks(projectId, refs);
+  if (links.length === 0) return null;
+  return (
+    <p className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-fg-muted">
+      <span>Changed:</span>
+      {links.map((l) => (
+        <Link key={l.label} href={l.href} className="text-accent hover:underline">
+          {l.label}
+        </Link>
+      ))}
+    </p>
   );
 }

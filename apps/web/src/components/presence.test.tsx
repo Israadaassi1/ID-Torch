@@ -66,4 +66,20 @@ describe("PresenceDots", () => {
     await vi.waitFor(() => expect(get).toHaveBeenCalled());
     expect(container.querySelector("span")).toBeNull();
   });
+
+  it("shows the section a teammate is viewing in the dot's title (FR-16.6)", async () => {
+    get.mockResolvedValue({ data: [{ id: "u1", name: "Ada Lovelace", section: "Models" }] });
+    renderDots();
+
+    const dot = await screen.findByText("AL");
+    expect(dot.title).toBe("Ada Lovelace — Models");
+  });
+
+  it("falls back to just the name when no section is reported", async () => {
+    get.mockResolvedValue({ data: [{ id: "u1", name: "Ada Lovelace", section: null }] });
+    renderDots();
+
+    const dot = await screen.findByText("AL");
+    expect(dot.title).toBe("Ada Lovelace");
+  });
 });

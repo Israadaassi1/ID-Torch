@@ -9,10 +9,13 @@ import uuid
 from typing import Any
 
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.agent import llm_client
+from studio_api.docs.api_reference import render_openapi_markdown
+from studio_api.docs.architecture_diagram import render_architecture_markdown
+from studio_api.docs.sections import apply_pinned_sections, section_headings
 from studio_api.errors import ApiError
 from studio_api.events.service import emit
 from studio_api.models import (
@@ -21,6 +24,7 @@ from studio_api.models import (
     DocKind,
     Document,
     MlModel,
+    ModelVersion,
     Project,
     Run,
     RunStatus,
@@ -37,16 +41,12 @@ async def _gather(session: AsyncSession, project_id: uuid.UUID) -> dict[str, Any
     assert project is not None
     datasets = (
         await session.scalars(
-            select(Dataset).where(
-                Dataset.project_id == project_id, Dataset.deleted_at.is_(None)
-            )
+            select(Dataset).where(Dataset.project_id == project_id, Dataset.deleted_at.is_(None))
         )
     ).all()
     models = (
         await session.scalars(
-            select(MlModel).where(
-                MlModel.project_id == project_id, MlModel.deleted_at.is_(None)
-            )
+            select(MlModel).where(MlModel.project_id == project_id, MlModel.deleted_at.is_(None))
         )
     ).all()
     runs = (
@@ -60,8 +60,7 @@ async def _gather(session: AsyncSession, project_id: uuid.UUID) -> dict[str, Any
     return {
         "project": {"name": project.name, "description": project.description},
         "datasets": [
-            {"name": d.name, "modality": d.modality.value if d.modality else None}
-            for d in datasets
+            {"name": d.name, "modality": d.modality.value if d.modality else None} for d in datasets
         ],
         "models": [{"name": m.name, "task": m.task.value} for m in models],
         "runs": [
@@ -75,6 +74,30 @@ async def _gather(session: AsyncSession, project_id: uuid.UUID) -> dict[str, Any
         ],
         "succeeded_runs": sum(1 for r in runs if r.status == RunStatus.succeeded),
     }
+
+
+async def _gather_architecture(
+    session: AsyncSession, project_id: uuid.UUID
+) -> list[tuple[str, dict[str, Any]]]:
+    """R6.5: each model's CURRENT (latest version's) IR, skipping models
+    whose latest version has none — a custom/code-only model, not an
+    IR-editable one, has nothing here to diagram."""
+    models = (
+        await session.scalars(
+            select(MlModel).where(MlModel.project_id == project_id, MlModel.deleted_at.is_(None))
+        )
+    ).all()
+    out: list[tuple[str, dict[str, Any]]] = []
+    for model in models:
+        latest = await session.scalar(
+            select(ModelVersion)
+            .where(ModelVersion.ml_model_id == model.id)
+            .order_by(ModelVersion.version.desc())
+            .limit(1)
+        )
+        if latest is not None and latest.ir is not None:
+            out.append((model.name, latest.ir))
+    return out
 
 
 SYSTEM_PROMPTS = {
@@ -96,9 +119,7 @@ SYSTEM_PROMPTS = {
 def _fallback(kind: DocKind, context: dict[str, Any]) -> GeneratedDoc:
     """Deterministic template when no AI key is configured."""
     name = context["project"]["name"]
-    dataset_lines = [f"- {d['name']} ({d['modality']})" for d in context["datasets"]] or [
-        "- none"
-    ]
+    dataset_lines = [f"- {d['name']} ({d['modality']})" for d in context["datasets"]] or ["- none"]
     model_lines = [f"- {m['name']} ({m['task']})" for m in context["models"]] or ["- none"]
     lines = [f"# {name} — {kind.value.replace('_', ' ').title()}", ""]
     if context["project"].get("description"):
@@ -110,8 +131,7 @@ def _fallback(kind: DocKind, context: dict[str, Any]) -> GeneratedDoc:
         "## Models",
         *model_lines,
         "",
-        f"## Runs\n\n{len(context['runs'])} run(s), "
-        f"{context['succeeded_runs']} succeeded.",
+        f"## Runs\n\n{len(context['runs'])} run(s), {context['succeeded_runs']} succeeded.",
         "",
         "_Configure an AI key for a richer, written document._",
     ]
@@ -127,7 +147,26 @@ async def generate_document(
 ) -> Document:
     context = await _gather(session, project_id)
 
-    if llm_client.is_configured():
+    if kind == DocKind.api_reference:
+        # Never the LLM (see api_reference.py's docstring): rendered straight
+        # from the app's own OpenAPI schema, lazily imported to dodge the
+        # main <-> docs.router <-> docs.service import cycle (main.py wires
+        # up docs_router, so docs.service can't import main at module load).
+        from studio_api.main import app
+
+        generated = GeneratedDoc(
+            title=f"{context['project']['name']} API Reference",
+            content_md=render_openapi_markdown(app.openapi()),
+        )
+    elif kind == DocKind.architecture_diagram:
+        # Never the LLM (see architecture_diagram.py's docstring): a model's
+        # IR already fully determines its structure.
+        models_with_ir = await _gather_architecture(session, project_id)
+        generated = GeneratedDoc(
+            title=f"{context['project']['name']} Architecture",
+            content_md=render_architecture_markdown(context["project"]["name"], models_with_ir),
+        )
+    elif llm_client.is_configured():
         generated, usage = await llm_client.generate_structured(
             GeneratedDoc,
             system=SYSTEM_PROMPTS[kind],
@@ -142,21 +181,32 @@ async def generate_document(
     else:
         generated = _fallback(kind, context)
 
-    # Version: supersede the previous doc of this kind+target.
-    prior = await session.scalar(
-        select(func.max(Document.version)).where(
+    # Version: supersede the previous doc of this kind+target, and (R6.6)
+    # inherit its pinned sections, splicing their old text back in — the
+    # model has no notion of "leave this section alone".
+    prior_doc = await session.scalar(
+        select(Document)
+        .where(
             Document.project_id == project_id,
             Document.kind == kind,
             Document.target_id == target_id,
         )
+        .order_by(Document.version.desc())
+        .limit(1)
     )
+    pinned_sections = list(prior_doc.pinned_sections) if prior_doc else []
+    content_md = generated.content_md
+    if prior_doc is not None and pinned_sections:
+        content_md = apply_pinned_sections(content_md, prior_doc.content_md, pinned_sections)
+
     document = Document(
         project_id=project_id,
         kind=kind,
         target_id=target_id,
         title=generated.title[:200],
-        content_md=generated.content_md,
-        version=(prior or 0) + 1,
+        content_md=content_md,
+        version=(prior_doc.version if prior_doc else 0) + 1,
+        pinned_sections=pinned_sections,
     )
     session.add(document)
     await session.commit()
@@ -169,6 +219,55 @@ async def generate_document(
         actor_type=ActorType.user,
         actor_id=actor_id,
     )
+    return document
+
+
+async def document_history(
+    session: AsyncSession, project_id: uuid.UUID, kind: DocKind, target_id: uuid.UUID | None
+) -> list[Document]:
+    """Every version ever generated for this (kind, target), newest first
+    (R6.6). Regeneration already never deletes the row it supersedes — only
+    `latest_documents` (which every version shares an `emit()` under) ever
+    filtered them out; this is the first endpoint to surface the rest."""
+    rows = (
+        await session.scalars(
+            select(Document)
+            .where(
+                Document.project_id == project_id,
+                Document.kind == kind,
+                Document.target_id == target_id,
+            )
+            .order_by(Document.version.desc())
+        )
+    ).all()
+    return list(rows)
+
+
+async def pin_section(
+    session: AsyncSession, document_id: uuid.UUID, heading: str, pinned: bool
+) -> Document:
+    """R6.6: toggle whether `heading`'s H2 section survives this document's
+    next regeneration verbatim. Only meaningful on the latest version of a
+    (kind, target) — generate_document reads pinned_sections off whichever
+    row is currently newest when it runs — but it's set on the row the
+    caller is actually looking at, same as everything else in this file."""
+    document = await get_document(session, document_id)
+    headings = section_headings(document.content_md)
+    if heading not in headings:
+        raise ApiError(
+            "validation.failed", f"No section titled {heading!r} in this document.", 422
+        )
+    current = set(document.pinned_sections)
+    if pinned:
+        current.add(heading)
+    else:
+        current.discard(heading)
+    # Keep pinned_sections in document order rather than set/insertion order,
+    # so it reads sensibly if ever surfaced as a list rather than a lookup.
+    document.pinned_sections = [h for h in headings if h in current]
+    session.add(document)
+    await session.commit()
+    await session.refresh(document)
     return document
 
 

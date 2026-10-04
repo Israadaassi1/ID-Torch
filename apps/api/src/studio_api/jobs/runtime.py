@@ -99,6 +99,24 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+# R1.3 (NFR-3): celery_app.py already sets task_acks_late + task_reject_on_
+# worker_lost, so the broker redelivers a job whose worker died before
+# acking — but the job's own row is left at status=running from the dead
+# attempt, and would otherwise be skipped as if it were a duplicate of a
+# still-live one. A row that's sat in `running` this long without a heartbeat
+# (every report_progress() call bumps `updated_at`) is presumed dead.
+STALE_RUNNING_SECONDS = 30 * 60
+
+
+def is_stale_running(updated_at: datetime | None, now: datetime) -> bool:
+    """True iff a `running` job's row is old enough that a redelivery of it
+    should be treated as resuming a dead worker's task, not skipped as a
+    duplicate of one still genuinely in flight elsewhere."""
+    if updated_at is None:
+        return False
+    return (now - updated_at).total_seconds() > STALE_RUNNING_SECONDS
+
+
 async def execute(job_id: uuid.UUID) -> None:
     engine: AsyncEngine = create_async_engine(get_settings().database_url, poolclass=NullPool)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -108,10 +126,19 @@ async def execute(job_id: uuid.UUID) -> None:
             if job is None:
                 logger.error("job not found", extra={"extra_fields": {"job_id": str(job_id)}})
                 return
-            if job.status != JobStatus.queued:
-                # Cancelled before start, or a duplicate delivery of a finished
-                # job (at-least-once semantics) — nothing to do.
+            resuming_stale = job.status == JobStatus.running and is_stale_running(
+                job.updated_at, _now()
+            )
+            if job.status != JobStatus.queued and not resuming_stale:
+                # Cancelled before start, a duplicate delivery of a finished
+                # job, or of one genuinely still running elsewhere
+                # (at-least-once semantics) — nothing to do.
                 return
+            if resuming_stale:
+                logger.warning(
+                    "resuming a stale running job (presumed dead worker)",
+                    extra={"extra_fields": {"job_id": str(job_id)}},
+                )
             job.status = JobStatus.running
             job.started_at = _now()
             session.add(job)
@@ -171,9 +198,7 @@ async def _finish(
     async with sessions() as session:
         # Never resurrect a cancelled job with a success/failure status.
         result = await session.execute(
-            update(Job)
-            .where(Job.id == job_id, Job.status == JobStatus.running)
-            .values(**values)
+            update(Job).where(Job.id == job_id, Job.status == JobStatus.running).values(**values)
         )
         await session.commit()
 

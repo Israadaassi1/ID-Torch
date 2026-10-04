@@ -9,6 +9,7 @@ import uuid
 from typing import Any
 
 import httpx
+import pytest
 
 from helpers import make_project, make_user
 from test_datasets import create_dataset, upload_and_complete
@@ -132,6 +133,148 @@ async def test_deploy_predict_rollback(client: httpx.AsyncClient) -> None:
         assert r.status_code == 200
 
 
+async def test_endpoint_key_list_and_revoke(client: httpx.AsyncClient) -> None:
+    """R3.5: authenticate_endpoint has checked revoked_at since the key was
+    first minted — only the list/revoke endpoints were missing."""
+    async with client:
+        user = await make_user(client, "keymgr")
+        pid = await make_project(client, user)
+        version = await _registered_version(client, user, pid)
+        deployment = (await client.post(
+            f"/api/v1/projects/{pid}/deployments",
+            json={"registry_version_id": version, "name": "keyed"},
+            headers=user["headers"],
+        )).json()
+        slug = deployment["slug"]
+
+        created = (await client.post(
+            f"/api/v1/deployments/{deployment['id']}/keys",
+            json={"name": "prod"}, headers=user["headers"],
+        )).json()
+        plain_key = created["key"]
+
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}/keys", headers=user["headers"]
+        )
+        assert r.status_code == 200, r.text
+        listed = r.json()
+        assert len(listed) == 1
+        assert listed[0]["id"] == created["id"]
+        assert listed[0]["name"] == "prod"
+        assert listed[0]["revoked_at"] is None
+        assert "key" not in listed[0] and "key_hash" not in listed[0]  # never leaked
+
+        # The key works until revoked.
+        r = await client.post(
+            f"/api/v1/endpoints/{slug}/predict",
+            json={"inputs": [0.0, 0.0]},
+            headers={"x-endpoint-key": plain_key},
+        )
+        assert r.status_code == 200, r.text
+
+        r = await client.post(
+            f"/api/v1/deployments/{deployment['id']}/keys/{created['id']}/revoke",
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["revoked_at"] is not None
+
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}/keys", headers=user["headers"]
+        )
+        assert r.json()[0]["revoked_at"] is not None
+
+        # Revoked keys no longer authenticate.
+        r = await client.post(
+            f"/api/v1/endpoints/{slug}/predict",
+            json={"inputs": [0.0, 0.0]},
+            headers={"x-endpoint-key": plain_key},
+        )
+        assert r.status_code == 401, r.text
+
+        # Revoking twice is a conflict, not a silent no-op.
+        r = await client.post(
+            f"/api/v1/deployments/{deployment['id']}/keys/{created['id']}/revoke",
+            headers=user["headers"],
+        )
+        assert r.status_code == 409, r.text
+
+        # A key id that isn't real (or belongs elsewhere) 404s, existence not leaked.
+        r = await client.post(
+            f"/api/v1/deployments/{deployment['id']}/keys/{uuid.uuid4()}/revoke",
+            headers=user["headers"],
+        )
+        assert r.status_code == 404, r.text
+
+
+async def test_failed_redeploy_falls_back_to_the_still_healthy_previous_build(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3.2: a failed redeploy must not leave the endpoint stuck at
+    `deploying` forever — the previous build is still healthy and must keep
+    serving. (Before the fix, `_fail_build` only ever reset a *first* build's
+    failure back to a terminal status; a redeploy's failure left
+    `deployment.status` wedged at `deploying`, and the serving path refuses
+    anything but `healthy` — so a perfectly good endpoint would 503
+    indefinitely after one bad redeploy.)"""
+    async with client:
+        user = await make_user(client, "redeploy-fail")
+        pid = await make_project(client, user)
+        version_a = await _registered_version(client, user, pid)
+
+        deployment = (await client.post(
+            f"/api/v1/projects/{pid}/deployments",
+            json={"registry_version_id": version_a, "name": "flaky"},
+            headers=user["headers"],
+        )).json()
+        assert deployment["status"] == "healthy"
+        key = (await client.post(
+            f"/api/v1/deployments/{deployment['id']}/keys",
+            json={"name": "k"}, headers=user["headers"],
+        )).json()["key"]
+
+        version_b = await _registered_version(client, user, pid)
+
+        from studio_api.deploy import build as build_module
+
+        async def _broken_export(workspace: Any) -> tuple[None, str]:
+            return None, "simulated export failure"
+
+        monkeypatch.setattr(build_module, "_run_export", _broken_export)
+
+        r = await client.post(
+            f"/api/v1/deployments/{deployment['id']}/redeploy",
+            json={"registry_version_id": version_b}, headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}", headers=user["headers"]
+        )
+        after = r.json()
+        # Not stuck at "deploying" — fell back to healthy on the old build.
+        assert after["status"] == "healthy"
+        assert after["active_build_id"] == deployment["active_build_id"]
+
+        # Serving is uninterrupted throughout.
+        r = await client.post(
+            f"/api/v1/endpoints/{deployment['slug']}/predict",
+            json={"inputs": [0.0, 0.0]},
+            headers={"x-endpoint-key": key},
+        )
+        assert r.status_code == 200, r.text
+
+        # The failure is visible in build history, not silently swallowed.
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}/builds", headers=user["headers"]
+        )
+        builds = r.json()
+        assert len(builds) == 2
+        failed = [b for b in builds if b["status"] == "failed"]
+        assert len(failed) == 1
+        assert "simulated export failure" in failed[0]["error"]
+
+
 async def test_rollback_without_previous_conflicts(client: httpx.AsyncClient) -> None:
     async with client:
         user = await make_user(client, "solo")
@@ -173,6 +316,103 @@ async def test_stopped_endpoint_refuses_predictions(client: httpx.AsyncClient) -
             headers={"x-endpoint-key": key},
         )
         assert r.status_code == 503
+
+
+async def test_rate_limit_caps_endpoint_traffic_regardless_of_key(
+    client: httpx.AsyncClient,
+) -> None:
+    """R3.5: a deployment-specific cap, independent of the platform-wide
+    limiter — bucketed by deployment id, so it bounds total load even
+    across multiple distinct endpoint keys (unlike the platform limiter,
+    which buckets by caller identity/IP)."""
+    async with client:
+        user = await make_user(client, "capped")
+        pid = await make_project(client, user)
+        version = await _registered_version(client, user, pid)
+        deployment = (await client.post(
+            f"/api/v1/projects/{pid}/deployments",
+            json={"registry_version_id": version, "name": "capped-api"},
+            headers=user["headers"],
+        )).json()
+
+        r = await client.patch(
+            f"/api/v1/deployments/{deployment['id']}/rate-limit",
+            json={"rate_limit_per_minute": 2},
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["rate_limit_per_minute"] == 2
+
+        key_a = (await client.post(
+            f"/api/v1/deployments/{deployment['id']}/keys",
+            json={"name": "a"}, headers=user["headers"],
+        )).json()["key"]
+        key_b = (await client.post(
+            f"/api/v1/deployments/{deployment['id']}/keys",
+            json={"name": "b"}, headers=user["headers"],
+        )).json()["key"]
+
+        # Two different keys share the same deployment-level budget.
+        r = await client.post(
+            f"/api/v1/endpoints/{deployment['slug']}/predict",
+            json={"inputs": [0.0, 0.0]},
+            headers={"x-endpoint-key": key_a},
+        )
+        assert r.status_code == 200, r.text
+        r = await client.post(
+            f"/api/v1/endpoints/{deployment['slug']}/predict",
+            json={"inputs": [0.0, 0.0]},
+            headers={"x-endpoint-key": key_b},
+        )
+        assert r.status_code == 200, r.text
+
+        r = await client.post(
+            f"/api/v1/endpoints/{deployment['slug']}/predict",
+            json={"inputs": [0.0, 0.0]},
+            headers={"x-endpoint-key": key_a},
+        )
+        assert r.status_code == 429, r.text
+        body = r.json()
+        assert body["error"]["code"] == "rate.limited"
+        assert body["error"]["details"]["retry_after_seconds"] >= 1
+
+        # Clearing the cap lets traffic through again.
+        r = await client.patch(
+            f"/api/v1/deployments/{deployment['id']}/rate-limit",
+            json={"rate_limit_per_minute": None},
+            headers=user["headers"],
+        )
+        assert r.status_code == 200
+        assert r.json()["rate_limit_per_minute"] is None
+        r = await client.post(
+            f"/api/v1/endpoints/{deployment['slug']}/predict",
+            json={"inputs": [0.0, 0.0]},
+            headers={"x-endpoint-key": key_a},
+        )
+        assert r.status_code == 200, r.text
+
+
+async def test_rate_limit_requires_editor_role(client: httpx.AsyncClient) -> None:
+    async with client:
+        owner = await make_user(client, "owner2")
+        viewer = await make_user(client, "viewer2")
+        pid = await make_project(client, owner)
+        from helpers import add_member
+
+        await add_member(client, pid, owner, viewer, "viewer")
+        version = await _registered_version(client, owner, pid)
+        deployment = (await client.post(
+            f"/api/v1/projects/{pid}/deployments",
+            json={"registry_version_id": version, "name": "rbac-api"},
+            headers=owner["headers"],
+        )).json()
+
+        r = await client.patch(
+            f"/api/v1/deployments/{deployment['id']}/rate-limit",
+            json={"rate_limit_per_minute": 10},
+            headers=viewer["headers"],
+        )
+        assert r.status_code == 403
 
 
 async def _registered_text_version(

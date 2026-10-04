@@ -22,8 +22,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.agent import llm_client
+from studio_api.agent.compaction import maybe_compact
 from studio_api.agent.context import build_context_block
-from studio_api.agent.prompts import SYSTEM_PROMPT
+from studio_api.agent.prompts import system_prompt_for
 from studio_api.agent.tools import anthropic_tool_defs, get_tool
 from studio_api.errors import ApiError
 from studio_api.events.service import publish
@@ -36,6 +37,7 @@ from studio_api.models import (
     PlanStep,
     Project,
     StepStatus,
+    User,
 )
 
 logger = logging.getLogger("studio.agent")
@@ -82,6 +84,16 @@ async def _loop(
     channel = conv_channel(conversation.id)
     project_id = conversation.project_id
     auto_approve = await _auto_approve_enabled(session, project_id)
+    # Read once per turn: a preference toggled mid-turn applies from the next turn.
+    user = await session.get(User, user_id)
+    system_prompt = system_prompt_for(bool(user and user.learning_mode_default))
+
+    # FR-2.8: checked once per external user turn, not per inner iteration —
+    # the threshold check reads the last assistant reply's own input_tokens,
+    # which only changes once a NEW assistant reply lands, so re-checking on
+    # every inner tool-call round trip within this same turn would just
+    # re-trigger against the same stale, already-large number.
+    await maybe_compact(session, conversation)
 
     for _ in range(MAX_ITERATIONS):
         request_messages = await _build_request_messages(session, conversation)
@@ -93,7 +105,7 @@ async def _loop(
             await publish(channel, "message.delta", {"message_id": str(_mid), "text": delta})
 
         turn = await llm_client.stream_agent_turn(
-            SYSTEM_PROMPT, anthropic_tool_defs(), request_messages, on_text=on_text
+            system_prompt, anthropic_tool_defs(), request_messages, on_text=on_text
         )
         assistant = Message(
             conversation_id=conversation.id,
@@ -151,16 +163,38 @@ async def _auto_approve_enabled(session: AsyncSession, project_id: uuid.UUID) ->
 async def _build_request_messages(
     session: AsyncSession, conversation: Conversation
 ) -> list[dict[str, Any]]:
-    rows = (
-        await session.scalars(
-            select(Message)
-            .where(Message.conversation_id == conversation.id)
-            .order_by(Message.created_at, Message.id)
-        )
-    ).all()
+    query = select(Message).where(Message.conversation_id == conversation.id)
+    if conversation.compacted_through_id is not None:
+        # uuid7 ids are monotonically time-ordered (studio_api.ids.uuid7),
+        # the same ordering already used as this query's own tiebreaker —
+        # so this correctly means "everything after the compaction cutoff".
+        query = query.where(Message.id > conversation.compacted_through_id)
+    rows = (await session.scalars(query.order_by(Message.created_at, Message.id))).all()
     messages: list[dict[str, Any]] = [
         {"role": m.role.value, "content": list(m.content)} for m in rows
     ]
+    if conversation.compacted_summary:
+        # FR-2.8: everything before the cutoff is represented by this one
+        # block instead of the original messages. select_cutoff_index
+        # guarantees the retained window starts with a "user"-role message
+        # — but that role covers both a genuine user turn AND a tool-result
+        # message (_store_tool_results), which under the API contract must
+        # keep its tool_result blocks first. Same has_tool_results check as
+        # the context_block injection below, so this never violates it.
+        summary_block = {
+            "type": "text",
+            "text": f"[Summary of earlier conversation]\n{conversation.compacted_summary}",
+        }
+        if messages:
+            first = messages[0]
+            has_tool_results = any(b.get("type") == "tool_result" for b in first["content"])
+            first["content"] = (
+                [*first["content"], summary_block]
+                if has_tool_results
+                else [summary_block, *first["content"]]
+            )
+        else:
+            messages.insert(0, {"role": "user", "content": [summary_block]})
     # Volatile project digest goes into the LAST user turn, after the cached
     # system/tools prefix (docs/06-ai-agent-spec.md §4). API contract: in a
     # tool-result message the tool_result blocks must come first — append the

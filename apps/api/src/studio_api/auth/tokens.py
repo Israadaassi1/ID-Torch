@@ -1,5 +1,6 @@
 """Access-token (JWT) minting and verification."""
 
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -7,6 +8,8 @@ import jwt
 
 from studio_api.errors import ApiError
 from studio_api.settings import get_settings
+
+OAUTH_STATE_TTL_SECONDS = 10 * 60
 
 
 def mint_access_token(user_id: uuid.UUID) -> tuple[str, int]:
@@ -41,3 +44,45 @@ def verify_access_token(token: str) -> uuid.UUID:
     if payload.get("typ") != "access":
         raise ApiError("auth.invalid_token", "Wrong token type.", status=401)
     return uuid.UUID(payload["sub"])
+
+
+def mint_oauth_state(provider: str, code_verifier: str) -> str:
+    """A signed, short-lived, stateless CSRF token for the OAuth redirect
+    round-trip (docs/08-security.md §3: 'state verified'). Carries the PKCE
+    code_verifier too, so nothing needs server-side storage (Redis, a DB
+    row) between the redirect to the provider and its callback — the state
+    value itself, once signed, is the only thing that has to survive the
+    round trip unmodified, and a JWT already does that."""
+    now = datetime.now(UTC)
+    payload = {
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(seconds=OAUTH_STATE_TTL_SECONDS)).timestamp()),
+        "typ": "oauth_state",
+        "provider": provider,
+        "verifier": code_verifier,
+        "nonce": secrets.token_urlsafe(8),  # avoids two states ever being byte-identical
+    }
+    settings = get_settings()
+    return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+
+
+def verify_oauth_state(provider: str, state: str) -> str:
+    """Returns the PKCE code_verifier, or raises ApiError on an invalid,
+    expired, or provider-mismatched state."""
+    settings = get_settings()
+    try:
+        payload = jwt.decode(
+            state,
+            settings.jwt_secret,
+            algorithms=[settings.jwt_algorithm],
+            options={"require": ["exp", "typ", "provider", "verifier"]},
+        )
+    except jwt.ExpiredSignatureError as exc:
+        raise ApiError("auth.oauth_state_expired", "OAuth sign-in took too long.", 401) from exc
+    except jwt.InvalidTokenError as exc:
+        raise ApiError("auth.oauth_state_invalid", "Invalid OAuth state.", 401) from exc
+    if payload.get("typ") != "oauth_state" or payload.get("provider") != provider:
+        raise ApiError("auth.oauth_state_invalid", "Invalid OAuth state.", 401)
+    verifier = payload["verifier"]
+    assert isinstance(verifier, str)
+    return verifier

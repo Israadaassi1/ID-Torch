@@ -42,11 +42,11 @@ const PLAN = {
   ],
 };
 
-function renderCard() {
+function renderCard(projectId?: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <PlanCard planId="plan1" onResolved={() => {}} />
+      <PlanCard planId="plan1" projectId={projectId} onResolved={() => {}} />
     </QueryClientProvider>,
   );
 }
@@ -154,5 +154,97 @@ describe("PlanCard step argument editing", () => {
     expect(await screen.findByRole("button", { name: /dismiss/i })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /edit args/i })).toBeNull();
+  });
+});
+
+describe("PlanCard result links", () => {
+  const done = {
+    ...PLAN,
+    status: "completed",
+    steps: [
+      {
+        ...step("s1", "Create model", true),
+        status: "succeeded",
+        result_summary: "created model CNN",
+        result_refs: { model_id: "m1", model_version_id: "mv1" },
+      },
+      {
+        ...step("s2", "Start training", true),
+        status: "succeeded",
+        result_refs: { run_id: "r1" },
+      },
+      { ...step("s3", "Deploy", true), status: "failed", result_refs: { deployment_id: "d1" } },
+    ],
+  };
+
+  it("links a succeeded step to the sections holding what it created", async () => {
+    get.mockResolvedValue({ data: done });
+    renderCard("p9");
+    await screen.findByText("created model CNN");
+    const model = screen.getByRole("link", { name: "Model" });
+    const run = screen.getByRole("link", { name: "Run" });
+    expect(model.getAttribute("href")).toBe("/p/p9/models?model=m1");
+    expect(run.getAttribute("href")).toBe("/p/p9/train?run=r1");
+    // The model and its version collapse into a single link.
+    expect(screen.getAllByRole("link", { name: "Model" })).toHaveLength(1);
+  });
+
+  it("explains why a step failed", async () => {
+    get.mockResolvedValue({
+      data: { ...done, steps: [{ ...step("s3", "Deploy", true), status: "failed", error: "no healthy run" }] },
+    });
+    renderCard("p9");
+    expect(await screen.findByText("no healthy run")).toBeTruthy();
+  });
+
+  it("shows no links for a step that did not succeed", async () => {
+    get.mockResolvedValue({ data: done });
+    renderCard("p9");
+    await screen.findByText("Deploy");
+    expect(screen.queryByRole("link", { name: "Endpoint" })).toBeNull();
+  });
+
+  it("shows no links without a project to link into", async () => {
+    get.mockResolvedValue({ data: done });
+    renderCard();
+    await screen.findByText("created model CNN");
+    expect(screen.queryAllByRole("link")).toHaveLength(0);
+  });
+});
+
+describe("PlanCard lifecycle callbacks", () => {
+  function renderWithCallbacks() {
+    const onResolved = vi.fn();
+    const onExecuted = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <PlanCard planId="plan1" onResolved={onResolved} onExecuted={onExecuted} />
+      </QueryClientProvider>,
+    );
+    return { onResolved, onExecuted };
+  }
+
+  it("keeps the card after approval so results stay visible", async () => {
+    get.mockResolvedValue({ data: PLAN });
+    const { onResolved, onExecuted } = renderWithCallbacks();
+    fireEvent.click(await screen.findByRole("button", { name: /approve/i }));
+    await waitFor(() => expect(onExecuted).toHaveBeenCalledTimes(1));
+    expect(onResolved).not.toHaveBeenCalled();
+  });
+
+  it("removes the card when the plan is rejected", async () => {
+    get.mockResolvedValue({ data: PLAN });
+    const { onResolved, onExecuted } = renderWithCallbacks();
+    fireEvent.click(await screen.findByRole("button", { name: /reject/i }));
+    await waitFor(() => expect(onResolved).toHaveBeenCalledTimes(1));
+    expect(onExecuted).not.toHaveBeenCalled();
+  });
+
+  it("removes the card when a finished plan is dismissed", async () => {
+    get.mockResolvedValue({ data: { ...PLAN, status: "completed" } });
+    const { onResolved } = renderWithCallbacks();
+    fireEvent.click(await screen.findByRole("button", { name: /dismiss/i }));
+    expect(onResolved).toHaveBeenCalledTimes(1);
   });
 });

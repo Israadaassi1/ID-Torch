@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, status
+from fastapi import APIRouter, Depends, Path, Query, status
 from pydantic import BaseModel, ConfigDict
 
 from studio_api.auth.deps import CurrentUser
@@ -34,6 +34,7 @@ class DocumentResponse(BaseModel):
     title: str
     content_md: str
     version: int
+    pinned_sections: list[str]
     created_at: datetime
 
 
@@ -61,6 +62,16 @@ async def list_documents(ctx: ProjectViewer) -> list[DocumentSummary]:
     return [DocumentSummary.model_validate(d) for d in docs]
 
 
+@router.get("/projects/{project_id}/documents/{kind}/history")
+async def list_document_history(
+    kind: DocKind,
+    ctx: ProjectViewer,
+    target_id: Annotated[uuid.UUID | None, Query()] = None,
+) -> list[DocumentSummary]:
+    docs = await service.document_history(ctx.session, ctx.project.id, kind, target_id)
+    return [DocumentSummary.model_validate(d) for d in docs]
+
+
 @router.get("/documents/{document_id}")
 async def get_document(
     document_id: uuid.UUID,
@@ -77,6 +88,40 @@ async def get_document(
     member = await session.get(ProjectMember, (document.project_id, user.id))
     if member is None:
         raise ApiError("resource.not_found", "Document not found.", 404)
+    return DocumentResponse.model_validate(document)
+
+
+class PinSectionRequest(BaseModel):
+    heading: str
+    pinned: bool = True
+
+
+@router.post("/documents/{document_id}/pin")
+async def pin_document_section(
+    document_id: uuid.UUID,
+    body: PinSectionRequest,
+    user: CurrentUser,
+    session: Annotated[object, Depends(get_session)],
+) -> DocumentResponse:
+    """R6.6: pin/unpin one H2 section so the next regeneration of this
+    (kind, target) can't overwrite it. Editor+, like every other document
+    mutation — a viewer can read but not change what survives regeneration."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from studio_api.errors import ApiError
+    from studio_api.models import ProjectMember, Role
+    from studio_api.models.project import ROLE_ORDER
+
+    assert isinstance(session, AsyncSession)
+    document = await service.get_document(session, document_id)
+    member = await session.get(ProjectMember, (document.project_id, user.id))
+    if member is None:
+        raise ApiError("resource.not_found", "Document not found.", 404)
+    if ROLE_ORDER[Role(member.role)] < ROLE_ORDER[Role.editor]:
+        raise ApiError(
+            "rbac.forbidden", "This action requires the 'editor' role or higher.", 403
+        )
+    document = await service.pin_section(session, document_id, body.heading, body.pinned)
     return DocumentResponse.model_validate(document)
 
 
@@ -99,6 +144,10 @@ class LayerExplainerResponse(BaseModel):
 async def get_layer_explainer(
     layer_type: Annotated[str, Path(pattern=r"^[A-Za-z0-9_]{1,40}$")],
     user: CurrentUser,
+    session: Annotated[object, Depends(get_session)],
 ) -> LayerExplainerResponse:
-    data = await explainers.get_explainer(layer_type)
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    assert isinstance(session, AsyncSession)
+    data = await explainers.get_explainer(session, layer_type)
     return LayerExplainerResponse(**data)

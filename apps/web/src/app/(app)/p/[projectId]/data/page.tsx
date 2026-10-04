@@ -6,10 +6,14 @@ import { useParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
+import { Discussion } from "@/components/discussion";
+import { datasetVersionMessage, LiveRegion } from "@/components/live-region";
 import { SplitsCard } from "@/components/splits-card";
+import { SummaryFacts } from "@/components/summary-facts";
 import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { API_URL, useAuth } from "@/lib/auth-store";
+import { columnStats, formatStat, type ColumnStats } from "@/lib/dataset-summary";
 import { uploadDatasetFile } from "@/lib/upload";
 import { studioSocket } from "@/lib/ws";
 
@@ -72,10 +76,13 @@ export default function DataStudioPage() {
           }}
         />
       </aside>
-      <main className="min-w-0 flex-1">
+      {/* A `div`, not `main`: the app shell (`layout.tsx`) already owns the
+          page's one `<main>` landmark. */}
+      <div className="min-w-0 flex-1">
         {activeDataset ? (
           <DatasetDetail
             key={activeDataset.id}
+            projectId={projectId}
             dataset={activeDataset}
             selectedVersion={selectedVersion}
             onSelectVersion={setSelectedVersion}
@@ -85,7 +92,7 @@ export default function DataStudioPage() {
             Create a dataset to get started — upload a CSV, an image archive, or text.
           </Card>
         )}
-      </main>
+      </div>
     </div>
   );
 }
@@ -164,10 +171,12 @@ function DatasetList({
 }
 
 function DatasetDetail({
+  projectId,
   dataset,
   selectedVersion,
   onSelectVersion,
 }: {
+  projectId: string;
   dataset: { id: string; name: string; modality: string | null };
   selectedVersion: string | null;
   onSelectVersion: (id: string) => void;
@@ -219,6 +228,8 @@ function DatasetDetail({
           No versions yet — upload a file to create v1.
         </Card>
       )}
+
+      <Discussion projectId={projectId} targetType="dataset" targetId={dataset.id} />
     </div>
   );
 }
@@ -228,14 +239,18 @@ function UploadButton({ datasetId }: { datasetId: string }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [progress, setProgress] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [announce, setAnnounce] = useState("");
 
   async function onFile(file: File) {
     setError(null);
     setProgress(0);
+    setAnnounce(`Uploading ${file.name}…`);
     try {
       await uploadDatasetFile(datasetId, file, setProgress);
+      setAnnounce("Upload complete. Analyzing the file…");
       void queryClient.invalidateQueries({ queryKey: ["versions", datasetId] });
     } catch (err) {
+      setAnnounce("");
       setError(err instanceof Error ? err.message : errorMessage(err));
     } finally {
       setProgress(null);
@@ -244,6 +259,7 @@ function UploadButton({ datasetId }: { datasetId: string }) {
 
   return (
     <div className="flex items-center gap-3">
+      <LiveRegion message={announce} />
       <ErrorText>{error}</ErrorText>
       {progress !== null ? (
         <div className="flex items-center gap-2">
@@ -305,6 +321,7 @@ function VersionDetail({
   if (version.status === "failed") {
     return (
       <Card className="border-danger/30 p-5">
+        <LiveRegion message={datasetVersionMessage(version.status)} />
         <p className="mb-1 text-sm font-medium text-danger">Ingest failed</p>
         <p className="font-mono text-xs text-fg-secondary">{version.error}</p>
       </Card>
@@ -313,6 +330,7 @@ function VersionDetail({
   if (version.status !== "ready") {
     return (
       <Card className="p-8 text-center">
+        <LiveRegion message={datasetVersionMessage(version.status)} />
         <span className="text-sm text-fg-secondary">
           Analyzing your data… charts and findings will appear here.
         </span>
@@ -328,6 +346,7 @@ function VersionDetail({
 
   return (
     <div className="flex flex-col gap-4">
+      <LiveRegion message={datasetVersionMessage(version.status)} />
       <div className="flex gap-4 text-sm text-fg-secondary">
         {version.num_samples !== null && (
           <span>
@@ -355,7 +374,9 @@ function VersionDetail({
         </Card>
       )}
 
-      <SchemaCard schema={version.schema_info} />
+      <SummaryFacts summary={analysis.data?.summary} />
+
+      <SchemaCard schema={version.schema_info} stats={columnStats(analysis.data?.summary)} />
 
       <SplitsCard
         key={version.id}
@@ -486,7 +507,13 @@ function Histogram({ counts, edges }: { counts: number[]; edges: number[] }) {
   );
 }
 
-function SchemaCard({ schema }: { schema: Record<string, unknown> | null }) {
+function SchemaCard({
+  schema,
+  stats = {},
+}: {
+  schema: Record<string, unknown> | null;
+  stats?: Record<string, ColumnStats>;
+}) {
   if (!schema) return null;
 
   if (schema.kind === "tabular" && Array.isArray(schema.columns)) {
@@ -496,6 +523,7 @@ function SchemaCard({ schema }: { schema: Record<string, unknown> | null }) {
       null_count: number;
       unique_count: number;
     }[];
+    const hasStats = Object.keys(stats).length > 0;
     return (
       <Card className="overflow-x-auto p-4">
         <h3 className="mb-3 text-sm font-medium text-fg-secondary">Columns</h3>
@@ -505,7 +533,15 @@ function SchemaCard({ schema }: { schema: Record<string, unknown> | null }) {
               <th className="pb-2 pr-4 font-medium">name</th>
               <th className="pb-2 pr-4 font-medium">dtype</th>
               <th className="pb-2 pr-4 font-medium">nulls</th>
-              <th className="pb-2 font-medium">unique</th>
+              <th className="pb-2 pr-4 font-medium">unique</th>
+              {hasStats && (
+                <>
+                  <th className="pb-2 pr-4 font-medium">mean</th>
+                  <th className="pb-2 pr-4 font-medium">std</th>
+                  <th className="pb-2 pr-4 font-medium">min</th>
+                  <th className="pb-2 font-medium">max</th>
+                </>
+              )}
             </tr>
           </thead>
           <tbody>
@@ -514,7 +550,15 @@ function SchemaCard({ schema }: { schema: Record<string, unknown> | null }) {
                 <td className="py-1.5 pr-4 font-mono text-xs text-fg">{c.name}</td>
                 <td className="py-1.5 pr-4 text-fg-secondary">{c.dtype}</td>
                 <td className="py-1.5 pr-4 text-fg-secondary">{c.null_count}</td>
-                <td className="py-1.5 text-fg-secondary">{c.unique_count}</td>
+                <td className="py-1.5 pr-4 text-fg-secondary">{c.unique_count}</td>
+                {hasStats && (
+                  <>
+                    <td className="py-1.5 pr-4 font-mono text-xs text-fg-secondary">{formatStat(stats[c.name]?.mean)}</td>
+                    <td className="py-1.5 pr-4 font-mono text-xs text-fg-secondary">{formatStat(stats[c.name]?.std)}</td>
+                    <td className="py-1.5 pr-4 font-mono text-xs text-fg-secondary">{formatStat(stats[c.name]?.min)}</td>
+                    <td className="py-1.5 font-mono text-xs text-fg-secondary">{formatStat(stats[c.name]?.max)}</td>
+                  </>
+                )}
               </tr>
             ))}
           </tbody>

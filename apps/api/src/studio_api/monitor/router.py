@@ -96,6 +96,23 @@ async def trigger_drift(
     return {"job_id": str(job.id)}
 
 
+@router.post(
+    "/deployments/{deployment_id}/serving-alert-check", status_code=status.HTTP_202_ACCEPTED
+)
+async def trigger_serving_alert_check(
+    deployment_id: uuid.UUID, user: CurrentUser, session: Session
+) -> dict[str, str]:
+    deployment = await _resolve_deployment(session, deployment_id, user.id, Role.editor)
+    job = await jobs_service.enqueue_job(
+        session,
+        "analysis.serving_alert_check",
+        {"deployment_id": str(deployment_id)},
+        project_id=deployment.project_id,
+        created_by=user.id,
+    )
+    return {"job_id": str(job.id)}
+
+
 @router.get("/deployments/{deployment_id}/drift-reports")
 async def list_drift_reports(
     deployment_id: uuid.UUID, user: CurrentUser, session: Session

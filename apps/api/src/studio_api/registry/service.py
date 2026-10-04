@@ -7,10 +7,13 @@ from datetime import UTC, datetime
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api.audit.service import audit
 from studio_api.errors import ApiError
 from studio_api.events.service import emit
 from studio_api.models import (
     ActorType,
+    Alert,
+    AlertSeverity,
     Artifact,
     ModelVersion,
     RegistryModel,
@@ -135,6 +138,11 @@ async def set_stage(
     version.stage = stage
     version.stage_changed_by = actor_id
     version.stage_changed_at = _now()
+    # R7.5: any stage change resolves a pending promotion request — either
+    # this *is* the approval (an admin promoting to production), or the
+    # version moved to some other stage and the request is now moot.
+    version.promotion_requested_by = None
+    version.promotion_requested_at = None
     session.add(version)
     await session.commit()
     await session.refresh(version)
@@ -150,6 +158,87 @@ async def set_stage(
         },
         actor_type=ActorType.user,
         actor_id=actor_id,
+    )
+    # NFR-4: every stage change is privileged (production promotion demotes
+    # the incumbent), so it belongs in the audit trail, not just the event feed.
+    await audit(
+        session,
+        "registry.stage_changed",
+        actor_id=actor_id,
+        target=f"registry_version:{version.id}",
+        payload={
+            "registry_model_id": str(registry_model.id),
+            "version": version.version,
+            "stage": stage.value,
+        },
+    )
+    return version
+
+
+async def request_promotion(
+    session: AsyncSession,
+    version: RegistryVersion,
+    registry_model: RegistryModel,
+    actor_id: uuid.UUID,
+) -> RegistryVersion:
+    """R7.5: an editor asks an admin to promote this version to production,
+    for a project with `require_prod_approval` set. Raises an Alert so it
+    surfaces on the Deploy page's existing alert badge — no separate
+    "pending requests" inbox needed for a first version of this flow."""
+    version.promotion_requested_by = actor_id
+    version.promotion_requested_at = _now()
+    session.add(version)
+    session.add(
+        Alert(
+            project_id=registry_model.project_id,
+            severity=AlertSeverity.info,
+            title=f"{registry_model.name} v{version.version}: promotion requested",
+            body_md=(
+                f"A promotion of **{registry_model.name} v{version.version}** to "
+                "production is waiting for an admin's review."
+            ),
+        )
+    )
+    await session.commit()
+    await session.refresh(version)
+    await emit(
+        session,
+        event="registry.promotion_requested",
+        project_id=registry_model.project_id,
+        payload={"registry_version_id": str(version.id), "version": version.version},
+        actor_type=ActorType.user,
+        actor_id=actor_id,
+    )
+    return version
+
+
+async def reject_promotion(
+    session: AsyncSession,
+    version: RegistryVersion,
+    registry_model: RegistryModel,
+    actor_id: uuid.UUID,
+) -> RegistryVersion:
+    if version.promotion_requested_by is None:
+        raise ApiError("resource.conflict", "No promotion request is pending.", 409)
+    version.promotion_requested_by = None
+    version.promotion_requested_at = None
+    session.add(version)
+    await session.commit()
+    await session.refresh(version)
+    await emit(
+        session,
+        event="registry.promotion_rejected",
+        project_id=registry_model.project_id,
+        payload={"registry_version_id": str(version.id), "version": version.version},
+        actor_type=ActorType.user,
+        actor_id=actor_id,
+    )
+    await audit(
+        session,
+        "registry.promotion_rejected",
+        actor_id=actor_id,
+        target=f"registry_version:{version.id}",
+        payload={"registry_model_id": str(registry_model.id), "version": version.version},
     )
     return version
 

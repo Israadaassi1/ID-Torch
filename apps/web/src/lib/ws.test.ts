@@ -139,4 +139,37 @@ describe("StudioSocket", () => {
     await vi.advanceTimersByTimeAsync(12_000);
     expect(ops(ws)).toContain("ping");
   });
+
+  it("reports a section change immediately, and carries it on later heartbeats (FR-16.6)", async () => {
+    vi.useFakeTimers();
+    const socket = new StudioSocket();
+    socket.subscribe("project:a", () => {});
+    await vi.advanceTimersByTimeAsync(0);
+    const ws = FakeWebSocket.instances[0];
+
+    socket.setSection("Models");
+    expect(ws.frames).toContainEqual({ op: "ping", section: "Models" });
+
+    await vi.advanceTimersByTimeAsync(12_000);
+    const pings = ws.frames.filter((f) => f.op === "ping");
+    expect(pings[pings.length - 1]).toEqual({ op: "ping", section: "Models" });
+  });
+
+  it("does not resend a section that hasn't changed", async () => {
+    vi.useFakeTimers();
+    const socket = new StudioSocket();
+    socket.subscribe("project:a", () => {});
+    await vi.advanceTimersByTimeAsync(0);
+    const ws = FakeWebSocket.instances[0];
+
+    socket.setSection("Models");
+    const sentAfterFirst = ws.sent.length;
+    socket.setSection("Models"); // same value again
+    expect(ws.sent.length).toBe(sentAfterFirst);
+  });
+
+  it("setSection before any connection exists does not throw", () => {
+    const socket = new StudioSocket();
+    expect(() => socket.setSection("Data")).not.toThrow();
+  });
 });

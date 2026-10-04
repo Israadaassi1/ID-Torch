@@ -28,6 +28,9 @@ type AuthState = {
   expiresAt: number | null;
   login: (email: string, password: string) => Promise<void>;
   register: (email: string, password: string, name: string) => Promise<void>;
+  /** Starts a session from a token pair obtained outside the normal login
+   * form — the OAuth callback page's only entry point into the store. */
+  loginWithTokens: (tokens: TokenPair) => Promise<void>;
   logout: () => void;
   /** Replace the cached profile, e.g. after PATCH /me. */
   setUser: (user: User) => void;
@@ -66,6 +69,10 @@ export const useAuth = create<AuthState>()(
           email,
           password,
         });
+        await get().loginWithTokens(tokens);
+      },
+
+      async loginWithTokens(tokens) {
         set({
           accessToken: tokens.access_token,
           refreshToken: tokens.refresh_token,

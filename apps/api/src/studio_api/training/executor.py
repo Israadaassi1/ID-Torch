@@ -42,8 +42,10 @@ from studio_api.models import (
     RunMetric,
     RunStatus,
 )
+from studio_api.sandbox_env import child_env
 from studio_api.settings import get_settings
 from studio_api.storage import service as storage
+from studio_api.training.environment import collect_environment
 from studio_api.training.train_script import TRAIN_IMAGE, TRAIN_TABULAR, TRAIN_TEXT
 
 POLL_SECONDS = 0.5
@@ -118,6 +120,15 @@ async def execute_training(ctx: JobContext) -> None:
             config["start_epoch"] = start_epoch
 
         await _set_status(sessions, ctx, run_id, RunStatus.starting)
+        # R2.4: the trainer subprocess inherits this same interpreter (see
+        # _run_and_stream), so this is exactly what it will run under —
+        # skipped on resume, since the environment was already recorded then.
+        if start_epoch is None:
+            async with sessions() as session:
+                await session.execute(
+                    update(Run).where(Run.id == run_id).values(environment=collect_environment())
+                )
+                await session.commit()
 
         with tempfile.TemporaryDirectory() as workspace_str:
             workspace = Path(workspace_str)
@@ -141,7 +152,8 @@ async def execute_training(ctx: JobContext) -> None:
                 )
                 if is_text:
                     await storage.download_to(
-                        "runs", _checkpoint_key(run_id, "vocab.json"),
+                        "runs",
+                        _checkpoint_key(run_id, "vocab.json"),
                         str(workspace / "resume_vocab.json"),
                     )
 
@@ -187,9 +199,7 @@ async def _fetch_dataset_text(version: DatasetVersion, dest: Path) -> None:
     keys = await storage.list_keys("datasets", version.storage_prefix)
     jsonl_keys = [k for k in keys if k.endswith((".jsonl", ".json"))]
     if not jsonl_keys:
-        raise ValueError(
-            "dataset version has no JSONL file (v1 trains {\"text\", \"label\"} records)"
-        )
+        raise ValueError('dataset version has no JSONL file (v1 trains {"text", "label"} records)')
     await storage.download_to("datasets", jsonl_keys[0], str(dest))
 
 
@@ -247,17 +257,16 @@ async def _run_and_stream(
         cwd=str(workspace),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env={"STUDIO_METRICS_FILE": str(metrics_path), "PYTHONUNBUFFERED": "1",
-             **_inherited_env()},
+        env=child_env({"STUDIO_METRICS_FILE": str(metrics_path), "PYTHONUNBUFFERED": "1"}),
     )
     await _set_status(sessions, ctx, run_id, RunStatus.running)
 
     # A resumed run appends to the same run_logs (run_id, seq) space rather
     # than restarting it, so continue the sequence from where it left off.
     async with sessions() as session:
-        log_seq = await session.scalar(
-            select(func.max(RunLog.seq)).where(RunLog.run_id == run_id)
-        ) or 0
+        log_seq = (
+            await session.scalar(select(func.max(RunLog.seq)).where(RunLog.run_id == run_id)) or 0
+        )
     metrics_offset = 0
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
@@ -282,9 +291,7 @@ async def _run_and_stream(
 
     cancelled = False
     while True:
-        metrics_offset = await _ingest_metrics(
-            sessions, ctx, run_id, metrics_path, metrics_offset
-        )
+        metrics_offset = await _ingest_metrics(sessions, ctx, run_id, metrics_path, metrics_offset)
         if process.returncode is not None:
             break
         if await ctx.is_cancelled():
@@ -315,19 +322,6 @@ async def _run_and_stream(
             )
             await session.commit()
     return process.returncode or 0
-
-
-def _inherited_env() -> dict[str, str]:
-    import os
-
-    # The trainer needs the interpreter environment (torch import) but no
-    # credentials: strip anything that looks like a secret.
-    blocked = ("KEY", "SECRET", "TOKEN", "PASSWORD")
-    return {
-        k: v
-        for k, v in os.environ.items()
-        if not any(b in k.upper() for b in blocked)
-    }
 
 
 async def _ingest_metrics(

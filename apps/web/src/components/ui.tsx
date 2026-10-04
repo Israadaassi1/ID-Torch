@@ -77,7 +77,14 @@ export function Badge({
   );
 }
 
+/** `role="alert"` (NFR-5) makes every form error in the app announce itself the
+ * moment it appears — implies `aria-live="assertive"` and `aria-atomic`, so no
+ * caller needs its own live region for validation/mutation errors. */
 export function ErrorText({ children }: { children: React.ReactNode }) {
   if (!children) return null;
-  return <p className="text-sm text-danger">{children}</p>;
+  return (
+    <p role="alert" className="text-sm text-danger">
+      {children}
+    </p>
+  );
 }

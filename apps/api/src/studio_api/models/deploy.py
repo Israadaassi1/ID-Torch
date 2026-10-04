@@ -2,7 +2,7 @@ import enum
 import uuid
 from typing import Any
 
-from sqlalchemy import DateTime, Enum, ForeignKey, String, UniqueConstraint
+from sqlalchemy import DateTime, Enum, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -72,6 +72,13 @@ class Deployment(TimestampMixin, Base):
     # Blue/green: the build currently receiving traffic, and the prior one.
     active_build_id: Mapped[uuid.UUID | None] = mapped_column()
     previous_build_id: Mapped[uuid.UUID | None] = mapped_column()
+    # R3.5: a cap on this endpoint's own serving traffic, independent of the
+    # platform-wide rate limiter (ratelimit/middleware.py), which buckets by
+    # caller identity (IP/user) rather than by deployment — so without this,
+    # nothing bounds the *total* load one deployment's backing resources
+    # take regardless of how many distinct callers or keys hit it. None
+    # means no deployment-specific cap (platform defaults still apply).
+    rate_limit_per_minute: Mapped[int | None] = mapped_column(Integer)
 
 
 class DeploymentBuild(TimestampMixin, Base):

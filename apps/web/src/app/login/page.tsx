@@ -6,7 +6,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
 
 import { Button, Card, ErrorText, Input } from "@/components/ui";
-import { useAuth } from "@/lib/auth-store";
+import { API_URL, useAuth } from "@/lib/auth-store";
 import { safeNextPath } from "@/lib/team";
 
 export default function LoginPage() {
@@ -23,7 +23,9 @@ function LoginForm() {
   const search = useSearchParams();
   const next = safeNextPath(search.get("next"));
   const login = useAuth((s) => s.login);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(
+    search.get("error") === "oauth_failed" ? "GitHub sign-in failed. Please try again." : null,
+  );
   const [busy, setBusy] = useState(false);
 
   async function onSubmit(e: React.FormEvent<HTMLFormElement>) {
@@ -69,6 +71,17 @@ function LoginForm() {
               {busy ? "Signing in…" : "Sign in"}
             </Button>
           </form>
+          <div className="my-4 flex items-center gap-2 text-xs text-fg-muted">
+            <span className="h-px flex-1 bg-white/10" />
+            or
+            <span className="h-px flex-1 bg-white/10" />
+          </div>
+          <a
+            href={`${API_URL}/api/v1/auth/oauth/github/login`}
+            className="flex items-center justify-center gap-2 rounded-lg border border-white/10 bg-elevated px-4 py-2.5 text-sm text-fg hover:bg-white/5"
+          >
+            Continue with GitHub
+          </a>
         </Card>
         <p className="mt-4 text-center text-sm text-fg-secondary">
           No account?{" "}

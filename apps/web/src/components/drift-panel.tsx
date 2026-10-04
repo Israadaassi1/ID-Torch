@@ -163,10 +163,19 @@ function ReportView({ report, expanded = false }: { report: Report; expanded?: b
               <span className="w-12 shrink-0 text-right font-mono text-[11px] text-fg-muted">
                 {f.psi.toFixed(3)}
               </span>
+              {f.ksSignificant && (
+                <span
+                  title="Also flagged by an independent two-sample KS test (p < 0.05)"
+                  className="shrink-0 rounded bg-warning/20 px-1 text-[10px] font-medium text-warning"
+                >
+                  KS
+                </span>
+              )}
             </div>
           ))}
           <p className="text-[10px] text-fg-muted">
-            Markers: {PSI_WARNING} warning · {PSI_CRITICAL} critical
+            Markers: {PSI_WARNING} warning · {PSI_CRITICAL} critical · KS = also significant by a
+            Kolmogorov-Smirnov test
           </p>
         </div>
       )}

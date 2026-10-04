@@ -134,6 +134,100 @@ async def test_list_studies_scoped_to_project(client: httpx.AsyncClient) -> None
         assert r.status_code == 404
 
 
+async def test_promote_launches_a_real_run_with_transferable_params(
+    client: httpx.AsyncClient,
+) -> None:
+    async with client:
+        user = await make_user(client, "promoter")
+        pid = await make_project(client, user)
+        dsv = await _dataset(client, user, pid)
+
+        r = await client.post(
+            f"/api/v1/projects/{pid}/hpo-studies",
+            json={"name": "sweep", "dataset_version_id": dsv, "max_trials": 3},
+            headers=user["headers"],
+        )
+        study = r.json()
+        assert study["status"] == "completed"
+
+        # A real model matching the dataset's 2 features — HPO itself only
+        # ever tuned its own fixed stand-in MLP, never this one.
+        r = await client.post(
+            f"/api/v1/projects/{pid}/models",
+            json={
+                "name": "mlp", "task": "tabular_classification", "template": "tabular_mlp",
+                "template_params": {"num_features": 2, "num_outputs": 2},
+            },
+            headers=user["headers"],
+        )
+        model_version_id = r.json()["id"]
+
+        r = await client.post(
+            f"/api/v1/hpo-studies/{study['id']}/promote",
+            json={"model_version_id": model_version_id},
+            headers=user["headers"],
+        )
+        assert r.status_code == 201, r.text
+        run = r.json()
+        assert run["model_version_id"] == model_version_id
+        assert run["dataset_version_id"] == dsv
+        # lr transferred from the study's best trial; hidden_dim never could.
+        assert run["config"]["lr"] == study["best_params"]["lr"]
+        assert "hidden_dim" not in run["config"]
+        assert run["config"]["label_column"] == "label"
+
+
+async def test_promote_requires_a_completed_study_with_a_best_config(
+    client: httpx.AsyncClient,
+) -> None:
+    async with client:
+        user = await make_user(client, "impatient")
+        pid = await make_project(client, user)
+        dsv = await _dataset(client, user, pid)
+
+        r = await client.post(
+            f"/api/v1/projects/{pid}/hpo-studies",
+            json={"name": "s", "dataset_version_id": dsv, "max_trials": 2},
+            headers=user["headers"],
+        )
+        study_id = r.json()["id"]
+
+        r = await client.post(
+            f"/api/v1/projects/{pid}/models",
+            json={
+                "name": "mlp", "task": "tabular_classification", "template": "tabular_mlp",
+                "template_params": {"num_features": 2, "num_outputs": 2},
+            },
+            headers=user["headers"],
+        )
+        model_version_id = r.json()["id"]
+
+        # Force the study back to a non-terminal state to exercise the gate.
+        import uuid as uuid_mod
+
+        from sqlalchemy import update
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+
+        from studio_api.db import get_engine
+        from studio_api.models import HpoStudy, StudyStatus
+
+        maker = async_sessionmaker(get_engine(), expire_on_commit=False)
+        async with maker() as session:
+            await session.execute(
+                update(HpoStudy)
+                .where(HpoStudy.id == uuid_mod.UUID(study_id))
+                .values(status=StudyStatus.running, best_params=None)
+            )
+            await session.commit()
+
+        r = await client.post(
+            f"/api/v1/hpo-studies/{study_id}/promote",
+            json={"model_version_id": model_version_id},
+            headers=user["headers"],
+        )
+        assert r.status_code == 409
+
+
 async def test_hpo_requires_ready_dataset(client: httpx.AsyncClient) -> None:
     import uuid
 

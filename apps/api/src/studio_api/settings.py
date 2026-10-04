@@ -44,6 +44,29 @@ class Settings(BaseSettings):
     # AI provider (unused until Phase 2; kept here so the seam exists from day one)
     anthropic_api_key: str = ""
 
+    # Email (FR-16.1, FR-14.4). An empty smtp_host means "not configured" —
+    # same degrade-mode philosophy as anthropic_api_key: the platform stays
+    # useful (invitations still work via the copyable link) without it.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = "noreply@studio.local"
+    smtp_use_tls: bool = True
+    # The browser-facing origin for links embedded in outbound email (an
+    # invite link) — the API itself has no notion of this otherwise, since
+    # normally the web client builds these from window.location.origin.
+    web_base_url: str = "http://localhost:3000"
+
+    # OAuth (FR-1.1, docs/08-security.md §3). An empty github_client_id means
+    # "not configured" — same degrade-mode philosophy as the other optional
+    # integrations above: email/password auth keeps working without it.
+    github_client_id: str = ""
+    github_client_secret: str = ""
+    # The API's own public origin, for the redirect_uri GitHub calls back —
+    # distinct from web_base_url, which is where the *browser* ends up after.
+    api_base_url: str = "http://localhost:8000"
+
     @field_validator("jwt_secret")
     @classmethod
     def _jwt_secret_min_length(cls, v: str) -> str:

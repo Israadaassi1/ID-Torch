@@ -11,6 +11,7 @@ Contract with the executor:
 
 TRAIN_TABULAR = r'''
 import json
+import math
 import os
 import random
 import sys
@@ -77,31 +78,83 @@ def main():
     module_name, class_name = CONFIG["entrypoint"].split(":")
     module = __import__(module_name.removesuffix(".py"))
     model = getattr(module, class_name)()
+    # R2.3: GPU when available, AMP only follows it — autocast/GradScaler on
+    # CPU would have no benefit and GradScaler(enabled=False) is a documented
+    # no-op, so this is one code path for both, not a branch to duplicate.
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = device.type == "cuda"
+    model = model.to(device)
     if os.path.exists("resume.pt"):
         model.load_state_dict(torch.load("resume.pt", map_location="cpu"))
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    early_stop_patience = CONFIG.get("early_stop_patience")
+    early_stop_patience = int(early_stop_patience) if early_stop_patience else None
 
     start_epoch = int(CONFIG.get("start_epoch", 0))
     best = None
+    first_train_loss = None
+    stalled_grad_epochs = 0
+    epochs_without_improvement = 0
     os.makedirs("outputs", exist_ok=True)
     for epoch in range(start_epoch + 1, epochs + 1):
         started = time.time()
         model.train()
         total, count = 0.0, 0
+        grad_norm_total, grad_norm_batches = 0.0, 0
         for xb, yb in train_loader:
+            xb, yb = xb.to(device), yb.to(device)
             optimizer.zero_grad()
-            loss = criterion(model(xb), yb)
-            loss.backward()
-            optimizer.step()
+            with torch.autocast(device_type=device.type, enabled=use_amp):
+                loss = criterion(model(xb), yb)
+            scaler.scale(loss).backward()
+            # Unscale before measuring/clipping: under AMP the accumulated
+            # gradients are scaled by GradScaler's loss-scale factor, and
+            # measuring them un-unscaled would make grad_norm (and R2.2's
+            # divergence thresholds against it) meaningless.
+            scaler.unscale_(optimizer)
+            grad_norm_total += float(
+                torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
+            )
+            grad_norm_batches += 1
+            scaler.step(optimizer)
+            scaler.update()
             total += float(loss) * len(xb)
             count += len(xb)
         train_loss = total / max(count, 1)
+        avg_grad_norm = grad_norm_total / max(grad_norm_batches, 1)
         emit(epoch, "train", "loss", train_loss)
+        emit(epoch, "sys", "grad_norm", avg_grad_norm)
+        emit(epoch, "sys", "lr", optimizer.param_groups[0]["lr"])
+
+        # Divergence detection (FR-7.4): fail with a message the debugger's
+        # rule-based classifier (training/debugger.py's _RULES) already
+        # recognizes, so a diverged run gets the same diagnosis and
+        # applyable-fix pipeline as any other training crash.
+        if math.isnan(train_loss) or math.isinf(train_loss):
+            raise SystemExit(f"training diverged: loss is nan/inf at epoch {epoch}")
+        if first_train_loss is None:
+            first_train_loss = train_loss
+        elif first_train_loss > 0 and train_loss > first_train_loss * 10:
+            raise SystemExit(
+                f"training diverged: loss exploded to {train_loss:.4f}, more than "
+                f"10x the initial loss {first_train_loss:.4f} (epoch {epoch})"
+            )
+        if avg_grad_norm < 1e-7:
+            stalled_grad_epochs += 1
+            if stalled_grad_epochs >= 3:
+                raise SystemExit(
+                    f"training stalled: grad_norm=0.0000 for {stalled_grad_epochs} "
+                    f"consecutive epochs (epoch {epoch})"
+                )
+        else:
+            stalled_grad_epochs = 0
 
         model.eval()
         vtotal, vcount, correct = 0.0, 0, 0
         with torch.no_grad():
             for xb, yb in val_loader:
+                xb, yb = xb.to(device), yb.to(device)
                 out = model(xb)
                 vtotal += float(criterion(out, yb)) * len(xb)
                 vcount += len(xb)
@@ -119,10 +172,19 @@ def main():
             best = {"score": score, "name": f"val_{headline[0]}",
                     "value": float(headline[1]), "step": epoch}
             torch.save(model.state_dict(), "outputs/best.pt")
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
         torch.save(model.state_dict(), "outputs/last.pt")
+        emit(epoch, "sys", "epochs_without_improvement", epochs_without_improvement)
         print(f"epoch {epoch}/{epochs} train_loss={train_loss:.4f} "
               f"val_loss={val_loss:.4f} val_{headline[0]}={headline[1]:.4f}",
               flush=True)
+
+        if early_stop_patience is not None and epochs_without_improvement >= early_stop_patience:
+            print(f"early stopping: no improvement for {epochs_without_improvement} "
+                  f"epochs (patience={early_stop_patience})", flush=True)
+            break
 
     with open("outputs/summary.json", "w") as fh:
         payload = {"best": {k: best[k] for k in ("name", "value", "step", "score")}} \
@@ -142,6 +204,7 @@ if __name__ == "__main__":
 # as TRAIN_TABULAR (including resume.pt / start_epoch).
 TRAIN_IMAGE = r'''
 import json
+import math
 import os
 import random
 import sys
@@ -227,32 +290,77 @@ def main():
     module_name, class_name = CONFIG["entrypoint"].split(":")
     module = __import__(module_name.removesuffix(".py"))
     model = getattr(module, class_name)()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = device.type == "cuda"
+    model = model.to(device)
     if os.path.exists("resume.pt"):
         model.load_state_dict(torch.load("resume.pt", map_location="cpu"))
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     criterion = nn.CrossEntropyLoss()
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    early_stop_patience = CONFIG.get("early_stop_patience")
+    early_stop_patience = int(early_stop_patience) if early_stop_patience else None
 
     start_epoch = int(CONFIG.get("start_epoch", 0))
     best = None
+    first_train_loss = None
+    stalled_grad_epochs = 0
+    epochs_without_improvement = 0
     os.makedirs("outputs", exist_ok=True)
     for epoch in range(start_epoch + 1, epochs + 1):
         started = time.time()
         model.train()
         total, count = 0.0, 0
+        grad_norm_total, grad_norm_batches = 0.0, 0
         for xb, yb in train_loader:
+            xb, yb = xb.to(device), yb.to(device)
             optimizer.zero_grad()
-            loss = criterion(model(xb), yb)
-            loss.backward()
-            optimizer.step()
+            with torch.autocast(device_type=device.type, enabled=use_amp):
+                loss = criterion(model(xb), yb)
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            grad_norm_total += float(
+                torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
+            )
+            grad_norm_batches += 1
+            scaler.step(optimizer)
+            scaler.update()
             total += float(loss) * len(xb)
             count += len(xb)
         train_loss = total / max(count, 1)
+        avg_grad_norm = grad_norm_total / max(grad_norm_batches, 1)
         emit(epoch, "train", "loss", train_loss)
+        emit(epoch, "sys", "grad_norm", avg_grad_norm)
+        emit(epoch, "sys", "lr", optimizer.param_groups[0]["lr"])
+
+        # Divergence detection (FR-7.4): fail with a message the debugger's
+        # rule-based classifier (training/debugger.py's _RULES) already
+        # recognizes, so a diverged run gets the same diagnosis and
+        # applyable-fix pipeline as any other training crash.
+        if math.isnan(train_loss) or math.isinf(train_loss):
+            raise SystemExit(f"training diverged: loss is nan/inf at epoch {epoch}")
+        if first_train_loss is None:
+            first_train_loss = train_loss
+        elif first_train_loss > 0 and train_loss > first_train_loss * 10:
+            raise SystemExit(
+                f"training diverged: loss exploded to {train_loss:.4f}, more than "
+                f"10x the initial loss {first_train_loss:.4f} (epoch {epoch})"
+            )
+        if avg_grad_norm < 1e-7:
+            stalled_grad_epochs += 1
+            if stalled_grad_epochs >= 3:
+                raise SystemExit(
+                    f"training stalled: grad_norm=0.0000 for {stalled_grad_epochs} "
+                    f"consecutive epochs (epoch {epoch})"
+                )
+        else:
+            stalled_grad_epochs = 0
 
         model.eval()
         vtotal, vcount, correct = 0.0, 0, 0
         with torch.no_grad():
             for xb, yb in val_loader:
+                xb, yb = xb.to(device), yb.to(device)
                 out = model(xb)
                 vtotal += float(criterion(out, yb)) * len(xb)
                 vcount += len(xb)
@@ -268,9 +376,18 @@ def main():
             best = {"score": score, "name": "val_accuracy", "value": float(val_accuracy),
                     "step": epoch}
             torch.save(model.state_dict(), "outputs/best.pt")
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
         torch.save(model.state_dict(), "outputs/last.pt")
+        emit(epoch, "sys", "epochs_without_improvement", epochs_without_improvement)
         print(f"epoch {epoch}/{epochs} train_loss={train_loss:.4f} "
               f"val_loss={val_loss:.4f} val_accuracy={val_accuracy:.4f}", flush=True)
+
+        if early_stop_patience is not None and epochs_without_improvement >= early_stop_patience:
+            print(f"early stopping: no improvement for {epochs_without_improvement} "
+                  f"epochs (patience={early_stop_patience})", flush=True)
+            break
 
     with open("outputs/summary.json", "w") as fh:
         payload = {"best": {k: best[k] for k in ("name", "value", "step", "score")}} \
@@ -291,6 +408,7 @@ if __name__ == "__main__":
 # unlike tabular/image, text can't be re-encoded consistently without it.
 TRAIN_TEXT = r'''
 import json
+import math
 import os
 import random
 import re
@@ -391,13 +509,22 @@ def main():
     module_name, class_name = CONFIG["entrypoint"].split(":")
     module = __import__(module_name.removesuffix(".py"))
     model = getattr(module, class_name)()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = device.type == "cuda"
+    model = model.to(device)
     if os.path.exists("resume.pt"):
         model.load_state_dict(torch.load("resume.pt", map_location="cpu"))
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     criterion = nn.CrossEntropyLoss()
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    early_stop_patience = CONFIG.get("early_stop_patience")
+    early_stop_patience = int(early_stop_patience) if early_stop_patience else None
 
     start_epoch = int(CONFIG.get("start_epoch", 0))
     best = None
+    first_train_loss = None
+    stalled_grad_epochs = 0
+    epochs_without_improvement = 0
     os.makedirs("outputs", exist_ok=True)
     with open("outputs/vocab.json", "w") as fh:
         json.dump({"vocab": vocab, "classes": classes, "seq_len": seq_len}, fh)
@@ -406,20 +533,56 @@ def main():
         started = time.time()
         model.train()
         total, count = 0.0, 0
+        grad_norm_total, grad_norm_batches = 0.0, 0
         for xb, yb in train_loader:
+            xb, yb = xb.to(device), yb.to(device)
             optimizer.zero_grad()
-            loss = criterion(model(xb), yb)
-            loss.backward()
-            optimizer.step()
+            with torch.autocast(device_type=device.type, enabled=use_amp):
+                loss = criterion(model(xb), yb)
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            grad_norm_total += float(
+                torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
+            )
+            grad_norm_batches += 1
+            scaler.step(optimizer)
+            scaler.update()
             total += float(loss) * len(xb)
             count += len(xb)
         train_loss = total / max(count, 1)
+        avg_grad_norm = grad_norm_total / max(grad_norm_batches, 1)
         emit(epoch, "train", "loss", train_loss)
+        emit(epoch, "sys", "grad_norm", avg_grad_norm)
+        emit(epoch, "sys", "lr", optimizer.param_groups[0]["lr"])
+
+        # Divergence detection (FR-7.4): fail with a message the debugger's
+        # rule-based classifier (training/debugger.py's _RULES) already
+        # recognizes, so a diverged run gets the same diagnosis and
+        # applyable-fix pipeline as any other training crash.
+        if math.isnan(train_loss) or math.isinf(train_loss):
+            raise SystemExit(f"training diverged: loss is nan/inf at epoch {epoch}")
+        if first_train_loss is None:
+            first_train_loss = train_loss
+        elif first_train_loss > 0 and train_loss > first_train_loss * 10:
+            raise SystemExit(
+                f"training diverged: loss exploded to {train_loss:.4f}, more than "
+                f"10x the initial loss {first_train_loss:.4f} (epoch {epoch})"
+            )
+        if avg_grad_norm < 1e-7:
+            stalled_grad_epochs += 1
+            if stalled_grad_epochs >= 3:
+                raise SystemExit(
+                    f"training stalled: grad_norm=0.0000 for {stalled_grad_epochs} "
+                    f"consecutive epochs (epoch {epoch})"
+                )
+        else:
+            stalled_grad_epochs = 0
 
         model.eval()
         vtotal, vcount, correct = 0.0, 0, 0
         with torch.no_grad():
             for xb, yb in val_loader:
+                xb, yb = xb.to(device), yb.to(device)
                 out = model(xb)
                 vtotal += float(criterion(out, yb)) * len(xb)
                 vcount += len(xb)
@@ -435,9 +598,18 @@ def main():
             best = {"score": score, "name": "val_accuracy", "value": float(val_accuracy),
                     "step": epoch}
             torch.save(model.state_dict(), "outputs/best.pt")
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
         torch.save(model.state_dict(), "outputs/last.pt")
+        emit(epoch, "sys", "epochs_without_improvement", epochs_without_improvement)
         print(f"epoch {epoch}/{epochs} train_loss={train_loss:.4f} "
               f"val_loss={val_loss:.4f} val_accuracy={val_accuracy:.4f}", flush=True)
+
+        if early_stop_patience is not None and epochs_without_improvement >= early_stop_patience:
+            print(f"early stopping: no improvement for {epochs_without_improvement} "
+                  f"epochs (patience={early_stop_patience})", flush=True)
+            break
 
     with open("outputs/summary.json", "w") as fh:
         payload = {"best": {k: best[k] for k in ("name", "value", "step", "score")}} \

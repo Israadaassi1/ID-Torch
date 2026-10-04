@@ -3,13 +3,21 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 
 import { AgentPanel } from "@/components/agent-panel";
+import { CommandPalette } from "@/components/command-palette";
 import { PresenceDots } from "@/components/presence";
+import { Tour } from "@/components/tour";
 import { api } from "@/lib/api/client";
+import { useAgentInbox } from "@/lib/agent-inbox";
+import { summarizeAlerts } from "@/lib/alerts";
 import { useAuth } from "@/lib/auth-store";
+import { PROJECT_SECTIONS, projectIdFromPath, sectionFromPath, sectionHref } from "@/lib/nav";
+import { isPaletteShortcut } from "@/lib/palette";
 import { loginHref } from "@/lib/team";
+import { hasSeenTour, markTourSeen } from "@/lib/tour";
+import { studioSocket } from "@/lib/ws";
 
 /** Project-scoped items activate once the user is inside a project. */
 type RailHref = (projectId: string) => string;
@@ -17,17 +25,18 @@ type RailHref = (projectId: string) => string;
 const RAIL: readonly {
   label: string;
   icon: string;
-  href: RailHref | null;
+  href: RailHref;
   global: boolean;
+  segment: string;
 }[] = [
-  { label: "Home", icon: "◇", href: () => "/", global: true },
-  { label: "Data", icon: "▤", href: (pid: string) => `/p/${pid}/data`, global: false },
-  { label: "Models", icon: "◈", href: (pid: string) => `/p/${pid}/models`, global: false },
-  { label: "Train", icon: "▲", href: (pid: string) => `/p/${pid}/train`, global: false },
-  { label: "Runs", icon: "≣", href: (pid: string) => `/p/${pid}/experiments`, global: false },
-  { label: "Tune", icon: "⚙", href: (pid: string) => `/p/${pid}/tune`, global: false },
-  { label: "Deploy", icon: "↗", href: (pid: string) => `/p/${pid}/deploy`, global: false },
-  { label: "Docs", icon: "❒", href: (pid: string) => `/p/${pid}/docs`, global: false },
+  { label: "Home", icon: "◇", href: () => "/", global: true, segment: "" },
+  ...PROJECT_SECTIONS.map((section) => ({
+    segment: section.segment,
+    label: section.label,
+    icon: section.icon,
+    href: (pid: string) => sectionHref(pid, section.segment),
+    global: false,
+  })),
 ];
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
@@ -45,11 +54,41 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     },
     onSuccess: setUser,
   });
-  const [agentOpen, setAgentOpen] = useState(true);
+  const agentOpen = useAgentInbox((s) => s.panelOpen);
+  const togglePanel = useAgentInbox((s) => s.togglePanel);
+  const [palette, setPalette] = useState<"all" | "projects" | null>(null);
+  const [showTour, setShowTour] = useState(false);
   // An explicit sign-out goes to plain /login, not /login?next=<current page>.
   const signedOut = useRef(false);
+  const mainRef = useRef<HTMLElement>(null);
   // The AI panel is project-scoped — omnipresent inside a project.
-  const projectId = pathname.match(/^\/p\/([^/]+)/)?.[1] ?? null;
+  const projectId = projectIdFromPath(pathname);
+  // Open alerts show as a badge on Deploy, where they are handled. The key and
+  // shape match the Deploy page's query, so the cache is shared.
+  const alerts = useQuery({
+    queryKey: ["alerts", projectId],
+    enabled: !!projectId,
+    refetchInterval: 60_000,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}/alerts", {
+        params: { path: { project_id: projectId! } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+  const alertBadge = summarizeAlerts(alerts.data ?? []);
+  const currentProject = useQuery({
+    queryKey: ["project", projectId],
+    enabled: !!projectId,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}", {
+        params: { path: { project_id: projectId! } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
   // Avoid a hydration flash: zustand-persist rehydrates after first render.
   const hydrated = useSyncExternalStore(
     (onChange) => useAuth.persist.onFinishHydration(onChange),
@@ -61,105 +100,231 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     if (hydrated && !refreshToken && !signedOut.current) router.replace(loginHref(pathname));
   }, [hydrated, refreshToken, router, pathname]);
 
+  // FR-16.6 "viewing what" presence: report the current section on every
+  // route change. A no-op when no socket subscription exists yet (e.g. on
+  // Home, outside any project) — setSection still records it for once one
+  // opens.
+  useEffect(() => {
+    studioSocket.setSection(sectionFromPath(pathname));
+  }, [pathname]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!isPaletteShortcut(e)) return;
+      e.preventDefault();
+      setPalette((cur) => (cur ? null : "all"));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // First run inside a project: walk the shell once per user, then never again
+  // unless they ask for it from the palette. Deferred a tick so this doesn't
+  // set state synchronously within the effect that reacts to it.
+  useEffect(() => {
+    if (!projectId || !user || hasSeenTour(user.id, localStorage)) return;
+    const id = setTimeout(() => setShowTour(true), 0);
+    return () => clearTimeout(id);
+  }, [projectId, user]);
+
+  function finishTour() {
+    setShowTour(false);
+    if (user) markTourSeen(user.id, localStorage);
+  }
+
+  // Focus management for the SPA route changes App Router doesn't announce on
+  // its own (NFR-5): move focus to the main landmark so screen-reader and
+  // keyboard users land somewhere sensible, skipping the initial page load
+  // (where default document focus is fine) and while a modal owns focus. Keyed
+  // on `pathname` alone — closing the palette or tour must not re-fire this
+  // and steal focus back from wherever *they* just restored it to.
+  const isFirstRender = useRef(true);
+  useEffect(() => {
+    if (isFirstRender.current) {
+      isFirstRender.current = false;
+      return;
+    }
+    if (palette || showTour) return;
+    mainRef.current?.focus();
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- see comment above
+  }, [pathname]);
+
   if (!hydrated || !refreshToken) return null;
 
   return (
-    <div className="flex h-screen flex-col">
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-white/8 bg-surface/60 px-4 backdrop-blur">
-        <Link href="/" className="flex items-center gap-2">
-          <span className="text-primary">◆</span>
-          <span className="text-sm font-semibold tracking-wide text-fg">
-            PyTorch Studio AI
-          </span>
-        </Link>
-        <div className="flex items-center gap-3">
-          {projectId && <PresenceDots projectId={projectId} />}
-          {projectId && (
+    <>
+      {/* Deliberately not the shared `sr-only` utility: `<body>` is a flex
+          container (see app/layout.tsx), and Chromium orders sequential focus
+          navigation within a flex container by layout position — an
+          out-of-flow (position: absolute) flex item, which is what sr-only
+          produces, gets pushed to the end of that order and Tab skips over it
+          entirely. Staying in normal flow while hidden (clipped to 1px, no
+          `absolute`) keeps it the first tab stop; only the focused state pops
+          out via `fixed`. Every visual class here is focus-gated: unconditional
+          padding would force the box past its 1px clip regardless. */}
+      <a
+        href="#main-content"
+        onClick={() => mainRef.current?.focus()}
+        className="block h-px w-px overflow-hidden whitespace-nowrap focus:fixed focus:top-2 focus:left-2 focus:z-60 focus:h-auto focus:w-auto focus:overflow-visible focus:rounded-md focus:bg-primary focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:whitespace-normal focus:text-white"
+      >
+        Skip to main content
+      </a>
+      <div className="flex h-screen flex-col">
+        <header className="flex h-14 shrink-0 items-center justify-between border-b border-white/8 bg-surface/60 px-4 backdrop-blur">
+          <Link href="/" className="flex items-center gap-2">
+            <span className="text-primary">◆</span>
+            <span className="text-sm font-semibold tracking-wide text-fg">
+              PyTorch Studio AI
+            </span>
+          </Link>
+          <div className="flex items-center gap-3">
+            {projectId && (
+              <button
+                data-tour="switcher"
+                onClick={() => setPalette("projects")}
+                title="Switch project"
+                className="max-w-48 truncate rounded-md px-2 py-1 text-sm text-fg-secondary transition-colors hover:bg-white/5 hover:text-fg"
+              >
+                {currentProject.data?.name ?? "…"} <span aria-hidden>▾</span>
+              </button>
+            )}
             <button
-              onClick={() => setAgentOpen((v) => !v)}
-              title="Toggle AI panel"
-              className={`rounded-md px-2 py-1 text-sm transition-colors ${
-                agentOpen ? "text-primary" : "text-fg-muted hover:text-fg"
-              }`}
+              data-tour="palette"
+              onClick={() => setPalette("all")}
+              title="Search and commands"
+              className="flex items-center gap-2 rounded-md border border-white/10 px-2.5 py-1 text-sm text-fg-muted transition-colors hover:bg-white/5 hover:text-fg"
             >
-              ✦ AI
+              Search
+              <kbd className="rounded bg-white/8 px-1.5 text-[10px] text-fg-secondary">Ctrl K</kbd>
             </button>
-          )}
-          <button
-            onClick={() => toggleLearning.mutate()}
-            disabled={toggleLearning.isPending}
-            aria-pressed={learning}
-            title="Learning mode: explain layers and concepts as you build"
-            className={`rounded-md px-2 py-1 text-sm transition-colors ${
-              learning ? "bg-accent/15 text-accent" : "text-fg-muted hover:text-fg"
-            }`}
-          >
-            ◎ Learn
-          </button>
-          <span className="text-sm text-fg-secondary">{user?.name}</span>
-          <button
-            onClick={() => {
-              signedOut.current = true;
-              logout();
-              router.replace("/login");
-            }}
-            className="rounded-md px-2 py-1 text-sm text-fg-muted transition-colors hover:bg-white/5 hover:text-fg"
-          >
-            Sign out
-          </button>
-        </div>
-      </header>
-
-      <div className="flex min-h-0 flex-1">
-        <nav className="flex w-16 shrink-0 flex-col items-center gap-1 border-r border-white/8 bg-surface/40 py-4">
-          {RAIL.map((item) => {
-            const projectId = pathname.match(/^\/p\/([^/]+)/)?.[1] ?? null;
-            const href = item.href
-              ? item.global
-                ? item.href("")
-                : projectId
-                  ? item.href(projectId)
-                  : null
-              : null;
-            if (!href) {
-              const reason = item.href
-                ? "open a project first"
-                : "coming in a later phase";
-              return (
-                <div
-                  key={item.label}
-                  title={`${item.label} — ${reason}`}
-                  className="flex size-11 cursor-not-allowed flex-col items-center justify-center rounded-lg text-lg text-fg-muted/40"
-                >
-                  <span aria-hidden>{item.icon}</span>
-                  <span className="text-[9px]">{item.label}</span>
-                </div>
-              );
-            }
-            return (
-              <Link
-                key={item.label}
-                href={href}
-                title={item.label}
-                className={`flex size-11 flex-col items-center justify-center rounded-lg text-lg transition-colors ${
-                  pathname === href
-                    ? "bg-primary/15 text-primary"
-                    : "text-fg-muted hover:bg-white/5 hover:text-fg"
+            {projectId && <PresenceDots projectId={projectId} />}
+            {projectId && (
+              <button
+                data-tour="agent"
+                onClick={togglePanel}
+                title="Toggle AI panel"
+                className={`rounded-md px-2 py-1 text-sm transition-colors ${
+                  agentOpen ? "text-primary" : "text-fg-muted hover:text-fg"
                 }`}
               >
-                <span aria-hidden>{item.icon}</span>
-                <span className="text-[9px]">{item.label}</span>
-              </Link>
-            );
-          })}
-        </nav>
-        <main className="flex-1 overflow-y-auto overflow-x-hidden p-6">{children}</main>
-        {projectId && agentOpen && (
-          <aside className="w-100 shrink-0 overflow-hidden border-l border-white/8 bg-surface/40">
-            <AgentPanel projectId={projectId} />
-          </aside>
+                ✦ AI
+              </button>
+            )}
+            <button
+              data-tour="learn"
+              onClick={() => toggleLearning.mutate()}
+              disabled={toggleLearning.isPending}
+              aria-pressed={learning}
+              title="Learning mode: explain layers and concepts as you build"
+              className={`rounded-md px-2 py-1 text-sm transition-colors ${
+                learning ? "bg-accent/15 text-accent" : "text-fg-muted hover:text-fg"
+              }`}
+            >
+              ◎ Learn
+            </button>
+            <span className="text-sm text-fg-secondary">{user?.name}</span>
+            <button
+              onClick={() => {
+                signedOut.current = true;
+                logout();
+                router.replace("/login");
+              }}
+              className="rounded-md px-2 py-1 text-sm text-fg-muted transition-colors hover:bg-white/5 hover:text-fg"
+            >
+              Sign out
+            </button>
+          </div>
+        </header>
+
+        <div className="flex min-h-0 flex-1">
+          <nav
+            data-tour="rail"
+            className="flex w-16 shrink-0 flex-col items-center gap-1 border-r border-white/8 bg-surface/40 py-4"
+          >
+            {RAIL.map((item) => {
+              const href = item.global ? item.href("") : projectId ? item.href(projectId) : null;
+              const badge = item.segment === "deploy" ? alertBadge : null;
+              if (!href) {
+                return (
+                  <div
+                    key={item.label}
+                    title={`${item.label} — open a project first`}
+                    className="flex size-11 cursor-not-allowed flex-col items-center justify-center rounded-lg text-lg text-fg-muted/40"
+                  >
+                    <span aria-hidden>{item.icon}</span>
+                    <span className="text-[9px]">{item.label}</span>
+                  </div>
+                );
+              }
+              return (
+                <Link
+                  key={item.label}
+                  href={href}
+                  title={badge ? `${item.label} — ${badge.description}` : item.label}
+                  aria-label={badge ? `${item.label}, ${badge.description}` : item.label}
+                  className={`flex size-11 flex-col items-center justify-center rounded-lg text-lg transition-colors ${
+                    pathname === href
+                      ? "bg-primary/15 text-primary"
+                      : "text-fg-muted hover:bg-white/5 hover:text-fg"
+                  }`}
+                >
+                  <span aria-hidden className="relative">
+                    {item.icon}
+                    {badge && (
+                      <span
+                        className={`absolute -top-1.5 -right-2.5 flex min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-semibold leading-4 text-white ${
+                          badge.tone === "danger"
+                            ? "bg-danger"
+                            : badge.tone === "warning"
+                              ? "bg-warning"
+                              : "bg-primary"
+                        }`}
+                      >
+                        {badge.label}
+                      </span>
+                    )}
+                  </span>
+                  <span className="text-[9px]">{item.label}</span>
+                </Link>
+              );
+            })}
+          </nav>
+          <main
+            id="main-content"
+            ref={mainRef}
+            tabIndex={-1}
+            className="flex-1 overflow-y-auto overflow-x-hidden p-6 focus:outline-none"
+          >
+            {children}
+          </main>
+          {projectId && agentOpen && (
+            <aside className="w-100 shrink-0 overflow-hidden border-l border-white/8 bg-surface/40">
+              <AgentPanel projectId={projectId} />
+            </aside>
+          )}
+        </div>
+        {palette && (
+          <CommandPalette
+            mode={palette}
+            projectId={projectId}
+            onClose={() => setPalette(null)}
+            actions={{
+              learning,
+              agentOpen,
+              toggleAgent: togglePanel,
+              toggleLearning: () => toggleLearning.mutate(),
+              signOut: () => {
+                signedOut.current = true;
+                logout();
+                router.replace("/login");
+              },
+              askAgent: (text) => useAgentInbox.getState().ask(text),
+              replayTour: () => setShowTour(true),
+            }}
+          />
         )}
+        {showTour && !palette && <Tour onDone={finishTour} />}
       </div>
-    </div>
+    </>
   );
 }

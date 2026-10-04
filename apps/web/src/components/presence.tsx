@@ -6,7 +6,11 @@ import { useEffect } from "react";
 import { api } from "@/lib/api/client";
 import { studioSocket } from "@/lib/ws";
 
-type Present = { id: string; name: string };
+type Present = { id: string; name: string; section?: string | null };
+
+function presenceLabel(p: Present): string {
+  return p.section ? `${p.name} — ${p.section}` : p.name;
+}
 
 const DOT_COLORS = [
   "bg-primary",
@@ -45,14 +49,17 @@ export function PresenceDots({ projectId }: { projectId: string }) {
   const overflow = people.length - shown.length;
 
   return (
-    <div className="flex items-center -space-x-2" title={people.map((p) => p.name).join(", ")}>
+    <div
+      className="flex items-center -space-x-2"
+      title={people.map(presenceLabel).join(", ")}
+    >
       {shown.map((p, i) => (
         <span
           key={p.id}
           className={`flex size-6 items-center justify-center rounded-full border border-surface text-[10px] font-semibold text-white ${
             DOT_COLORS[i % DOT_COLORS.length]
           }`}
-          title={p.name}
+          title={presenceLabel(p)}
         >
           {initials(p.name)}
         </span>

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from helpers import add_member, make_project, make_user
 from studio_api.agent import llm_client
 from studio_api.agent.llm_client import AgentTurn, LlmUsage
+from studio_api.agent.prompts import SYSTEM_PROMPT, system_prompt_for
 from studio_api.models import MlModel, Plan, Project
 
 USAGE = LlmUsage(
@@ -116,6 +117,9 @@ async def test_read_only_tools_execute_inline(
         if isinstance(b, dict)
     )
     assert "project_context" in str(second[-1]["content"])
+    # R5.4: the digest now also carries deployment state, previously absent
+    # entirely (present as "[]" here since this fresh project has none).
+    assert '"deployments"' in str(second[-1]["content"])
 
 
 async def test_mutating_tool_pauses_for_approval_then_executes(
@@ -359,3 +363,43 @@ async def test_viewer_cannot_chat_and_no_key_degrades(
         )
         assert r.status_code == 503
         assert r.json()["error"]["code"] == "ai.not_configured"
+
+
+async def test_learning_mode_selects_the_pedagogy_prompt_per_user(
+    client: httpx.AsyncClient, scripted_llm: dict[str, Any]
+) -> None:
+    """FR-17.3: the saved learning_mode_default decides which system prompt the
+    model gets, and toggling it applies from the next turn."""
+    scripted_llm["queue"] = [text_turn("one"), text_turn("two"), text_turn("three")]
+    async with client:
+        user = await make_user(client, "learner")
+        pid = await make_project(client, user)
+        conv = await start_conversation(client, user["headers"], pid)
+
+        async def ask(text: str) -> None:
+            r = await client.post(
+                f"/api/v1/conversations/{conv}/messages",
+                json={"content": text},
+                headers=user["headers"],
+            )
+            assert r.status_code == 200, r.text
+
+        # Off by default: the plain prompt.
+        await ask("hello")
+
+        # On: the same conversation now gets the learning-mode prompt.
+        r = await client.patch(
+            "/api/v1/me", json={"learning_mode_default": True}, headers=user["headers"]
+        )
+        assert r.status_code == 200, r.text
+        await ask("explain a conv layer")
+
+        # Off again: back to the plain prompt.
+        r = await client.patch(
+            "/api/v1/me", json={"learning_mode_default": False}, headers=user["headers"]
+        )
+        assert r.status_code == 200, r.text
+        await ask("thanks")
+
+    systems = [req["system"] for req in scripted_llm["requests"]]
+    assert systems == [SYSTEM_PROMPT, system_prompt_for(True), SYSTEM_PROMPT]

@@ -12,19 +12,31 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from studio_api.auth.deps import CurrentUser
 from studio_api.db import get_session
 from studio_api.errors import ApiError
+from studio_api.events.service import emit
+from studio_api.hpo.promote import promotable_config
 from studio_api.hpo.runner import DEFAULT_SEARCH_SPACE
 from studio_api.jobs import service as jobs_service
 from studio_api.models import (
+    ActorType,
     DatasetVersion,
     HpoStudy,
     HpoTrial,
+    MlModel,
+    ModelVersion,
     ProjectMember,
     Role,
+    Run,
     StudyStatus,
     VersionStatus,
 )
 from studio_api.models.project import ROLE_ORDER
 from studio_api.projects.deps import ProjectCtx, require_project_role
+
+# Reused rather than re-implemented: every other run-creation path (the
+# regular create_run endpoint) builds its response this exact way, down to
+# the code_hash lookup — a parallel, weaker builder here would make a
+# promoted run's response subtly inconsistent with every other one.
+from studio_api.runs.router import RunConfig, RunResponse, _run_response
 
 router = APIRouter(tags=["hpo"])
 
@@ -41,6 +53,11 @@ class CreateStudyRequest(BaseModel):
     max_trials: int = Field(default=10, ge=1, le=100)
     label_column: str = Field(default="label", max_length=120)
     search_space: dict[str, Any] | None = None
+
+
+class PromoteStudyRequest(BaseModel):
+    model_version_id: uuid.UUID
+    name: str | None = Field(default=None, max_length=120)
 
 
 class TrialResponse(BaseModel):
@@ -144,3 +161,63 @@ async def list_trials(
         select(HpoTrial).where(HpoTrial.study_id == study_id).order_by(HpoTrial.number)
     )
     return [TrialResponse.model_validate(t) for t in rows.all()]
+
+
+@router.post("/hpo-studies/{study_id}/promote", status_code=status.HTTP_201_CREATED)
+async def promote_study(
+    study_id: uuid.UUID, body: PromoteStudyRequest, user: CurrentUser, session: Session
+) -> RunResponse:
+    """Launches a real training run using the study's best trial — only the
+    hyperparameters that actually transfer (see promotable_config's
+    docstring on why hidden_dim and similar don't)."""
+    study = await _resolve_study(session, study_id, user.id, Role.editor)
+    if study.status != StudyStatus.completed or not study.best_params:
+        raise ApiError("resource.conflict", "Study has no best config to promote yet.", 409)
+
+    version = await session.get(ModelVersion, body.model_version_id)
+    if version is None:
+        raise ApiError("resource.not_found", "Model version not found.", 404)
+    model = await session.get(MlModel, version.ml_model_id)
+    if model is None or model.project_id != study.project_id:
+        raise ApiError("resource.not_found", "Model version not found.", 404)
+
+    dataset_version = await session.get(DatasetVersion, study.dataset_version_id)
+    if dataset_version is None:
+        raise ApiError("resource.not_found", "The study's dataset version is gone.", 404)
+
+    config = RunConfig(label_column=study.label_column, **promotable_config(study.best_params))
+
+    run = Run(
+        project_id=study.project_id,
+        ml_model_id=model.id,
+        model_version_id=version.id,
+        dataset_version_id=dataset_version.id,
+        name=body.name or f"{model.name} (from {study.name})",
+        config=config.model_dump(),
+        created_by=user.id,
+    )
+    session.add(run)
+    await session.commit()
+    await session.refresh(run)
+
+    job = await jobs_service.enqueue_job(
+        session,
+        "training.run",
+        {"run_id": str(run.id)},
+        project_id=study.project_id,
+        created_by=user.id,
+    )
+    run.job_id = job.id
+    session.add(run)
+    await session.commit()
+    await session.refresh(run)
+
+    await emit(
+        session,
+        event="run.created",
+        project_id=study.project_id,
+        payload={"run_id": str(run.id), "name": run.name},
+        actor_type=ActorType.user,
+        actor_id=user.id,
+    )
+    return await _run_response(session, run, version)

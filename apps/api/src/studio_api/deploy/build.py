@@ -25,6 +25,7 @@ from studio_api.models import (
     ModelVersion,
     RegistryVersion,
 )
+from studio_api.sandbox_env import child_env
 from studio_api.storage import service as storage
 from studio_api.training.executor import _embedding_vocab_size
 
@@ -139,6 +140,8 @@ async def _run_export(workspace: Path) -> tuple[dict[str, Any] | None, str]:
         cwd=str(workspace),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        # export.py imports the user's model code: no credentials in its environment.
+        env=child_env(),
     )
     stdout_b, stderr_b = await process.communicate()
     stderr = stderr_b.decode(errors="replace")
@@ -174,10 +177,17 @@ async def _fail_build(
         build.error = error[:2000]
         session.add(build)
         deployment = await session.get(Deployment, build.deployment_id)
-        # A failed FIRST build fails the deployment; a failed re-deploy leaves
-        # the previously-active build serving (blue/green safety).
-        if deployment is not None and deployment.active_build_id is None:
-            deployment.status = DeployStatus.failed
+        # A failed FIRST build fails the deployment; a failed re-deploy must
+        # fall back to the still-healthy previous build rather than leaving
+        # `redeploy()`'s `deploying` status stuck forever — `_load_active`
+        # (the serving path) refuses to serve anything but `healthy`, so
+        # without this an endpoint with a perfectly good previous build
+        # would 503 indefinitely after any failed redeploy (R3.2).
+        if deployment is not None:
+            deployment.status = (
+                DeployStatus.failed if deployment.active_build_id is None
+                else DeployStatus.healthy
+            )
             session.add(deployment)
         project_id = deployment.project_id if deployment else None
         deployment_id = build.deployment_id

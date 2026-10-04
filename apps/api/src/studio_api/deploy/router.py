@@ -1,6 +1,6 @@
 """Deployment endpoints (FR-13). Two groups:
-  /projects/... and /deployments/...  — control plane (JWT + RBAC)
-  /endpoints/{slug}/...               — serving plane (endpoint-key auth)
+/projects/... and /deployments/...  — control plane (JWT + RBAC)
+/endpoints/{slug}/...               — serving plane (endpoint-key auth)
 """
 
 import uuid
@@ -18,6 +18,7 @@ from studio_api.deploy import inference
 from studio_api.deploy import service as deploy_service
 from studio_api.errors import ApiError
 from studio_api.models import (
+    BuildStatus,
     Deployment,
     DeploymentBuild,
     DeployStatus,
@@ -46,6 +47,11 @@ class RedeployRequest(BaseModel):
     registry_version_id: uuid.UUID
 
 
+class SetRateLimitRequest(BaseModel):
+    # None clears the deployment-specific cap (platform defaults still apply).
+    rate_limit_per_minute: int | None = Field(default=None, ge=1, le=100_000)
+
+
 class DeploymentResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -56,6 +62,7 @@ class DeploymentResponse(BaseModel):
     status: DeployStatus
     active_build_id: uuid.UUID | None
     previous_build_id: uuid.UUID | None
+    rate_limit_per_minute: int | None
     created_at: datetime
 
 
@@ -69,8 +76,27 @@ class KeyResponse(BaseModel):
     key: str  # returned once at creation
 
 
+class EndpointKeyResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    name: str
+    revoked_at: datetime | None
+    created_at: datetime
+
+
 class PredictRequest(BaseModel):
     inputs: list[list[float]] | list[float]
+
+
+class BuildResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    registry_version_id: uuid.UUID
+    status: BuildStatus
+    error: str | None
+    created_at: datetime
 
 
 async def _resolve_deployment(
@@ -132,6 +158,22 @@ async def get_deployment(
     return DeploymentResponse.model_validate(deployment)
 
 
+@router.get("/deployments/{deployment_id}/builds")
+async def list_builds(
+    deployment_id: uuid.UUID, user: CurrentUser, session: Session
+) -> list[BuildResponse]:
+    """Surfaces build history including failures — a failed redeploy no
+    longer disrupts serving (R3.2: the old build keeps serving), so this is
+    the only place that failure becomes visible at all."""
+    await _resolve_deployment(session, deployment_id, user.id, Role.viewer)
+    rows = await session.scalars(
+        select(DeploymentBuild)
+        .where(DeploymentBuild.deployment_id == deployment_id)
+        .order_by(DeploymentBuild.created_at.desc())
+    )
+    return [BuildResponse.model_validate(b) for b in rows.all()]
+
+
 @router.post("/deployments/{deployment_id}/redeploy")
 async def redeploy(
     deployment_id: uuid.UUID, body: RedeployRequest, user: CurrentUser, session: Session
@@ -159,7 +201,18 @@ async def stop_deployment(
     deployment_id: uuid.UUID, user: CurrentUser, session: Session
 ) -> DeploymentResponse:
     deployment = await _resolve_deployment(session, deployment_id, user.id, Role.editor)
-    updated = await deploy_service.stop(session, deployment)
+    updated = await deploy_service.stop(session, deployment, user.id)
+    return DeploymentResponse.model_validate(updated)
+
+
+@router.patch("/deployments/{deployment_id}/rate-limit")
+async def set_rate_limit(
+    deployment_id: uuid.UUID, body: SetRateLimitRequest, user: CurrentUser, session: Session
+) -> DeploymentResponse:
+    deployment = await _resolve_deployment(session, deployment_id, user.id, Role.editor)
+    updated = await deploy_service.set_rate_limit(
+        session, deployment, body.rate_limit_per_minute, user.id
+    )
     return DeploymentResponse.model_validate(updated)
 
 
@@ -168,8 +221,26 @@ async def create_key(
     deployment_id: uuid.UUID, body: CreateKeyRequest, user: CurrentUser, session: Session
 ) -> KeyResponse:
     deployment = await _resolve_deployment(session, deployment_id, user.id, Role.editor)
-    key, plain = await deploy_service.create_endpoint_key(session, deployment, body.name)
+    key, plain = await deploy_service.create_endpoint_key(session, deployment, body.name, user.id)
     return KeyResponse(id=key.id, name=key.name, key=plain)
+
+
+@router.get("/deployments/{deployment_id}/keys")
+async def list_keys(
+    deployment_id: uuid.UUID, user: CurrentUser, session: Session
+) -> list[EndpointKeyResponse]:
+    await _resolve_deployment(session, deployment_id, user.id, Role.viewer)
+    keys = await deploy_service.list_endpoint_keys(session, deployment_id)
+    return [EndpointKeyResponse.model_validate(k) for k in keys]
+
+
+@router.post("/deployments/{deployment_id}/keys/{key_id}/revoke")
+async def revoke_key(
+    deployment_id: uuid.UUID, key_id: uuid.UUID, user: CurrentUser, session: Session
+) -> EndpointKeyResponse:
+    deployment = await _resolve_deployment(session, deployment_id, user.id, Role.editor)
+    key = await deploy_service.revoke_endpoint_key(session, deployment, key_id, user.id)
+    return EndpointKeyResponse.model_validate(key)
 
 
 # --- Serving plane (endpoint-key auth, not JWT) ------------------------------
@@ -219,6 +290,24 @@ async def endpoint_predict(
         raise ApiError("auth.invalid_credentials", "A valid X-Endpoint-Key is required.", 401)
     assert build.torchscript_key is not None
 
+    # R3.5: a cap on this endpoint's own traffic, independent of (and in
+    # addition to) the platform-wide limiter — bucketed by deployment, not
+    # by caller, so it bounds total load regardless of how many distinct
+    # keys or IPs are calling it.
+    if deployment.rate_limit_per_minute is not None:
+        from studio_api.ratelimit.service import check_rate_limit
+
+        decision = await check_rate_limit(
+            "endpoint", str(deployment.id), deployment.rate_limit_per_minute
+        )
+        if not decision.allowed:
+            raise ApiError(
+                "rate.limited",
+                "This endpoint has exceeded its configured rate limit.",
+                429,
+                {"retry_after_seconds": decision.retry_after_seconds},
+            )
+
     started = time.perf_counter()
     is_error = False
     result: dict[str, Any] = {}
@@ -230,7 +319,5 @@ async def endpoint_predict(
         raise
     finally:
         latency_ms = (time.perf_counter() - started) * 1000
-        await log_prediction(
-            session, deployment.id, body.inputs, result, latency_ms, is_error
-        )
+        await log_prediction(session, deployment.id, body.inputs, result, latency_ms, is_error)
     return result

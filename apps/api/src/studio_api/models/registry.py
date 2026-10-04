@@ -52,9 +52,7 @@ class RegistryVersion(TimestampMixin, Base):
         ForeignKey("registry_models.id", ondelete="CASCADE"), index=True
     )
     version: Mapped[int] = mapped_column(Integer)
-    run_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("runs.id", ondelete="SET NULL")
-    )
+    run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"))
     model_version_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("model_versions.id", ondelete="SET NULL")
     )
@@ -70,3 +68,11 @@ class RegistryVersion(TimestampMixin, Base):
         ForeignKey("users.id", ondelete="SET NULL")
     )
     stage_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # R7.5: a non-admin's request to promote to production, when the project
+    # requires one (Project.settings.require_prod_approval). Cleared on any
+    # stage change — approving IS just an admin calling set_stage, rejecting
+    # clears this without one.
+    promotion_requested_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL")
+    )
+    promotion_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 
 import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
+import { LiveRegion } from "@/components/live-region";
 import { api, errorMessage } from "@/lib/api/client";
 import { useAuth } from "@/lib/auth-store";
 import { assignableRoles, canManageMember, inviteLink, type Role } from "@/lib/team";
@@ -18,6 +19,7 @@ export function TeamCard({ projectId, myRole }: { projectId: string; myRole: Rol
   const [error, setError] = useState<string | null>(null);
   const [link, setLink] = useState<{ email: string; url: string } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [announce, setAnnounce] = useState("");
 
   const members = useQuery({
     queryKey: ["members", projectId],
@@ -46,6 +48,7 @@ export function TeamCard({ projectId, myRole }: { projectId: string; myRole: Rol
       setError(null);
       setCopied(false);
       setLink(inv.token ? { email: inv.email, url: inviteLink(window.location.origin, inv.token) } : null);
+      setAnnounce(`Invitation sent to ${inv.email}.`);
     },
     onError,
   });
@@ -58,9 +61,11 @@ export function TeamCard({ projectId, myRole }: { projectId: string; myRole: Rol
       });
       if (error) throw error;
     },
-    onSuccess: () => {
+    onSuccess: (_data, args) => {
       setError(null);
       void refresh();
+      const member = members.data?.find((m) => m.user_id === args.userId);
+      setAnnounce(`${member?.name ?? "Member"} is now ${args.role}.`);
     },
     onError,
   });
@@ -74,9 +79,14 @@ export function TeamCard({ projectId, myRole }: { projectId: string; myRole: Rol
     },
     onSuccess: (_data, userId) => {
       setError(null);
-      // Leaving revokes our own access, so there is nothing left to show here.
-      if (userId === myId) router.push("/");
-      else void refresh();
+      if (userId === myId) {
+        // Leaving revokes our own access, so there is nothing left to show here.
+        router.push("/");
+      } else {
+        const member = members.data?.find((m) => m.user_id === userId);
+        setAnnounce(`Removed ${member?.name ?? "member"}.`);
+        void refresh();
+      }
     },
     onError,
   });
@@ -94,6 +104,7 @@ export function TeamCard({ projectId, myRole }: { projectId: string; myRole: Rol
 
   return (
     <Card className="p-5">
+      <LiveRegion message={announce} />
       <h2 className="mb-4 text-sm font-medium text-fg-secondary">Members</h2>
       <ul className="flex flex-col gap-3">
         {members.data?.map((member) => {

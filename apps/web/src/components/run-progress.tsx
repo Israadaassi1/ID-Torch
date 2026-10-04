@@ -1,0 +1,75 @@
+"use client";
+
+import { Card } from "@/components/ui";
+import { formatDuration, type BestEpoch, type RunProgress } from "@/lib/training-progress";
+
+const BAR_TONE: Record<string, string> = {
+  succeeded: "bg-success",
+  failed: "bg-danger",
+  stopped: "bg-warning",
+  paused: "bg-warning",
+};
+
+/** Epoch progress, elapsed time, ETA and the best checkpoint so far
+ * (docs/07-ui-ux-spec.md §4.4). Everything is derived from the epoch-level
+ * metrics already streamed to the run page. */
+export function RunProgressCard({
+  progress,
+  best,
+  status,
+}: {
+  progress: RunProgress;
+  best: BestEpoch | null;
+  status: string;
+}) {
+  // Nothing to show for a run that hasn't produced an epoch and has no plan.
+  if (progress.done === 0 && progress.total === null) return null;
+
+  const percent = progress.fraction === null ? null : Math.round(progress.fraction * 100);
+  return (
+    <Card className="p-4">
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+        <span className="text-sm font-medium text-fg">
+          Epoch {progress.done}
+          {progress.total !== null && <span className="text-fg-muted"> / {progress.total}</span>}
+        </span>
+        <span className="flex gap-3 text-xs text-fg-muted">
+          {progress.elapsedSeconds !== null && <span>elapsed {formatDuration(progress.elapsedSeconds)}</span>}
+          {progress.etaSeconds !== null && (
+            <span className="text-fg-secondary">~{formatDuration(progress.etaSeconds)} left</span>
+          )}
+        </span>
+      </div>
+
+      {percent !== null && (
+        <div
+          role="progressbar"
+          aria-label="Training progress"
+          aria-valuemin={0}
+          aria-valuemax={progress.total ?? undefined}
+          aria-valuenow={Math.min(progress.done, progress.total ?? progress.done)}
+          aria-valuetext={`${percent}% — epoch ${progress.done} of ${progress.total}`}
+          className="h-2 overflow-hidden rounded-full bg-white/8"
+        >
+          <div
+            className={`h-full rounded-full transition-[width] duration-500 ${BAR_TONE[status] ?? "bg-primary"}`}
+            style={{ width: `${percent}%` }}
+          />
+        </div>
+      )}
+
+      {best && (
+        <p className="mt-3 text-xs text-fg-secondary">
+          Best checkpoint:{" "}
+          <span className="font-mono text-fg">
+            {best.series} {best.value.toFixed(4)}
+          </span>{" "}
+          at epoch {best.epoch}
+          {best.epoch !== progress.done && (
+            <span className="text-fg-muted"> · latest {best.latest.toFixed(4)}</span>
+          )}
+        </p>
+      )}
+    </Card>
+  );
+}

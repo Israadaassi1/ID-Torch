@@ -49,9 +49,56 @@ def _predict_tabular(workspace: Path, entrypoint: str, inputs: list[float]) -> d
     }
 
 
+def _explain_image_sample(
+    model: Any, tensor: Any, original_rgb_image: Any, method: str
+) -> tuple[int, list[float], dict[str, str]]:
+    """Grad-CAM / saliency for the exact uploaded sample (FR-11.5) — the same
+    attribution core as explain/worker.py's dataset-sample explainer
+    (_image_attribution_explain), against this one ad-hoc tensor instead of
+    walking stored dataset images. Needs a version of the tensor that
+    requires grad, so the caller must not have run this under
+    torch.no_grad()."""
+    import numpy as np
+    import torch
+    from captum.attr import LayerAttribution, LayerGradCam, Saliency
+
+    from studio_api.explain.worker import (
+        _last_conv_layer,
+        _normalize_heat,
+        _overlay,
+        _png_data_uri,
+    )
+
+    height, width = tensor.shape[-2], tensor.shape[-1]
+    grad_tensor = tensor.clone().requires_grad_()
+    target_layer = _last_conv_layer(model) if method == "grad_cam" else None
+    attributor = LayerGradCam(model, target_layer) if method == "grad_cam" else Saliency(model)
+
+    logits = model(grad_tensor)
+    probs = torch.softmax(logits, dim=-1)[0].tolist()
+    predicted = int(max(range(len(probs)), key=lambda i: probs[i]))
+
+    if method == "grad_cam":
+        cam = attributor.attribute(grad_tensor, target=predicted, relu_attributions=True)
+        cam = LayerAttribution.interpolate(cam, (height, width))
+        heat = cam[0, 0].detach().numpy()
+    else:
+        grads = attributor.attribute(grad_tensor, target=predicted, abs=True)
+        heat = grads[0].detach().numpy().max(axis=0)  # max over channels
+
+    heat = _normalize_heat(heat)
+    base_rgb = np.asarray(original_rgb_image, dtype="float32")
+    overlay = _overlay(base_rgb, heat)
+    png = {
+        "original_png": _png_data_uri(np.asarray(original_rgb_image)),
+        "heatmap_png": _png_data_uri(overlay),
+    }
+    return predicted, probs, png
+
+
 def _predict_image(
     workspace: Path, entrypoint: str, image_base64: str,
-    input_shape: list[int], classes: list[str],
+    input_shape: list[int], classes: list[str], explain_method: str | None = None,
 ) -> dict[str, Any]:
     import numpy as np
     import torch
@@ -66,16 +113,23 @@ def _predict_image(
     x = torch.from_numpy(array.copy()).unsqueeze(0)
 
     model = _load_model(workspace, entrypoint)
-    with torch.no_grad():
-        logits = model(x)
-        probs = torch.softmax(logits, dim=-1)[0].tolist()
-    predicted = int(max(range(len(probs)), key=lambda i: probs[i]))
+    png: dict[str, str] = {}
+    if explain_method:
+        predicted, probs, png = _explain_image_sample(
+            model, x, image.convert("RGB"), explain_method
+        )
+    else:
+        with torch.no_grad():
+            logits = model(x)
+            probs = torch.softmax(logits, dim=-1)[0].tolist()
+        predicted = int(max(range(len(probs)), key=lambda i: probs[i]))
     label = classes[predicted] if predicted < len(classes) else str(predicted)
     return {
         "predicted_class": label,
         "confidence": round(probs[predicted], 4),
         "probabilities": [round(p, 4) for p in probs],
         "classes": classes,
+        **png,
     }
 
 
@@ -155,10 +209,15 @@ async def predict_sample(
                 if dataset_version is not None
                 else None
             ) or []
-            return await asyncio.to_thread(
-                _predict_image, workspace, model_version.entrypoint,
-                image_base64, input_shape, classes,
-            )
+            explain_method = payload.get("explain_method")
+            try:
+                return await asyncio.to_thread(
+                    _predict_image, workspace, model_version.entrypoint,
+                    image_base64, input_shape, classes, explain_method,
+                )
+            except ValueError as exc:
+                # e.g. grad_cam requested on a model with no Conv2d layer.
+                raise ApiError("validation.failed", str(exc), 422) from exc
 
         if is_text:
             text = payload.get("text")

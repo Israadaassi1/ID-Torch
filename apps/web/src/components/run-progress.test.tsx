@@ -1,0 +1,60 @@
+// @vitest-environment jsdom
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { RunProgressCard } from "@/components/run-progress";
+import type { BestEpoch, RunProgress } from "@/lib/training-progress";
+
+afterEach(cleanup);
+
+const running: RunProgress = { done: 3, total: 10, fraction: 0.3, elapsedSeconds: 65, etaSeconds: 140 };
+const best: BestEpoch = { series: "val/accuracy", epoch: 2, value: 0.93, latest: 0.9 };
+
+describe("RunProgressCard", () => {
+  it("shows the epoch count, elapsed time, ETA and an accessible progress bar", () => {
+    render(<RunProgressCard status="running" progress={running} best={null} />);
+    expect(screen.getByText(/Epoch 3/)).toBeTruthy();
+    expect(screen.getByText(/\/ 10/)).toBeTruthy();
+    expect(screen.getByText("elapsed 1m 05s")).toBeTruthy();
+    expect(screen.getByText("~2m 20s left")).toBeTruthy();
+
+    const bar = screen.getByRole("progressbar", { name: "Training progress" });
+    expect(bar.getAttribute("aria-valuenow")).toBe("3");
+    expect(bar.getAttribute("aria-valuemax")).toBe("10");
+    expect(bar.getAttribute("aria-valuetext")).toBe("30% — epoch 3 of 10");
+  });
+
+  it("names the best checkpoint and notes when the latest epoch is worse", () => {
+    render(<RunProgressCard status="running" progress={running} best={best} />);
+    expect(screen.getByText(/Best checkpoint:/).textContent).toContain("val/accuracy 0.9300");
+    expect(screen.getByText(/Best checkpoint:/).textContent).toContain("at epoch 2");
+    expect(screen.getByText(/latest 0\.9000/)).toBeTruthy();
+  });
+
+  it("omits the 'latest' hint when the best epoch is the current one", () => {
+    render(
+      <RunProgressCard status="running" progress={running} best={{ ...best, epoch: 3, latest: 0.93 }} />,
+    );
+    expect(screen.queryByText(/latest/)).toBeNull();
+  });
+
+  it("shows no ETA for a finished run and fills the bar", () => {
+    const done: RunProgress = { done: 10, total: 10, fraction: 1, elapsedSeconds: 300, etaSeconds: null };
+    const { container } = render(<RunProgressCard status="succeeded" progress={done} best={null} />);
+    expect(screen.queryByText(/left/)).toBeNull();
+    expect(container.querySelector(".bg-success")).not.toBeNull();
+  });
+
+  it("still reports epochs when the plan's total is unknown, without a bar", () => {
+    const unknown: RunProgress = { done: 4, total: null, fraction: null, elapsedSeconds: 40, etaSeconds: null };
+    render(<RunProgressCard status="running" progress={unknown} best={null} />);
+    expect(screen.getByText(/Epoch 4/)).toBeTruthy();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+  });
+
+  it("renders nothing for a run with no epochs and no plan", () => {
+    const empty: RunProgress = { done: 0, total: null, fraction: null, elapsedSeconds: null, etaSeconds: null };
+    const { container } = render(<RunProgressCard status="queued" progress={empty} best={null} />);
+    expect(container.firstChild).toBeNull();
+  });
+});

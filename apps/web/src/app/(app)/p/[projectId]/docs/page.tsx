@@ -3,8 +3,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams } from "next/navigation";
 import { useState } from "react";
-import ReactMarkdown from "react-markdown";
 
+import { DocViewer } from "@/components/doc-viewer";
+import { LiveRegion } from "@/components/live-region";
 import { Badge, Button, Card, ErrorText } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 
@@ -13,13 +14,29 @@ const KINDS = [
   { kind: "model_card", label: "Model card" },
   { kind: "experiment_report", label: "Experiment report" },
   { kind: "deploy_guide", label: "Deploy guide" },
+  { kind: "api_reference", label: "API reference" },
+  { kind: "architecture_diagram", label: "Architecture diagram" },
 ] as const;
+
+const LABEL_BY_KIND = Object.fromEntries(KINDS.map((k) => [k.kind, k.label])) as Record<
+  (typeof KINDS)[number]["kind"],
+  string
+>;
 
 export default function DocsPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [announce, setAnnounce] = useState("");
+
+  const fetchDocument = async (id: string) => {
+    const { data, error } = await api.GET("/api/v1/documents/{document_id}", {
+      params: { path: { document_id: id } },
+    });
+    if (error) throw error;
+    return data;
+  };
 
   const documents = useQuery({
     queryKey: ["documents", projectId],
@@ -41,10 +58,15 @@ export default function DocsPage() {
       if (error) throw error;
       return data;
     },
-    onSuccess: (data) => {
+    onSuccess: (doc) => {
       setError(null);
-      setSelected(data.id);
+      setSelected(doc.id);
+      const kindLabel = LABEL_BY_KIND[doc.kind as (typeof KINDS)[number]["kind"]] ?? doc.kind;
+      setAnnounce(`Generated ${kindLabel}.`);
       void queryClient.invalidateQueries({ queryKey: ["documents", projectId] });
+      void queryClient.invalidateQueries({
+        queryKey: ["document-history", projectId, doc.kind, doc.target_id ?? null],
+      });
     },
     onError: (e) => setError(errorMessage(e)),
   });
@@ -52,17 +74,51 @@ export default function DocsPage() {
   const selectedDoc = useQuery({
     queryKey: ["document", selected],
     enabled: !!selected,
+    queryFn: () => fetchDocument(selected!),
+  });
+
+  // Persisted version history (R6.6): every version a kind+target ever had,
+  // newest first — replaces the old session-only "diff vs what this just
+  // replaced" with a real, reload-surviving history you can browse.
+  const history = useQuery({
+    queryKey: [
+      "document-history",
+      projectId,
+      selectedDoc.data?.kind,
+      selectedDoc.data?.target_id ?? null,
+    ],
+    enabled: !!selectedDoc.data,
     queryFn: async () => {
-      const { data, error } = await api.GET("/api/v1/documents/{document_id}", {
-        params: { path: { document_id: selected! } },
-      });
+      const { data, error } = await api.GET(
+        "/api/v1/projects/{project_id}/documents/{kind}/history",
+        {
+          params: {
+            path: { project_id: projectId, kind: selectedDoc.data!.kind },
+            query: { target_id: selectedDoc.data!.target_id ?? undefined },
+          },
+        },
+      );
       if (error) throw error;
       return data;
     },
   });
 
+  const olderVersionId = (() => {
+    const versions = history.data;
+    if (!versions || !selected) return null;
+    const index = versions.findIndex((v) => v.id === selected);
+    return index === -1 ? null : (versions[index + 1]?.id ?? null);
+  })();
+
+  const previousDoc = useQuery({
+    queryKey: ["document", olderVersionId],
+    enabled: !!olderVersionId,
+    queryFn: () => fetchDocument(olderVersionId!),
+  });
+
   return (
     <div className="mx-auto flex max-w-5xl gap-6">
+      <LiveRegion message={announce} />
       <aside className="w-56 shrink-0">
         <h1 className="mb-3 text-sm font-semibold text-fg">Documentation</h1>
         <div className="mb-4 flex flex-col gap-1.5">
@@ -97,20 +153,46 @@ export default function DocsPage() {
           ))}
         </ul>
       </aside>
-      <main className="min-w-0 flex-1">
+      {/* A `div`, not `main`: the app shell (`layout.tsx`) already owns the
+          page's one `<main>` landmark. */}
+      <div className="min-w-0 flex-1">
         {selectedDoc.data ? (
-          <Card className="p-6">
-            <div className="markdown-body max-w-none">
-              <ReactMarkdown>{selectedDoc.data.content_md}</ReactMarkdown>
-            </div>
-          </Card>
+          <div className="flex flex-col gap-3">
+            {history.data && history.data.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-fg-muted">
+                <span>History:</span>
+                {history.data.map((v) => (
+                  <button
+                    key={v.id}
+                    onClick={() => setSelected(v.id)}
+                    className={`rounded-full border px-2 py-0.5 font-mono transition-colors ${
+                      v.id === selected
+                        ? "border-primary/50 bg-primary/10 text-primary"
+                        : "border-white/10 text-fg-secondary hover:bg-white/5"
+                    }`}
+                  >
+                    v{v.version}
+                  </button>
+                ))}
+              </div>
+            )}
+            <DocViewer
+              key={selectedDoc.data.id}
+              doc={selectedDoc.data}
+              previous={
+                previousDoc.data
+                  ? { version: previousDoc.data.version, content_md: previousDoc.data.content_md }
+                  : null
+              }
+            />
+          </div>
         ) : (
           <Card className="p-10 text-center text-sm text-fg-secondary">
             Generate a document — the AI writes it from your project&apos;s real
             datasets, models, and runs.
           </Card>
         )}
-      </main>
+      </div>
     </div>
   );
 }

@@ -1,9 +1,30 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
+import "katex/dist/katex.min.css";
+import { useMemo } from "react";
 
 import { Badge, Card } from "@/components/ui";
 import { api } from "@/lib/api/client";
+import { renderLatex } from "@/lib/latex";
+
+/** The layer's formula, typeset with KaTeX. If it can't be rendered (or was
+ * rejected as unsafe) the plain source is shown instead of an error. */
+function Formula({ latex }: { latex: string }) {
+  const html = useMemo(() => renderLatex(latex), [latex]);
+  if (html === null) {
+    return <p className="mt-1 font-mono text-[11px] text-fg-muted">{latex}</p>;
+  }
+  return (
+    <div
+      // Left-aligned and slightly smaller: centered display math that overflows
+      // a narrow panel would clip on both sides and be partly unreachable.
+      className="mt-1 overflow-x-auto pb-1 text-fg [&_.katex]:text-[0.95em] [&_.katex-display]:my-1 [&_.katex-display]:text-left [&_.katex-display>.katex]:text-left"
+      // KaTeX output for untrusted input (trust: false, size/expansion limits).
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+}
 
 /** Learning-mode explainer for one layer type (FR-17.2): what it does, its
  * cost, alternatives and best practices. Curated for the supported layer set;
@@ -39,9 +60,7 @@ export function LayerExplainer({ layerType }: { layerType: string }) {
       <div>
         <p className="text-xs font-medium uppercase tracking-wide text-fg-muted">Operation</p>
         <p className="font-mono text-sm text-fg-secondary">{e.operation}</p>
-        {e.operation_latex && (
-          <p className="mt-1 font-mono text-[11px] text-fg-muted">{e.operation_latex}</p>
-        )}
+        {e.operation_latex && <Formula latex={e.operation_latex} />}
       </div>
       <div>
         <p className="text-xs font-medium uppercase tracking-wide text-fg-muted">Cost</p>

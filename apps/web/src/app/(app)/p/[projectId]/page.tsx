@@ -6,17 +6,21 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 
+import { ApiKeysCard } from "@/components/api-keys-card";
+import { OverviewCards } from "@/components/overview-cards";
+import { ProjectSettings } from "@/components/project-settings";
 import { TeamCard } from "@/components/team-card";
 import { Badge, Card } from "@/components/ui";
+import { activityTone, actorLabel, describeEvent, relativeTime } from "@/lib/activity";
 import { api } from "@/lib/api/client";
 import { studioSocket } from "@/lib/ws";
 
-const EVENT_LABELS: Record<string, string> = {
-  "project.created": "created the project",
-  "project.updated": "updated the project",
-  "member.added": "joined the project",
-  "job.status_changed": "job status changed",
-};
+const TONE_DOT = {
+  default: "bg-white/25",
+  success: "bg-success",
+  warning: "bg-warning",
+  danger: "bg-danger",
+} as const;
 
 export default function ProjectPage() {
   const { projectId } = useParams<{ projectId: string }>();
@@ -33,6 +37,19 @@ export default function ProjectPage() {
       return data;
     },
   });
+
+  // Same key and shape as TeamCard's query, so the cache is shared.
+  const members = useQuery({
+    queryKey: ["members", projectId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}/members", {
+        params: { path: { project_id: projectId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+  const memberName = (userId: string) => members.data?.find((m) => m.user_id === userId)?.name;
 
   const activity = useQuery({
     queryKey: ["activity", projectId],
@@ -89,6 +106,8 @@ export default function ProjectPage() {
         )}
       </div>
 
+      <OverviewCards projectId={projectId} />
+
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <Card className="p-5 lg:col-span-2">
           <h2 className="mb-4 text-sm font-medium text-fg-secondary">Activity</h2>
@@ -103,25 +122,35 @@ export default function ProjectPage() {
                 animate={{ opacity: 1 }}
                 className="flex items-baseline justify-between gap-4 rounded-lg px-3 py-2 hover:bg-white/4"
               >
-                <span className="text-sm text-fg">
-                  <span className="font-mono text-xs text-accent">
-                    {item.event}
-                  </span>{" "}
-                  <span className="text-fg-secondary">
-                    {EVENT_LABELS[item.event] ?? ""}
-                    {item.event === "job.status_changed" &&
-                      ` → ${String(item.payload.status ?? "")}`}
+                <span className="flex min-w-0 items-baseline gap-2 text-sm">
+                  <span
+                    aria-hidden
+                    className={`size-1.5 shrink-0 translate-y-[-1px] rounded-full ${
+                      TONE_DOT[activityTone(item.event, item.payload)]
+                    }`}
+                  />
+                  <span className="min-w-0 text-fg-secondary">
+                    <span className="font-medium text-fg">{actorLabel(item, memberName)}</span>{" "}
+                    {describeEvent(item.event, item.payload, { memberName, actorId: item.actor_id })}
                   </span>
                 </span>
-                <time className="shrink-0 text-xs text-fg-muted">
-                  {new Date(item.created_at).toLocaleTimeString()}
+                <time
+                  dateTime={item.created_at}
+                  title={new Date(item.created_at).toLocaleString()}
+                  className="shrink-0 text-xs text-fg-muted"
+                >
+                  {relativeTime(item.created_at)}
                 </time>
               </motion.li>
             ))}
           </ul>
         </Card>
 
-        <TeamCard projectId={projectId} myRole={project.data.role} />
+        <div className="flex flex-col gap-6">
+          <TeamCard projectId={projectId} myRole={project.data.role} />
+          <ApiKeysCard projectId={projectId} />
+          <ProjectSettings project={project.data} role={project.data.role} />
+        </div>
       </div>
     </div>
   );
