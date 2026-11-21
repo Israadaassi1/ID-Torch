@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api import quotas
 from studio_api.agent import llm_client
 from studio_api.experiments.significance import (
     SignificanceResult,
@@ -139,7 +140,7 @@ async def compare_runs(
     ]
 
     narrative: ComparisonNarrative | None = None
-    if llm_client.is_configured():
+    if llm_client.is_configured() and await quotas.ai_quota_ok(session, project_id):
         narrative, usage = await llm_client.generate_structured(
             ComparisonNarrative,
             system=SYSTEM_PROMPT,

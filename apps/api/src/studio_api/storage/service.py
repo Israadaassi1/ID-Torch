@@ -27,7 +27,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("studio.storage")
 
-Bucket = Literal["datasets", "code", "runs", "viz", "exports", "bundles", "predlogs", "docs"]
+Bucket = Literal[
+    "datasets", "code", "runs", "viz", "exports", "bundles", "predlogs", "docs", "backups"
+]
 BUCKETS: tuple[Bucket, ...] = (
     "datasets",
     "code",
@@ -37,6 +39,7 @@ BUCKETS: tuple[Bucket, ...] = (
     "bundles",
     "predlogs",
     "docs",
+    "backups",  # R1.4: daily DB dumps (jobs/backup.py)
 )
 
 DEFAULT_URL_TTL_SECONDS = 15 * 60  # docs/08-security.md §4: short-lived presigned URLs
@@ -193,6 +196,23 @@ def presign_upload_part(
     )
 
 
+async def list_uploaded_parts(bucket: Bucket, key: str, upload_id: str) -> list[tuple[int, str]]:
+    """Parts S3 already has for this multipart upload: [(part_number, etag), ...].
+    Lets a resumed client skip parts it already sent, instead of re-uploading
+    the whole file after a dropped connection or a page reload (FR-3.1)."""
+
+    def _list() -> list[tuple[int, str]]:
+        parts: list[tuple[int, str]] = []
+        paginator = s3().get_paginator("list_parts")
+        for page in paginator.paginate(Bucket=bucket, Key=key, UploadId=upload_id):
+            for part in page.get("Parts", []):
+                if "PartNumber" in part and "ETag" in part:
+                    parts.append((part["PartNumber"], part["ETag"]))
+        return parts
+
+    return await asyncio.to_thread(_list)
+
+
 async def complete_multipart_upload(
     bucket: Bucket, key: str, upload_id: str, parts: list[tuple[int, str]]
 ) -> None:
@@ -273,8 +293,12 @@ def _browser_cors() -> "CORSConfigurationTypeDef":
 
 
 async def ensure_buckets() -> None:
-    """Create missing buckets + set browser-upload CORS (dev/CI convenience;
-    prod uses provisioning)."""
+    """Create missing buckets + set browser-upload CORS + enable versioning
+    (dev/CI convenience; prod uses provisioning). Versioning (R1.4, NFR-3)
+    means an overwrite or delete through this app is recoverable — e.g. a
+    dataset re-upload to the same key, or any object this app's own
+    `delete_object`/`delete_prefix` removes — rather than losing the prior
+    object permanently the moment a new one lands on the same key."""
 
     def _ensure() -> None:
         client = s3()
@@ -294,6 +318,15 @@ async def ensure_buckets() -> None:
             except ClientError:
                 logger.warning(
                     "could not set bucket CORS (browser uploads may fail)",
+                    extra={"extra_fields": {"bucket": bucket}},
+                )
+            try:
+                client.put_bucket_versioning(
+                    Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}
+                )
+            except ClientError:
+                logger.warning(
+                    "could not enable bucket versioning",
                     extra={"extra_fields": {"bucket": bucket}},
                 )
 

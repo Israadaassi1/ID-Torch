@@ -188,6 +188,27 @@ async def set_rate_limit(
     return deployment
 
 
+async def set_sampling_rate(
+    session: AsyncSession, deployment: Deployment, rate: float, actor_id: uuid.UUID
+) -> Deployment:
+    """R6.4: trades monitoring precision for storage/query cost on a noisy
+    endpoint — checked in monitor.service.log_prediction, which always
+    logs an error regardless, so this never hides a real problem, only
+    thins out routine successful traffic."""
+    deployment.config = {**(deployment.config or {}), "sampling_rate": rate}
+    session.add(deployment)
+    await session.commit()
+    await session.refresh(deployment)
+    await audit(
+        session,
+        "deployment.sampling_rate_changed",
+        actor_id=actor_id,
+        target=f"deployment:{deployment.id}",
+        payload={"sampling_rate": rate},
+    )
+    return deployment
+
+
 async def create_endpoint_key(
     session: AsyncSession, deployment: Deployment, name: str, actor_id: uuid.UUID
 ) -> tuple[EndpointKey, str]:

@@ -17,6 +17,7 @@ make test    # run the backend suite in a throwaway api container
 | web | http://localhost:3000 | Next.js dev server (`target: dev`) |
 | api | http://localhost:8000/docs | FastAPI + Swagger; runs migrations on start |
 | worker | — | one Celery worker on `training,analysis,build` |
+| beat | — | the Celery beat process — fires every scheduled task in `celery_app.py`'s `beat_schedule` (drift checks, job reaper, project purge, daily DB backups, R1.4). Without it running somewhere, those features are wired up but never actually fire — this was missing from both compose files until 2026-10-12. |
 | postgres | localhost:5433 | matches `settings.py` host default |
 | minio | http://localhost:9001 | console; S3 API on :9000 |
 | mailpit | http://localhost:8025 | catches outbound email |

@@ -2,11 +2,21 @@
 sample and return its confidence distribution. Deliberately lighter than
 the explain worker — no background job, no full dataset re-download, just
 the checkpoint + model.py + (for images) the class list already sitting on
-the dataset version row."""
+the dataset version row.
 
-import base64
-import importlib.util
-import io
+Runs the user's `model.py` in a subprocess (R1.1), not `exec_module`-ed into
+this process — see `predict_script.py` for why that script has no
+`studio_api` import of its own. This was the more exposed of the two
+in-process model executions the roadmap flagged (docs/11-remaining-roadmap.md
+finding #1): a prediction inspector call is user-initiated and synchronous,
+not a background job — nothing about this environment's trust boundary
+protected the API process from it before this.
+"""
+
+import asyncio
+import json
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -14,154 +24,42 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.errors import ApiError
+from studio_api.explain.predict_script import PREDICT_SCRIPT
 from studio_api.mlmodels.service import load_snapshot
 from studio_api.models import Dataset, DatasetVersion, Modality, ModelVersion, RegistryVersion
+from studio_api.sandbox_env import child_env
+from studio_api.sandbox_runner import resolve_launch
 from studio_api.storage import service as storage
 
-
-def _load_model(workspace: Path, entrypoint: str) -> Any:
-    import torch
-
-    entry_file, entry_attr = entrypoint.split(":")
-    spec = importlib.util.spec_from_file_location("usermodel", workspace / entry_file)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    model = getattr(module, entry_attr)()
-    state = torch.load(workspace / "checkpoint.pt", map_location="cpu", weights_only=True)
-    model.load_state_dict(state)
-    model.eval()
-    return model
+TIMEOUT_SECONDS = 30
+MAX_STDERR_CHARS = 2000
 
 
-def _predict_tabular(workspace: Path, entrypoint: str, inputs: list[float]) -> dict[str, Any]:
-    import torch
-
-    model = _load_model(workspace, entrypoint)
-    with torch.no_grad():
-        logits = model(torch.tensor([inputs], dtype=torch.float32))
-        probs = torch.softmax(logits, dim=-1)[0].tolist()
-    predicted = int(max(range(len(probs)), key=lambda i: probs[i]))
-    return {
-        "predicted_class": predicted,
-        "confidence": round(probs[predicted], 4),
-        "probabilities": [round(p, 4) for p in probs],
-    }
-
-
-def _explain_image_sample(
-    model: Any, tensor: Any, original_rgb_image: Any, method: str
-) -> tuple[int, list[float], dict[str, str]]:
-    """Grad-CAM / saliency for the exact uploaded sample (FR-11.5) — the same
-    attribution core as explain/worker.py's dataset-sample explainer
-    (_image_attribution_explain), against this one ad-hoc tensor instead of
-    walking stored dataset images. Needs a version of the tensor that
-    requires grad, so the caller must not have run this under
-    torch.no_grad()."""
-    import numpy as np
-    import torch
-    from captum.attr import LayerAttribution, LayerGradCam, Saliency
-
-    from studio_api.explain.worker import (
-        _last_conv_layer,
-        _normalize_heat,
-        _overlay,
-        _png_data_uri,
-    )
-
-    height, width = tensor.shape[-2], tensor.shape[-1]
-    grad_tensor = tensor.clone().requires_grad_()
-    target_layer = _last_conv_layer(model) if method == "grad_cam" else None
-    attributor = LayerGradCam(model, target_layer) if method == "grad_cam" else Saliency(model)
-
-    logits = model(grad_tensor)
-    probs = torch.softmax(logits, dim=-1)[0].tolist()
-    predicted = int(max(range(len(probs)), key=lambda i: probs[i]))
-
-    if method == "grad_cam":
-        cam = attributor.attribute(grad_tensor, target=predicted, relu_attributions=True)
-        cam = LayerAttribution.interpolate(cam, (height, width))
-        heat = cam[0, 0].detach().numpy()
-    else:
-        grads = attributor.attribute(grad_tensor, target=predicted, abs=True)
-        heat = grads[0].detach().numpy().max(axis=0)  # max over channels
-
-    heat = _normalize_heat(heat)
-    base_rgb = np.asarray(original_rgb_image, dtype="float32")
-    overlay = _overlay(base_rgb, heat)
-    png = {
-        "original_png": _png_data_uri(np.asarray(original_rgb_image)),
-        "heatmap_png": _png_data_uri(overlay),
-    }
-    return predicted, probs, png
-
-
-def _predict_image(
-    workspace: Path, entrypoint: str, image_base64: str,
-    input_shape: list[int], classes: list[str], explain_method: str | None = None,
-) -> dict[str, Any]:
-    import numpy as np
-    import torch
-    from PIL import Image
-
-    channels, height, width = input_shape
-    raw = base64.b64decode(image_base64)
-    mode = "L" if channels == 1 else "RGB"
-    image = Image.open(io.BytesIO(raw)).convert(mode).resize((width, height))
-    array = np.asarray(image, dtype="float32") / 255.0
-    array = array[None, :, :] if channels == 1 else array.transpose(2, 0, 1)
-    x = torch.from_numpy(array.copy()).unsqueeze(0)
-
-    model = _load_model(workspace, entrypoint)
-    png: dict[str, str] = {}
-    if explain_method:
-        predicted, probs, png = _explain_image_sample(
-            model, x, image.convert("RGB"), explain_method
+def _run_predict_script(workspace: Path, inputs: dict[str, Any]) -> dict[str, Any]:
+    (workspace / "inputs.json").write_text(json.dumps(inputs, default=str), encoding="utf-8")
+    (workspace / "predict_runner.py").write_text(PREDICT_SCRIPT, encoding="utf-8")
+    launch = resolve_launch(workspace, [sys.executable, "predict_runner.py"])
+    try:
+        proc = subprocess.run(
+            launch.argv, cwd=launch.cwd, capture_output=True, text=True,
+            timeout=TIMEOUT_SECONDS, env=child_env(launch.extra_env),
         )
-    else:
-        with torch.no_grad():
-            logits = model(x)
-            probs = torch.softmax(logits, dim=-1)[0].tolist()
-        predicted = int(max(range(len(probs)), key=lambda i: probs[i]))
-    label = classes[predicted] if predicted < len(classes) else str(predicted)
-    return {
-        "predicted_class": label,
-        "confidence": round(probs[predicted], 4),
-        "probabilities": [round(p, 4) for p in probs],
-        "classes": classes,
-        **png,
-    }
-
-
-def _tokenize(text: str) -> list[str]:
-    import re
-
-    return re.findall(r"[a-z0-9]+", text.lower())
-
-
-def _predict_text(workspace: Path, entrypoint: str, text: str) -> dict[str, Any]:
-    import json
-
-    import torch
-
-    state = json.loads((workspace / "vocab.json").read_text(encoding="utf-8"))
-    vocab, classes, seq_len = state["vocab"], state["classes"], state["seq_len"]
-    unk, pad = vocab.get("<unk>", 1), vocab.get("<pad>", 0)
-    ids = [vocab.get(tok, unk) for tok in _tokenize(text)][:seq_len]
-    ids += [pad] * (seq_len - len(ids))
-
-    model = _load_model(workspace, entrypoint)
-    with torch.no_grad():
-        logits = model(torch.tensor([ids], dtype=torch.long))
-        probs = torch.softmax(logits, dim=-1)[0].tolist()
-    predicted = int(max(range(len(probs)), key=lambda i: probs[i]))
-    label = classes[predicted] if predicted < len(classes) else str(predicted)
-    return {
-        "predicted_class": label,
-        "confidence": round(probs[predicted], 4),
-        "probabilities": [round(p, 4) for p in probs],
-        "classes": classes,
-    }
+    except subprocess.TimeoutExpired as exc:
+        raise ApiError(
+            "sandbox.timeout", f"Prediction timed out after {TIMEOUT_SECONDS}s.", 504
+        ) from exc
+    result_path = workspace / "result.json"
+    if proc.returncode != 0 or not result_path.exists():
+        raise ApiError(
+            "sandbox.failed",
+            "The model's own code raised an error while predicting.",
+            409,
+            {"stderr": proc.stderr[-MAX_STDERR_CHARS:]},
+        )
+    result: dict[str, Any] = json.loads(result_path.read_text(encoding="utf-8"))
+    if result.get("validation_error"):
+        raise ApiError("validation.failed", str(result["error"]), 422)
+    return result
 
 
 async def predict_sample(
@@ -185,8 +83,6 @@ async def predict_sample(
 
     files = await load_snapshot(model_version.code_snapshot_key)
 
-    import asyncio
-
     with tempfile.TemporaryDirectory() as tmp:
         workspace = Path(tmp)
         for path, content in files.items():
@@ -209,15 +105,15 @@ async def predict_sample(
                 if dataset_version is not None
                 else None
             ) or []
-            explain_method = payload.get("explain_method")
-            try:
-                return await asyncio.to_thread(
-                    _predict_image, workspace, model_version.entrypoint,
-                    image_base64, input_shape, classes, explain_method,
-                )
-            except ValueError as exc:
-                # e.g. grad_cam requested on a model with no Conv2d layer.
-                raise ApiError("validation.failed", str(exc), 422) from exc
+            inputs = {
+                "mode": "image",
+                "entrypoint": model_version.entrypoint,
+                "image_base64": image_base64,
+                "input_shape": input_shape,
+                "classes": classes,
+                "explain_method": payload.get("explain_method"),
+            }
+            return await asyncio.to_thread(_run_predict_script, workspace, inputs)
 
         if is_text:
             text = payload.get("text")
@@ -225,13 +121,20 @@ async def predict_sample(
                 raise ApiError("validation.failed", "text is required for text models.", 422)
             vocab_key = registry_version.checkpoint_key.rsplit("/", 1)[0] + "/vocab.json"
             await storage.download_to("runs", vocab_key, str(workspace / "vocab.json"))
-            return await asyncio.to_thread(
-                _predict_text, workspace, model_version.entrypoint, str(text)
-            )
+            inputs = {
+                "mode": "text",
+                "entrypoint": model_version.entrypoint,
+                "text": str(text),
+                "explain_method": payload.get("explain_method"),
+            }
+            return await asyncio.to_thread(_run_predict_script, workspace, inputs)
 
-        inputs = payload.get("inputs")
-        if not inputs:
+        raw_inputs = payload.get("inputs")
+        if not raw_inputs:
             raise ApiError("validation.failed", "inputs is required for tabular models.", 422)
-        return await asyncio.to_thread(
-            _predict_tabular, workspace, model_version.entrypoint, [float(v) for v in inputs]
-        )
+        inputs = {
+            "mode": "tabular",
+            "entrypoint": model_version.entrypoint,
+            "inputs": [float(v) for v in raw_inputs],
+        }
+        return await asyncio.to_thread(_run_predict_script, workspace, inputs)

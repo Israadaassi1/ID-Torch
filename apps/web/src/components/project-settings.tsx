@@ -17,12 +17,33 @@ import {
 import { describeSettingsChange } from "@/lib/settings-history";
 import type { Role } from "@/lib/team";
 
+type ProjectSettings = {
+  auto_approve_agent: boolean;
+  require_prod_approval: boolean;
+  // Optional, matching what the API actually returns: an unset quota is absent
+  // from the JSONB settings blob rather than present-and-null, so the generated
+  // schema types these as `?: number | null`. They were declared required here,
+  // which only typechecked while `schema.d.ts` was stale — regenerating it for
+  // the code-edit endpoint surfaced the drift (2026-11-18).
+  quota_ai_tokens_per_day?: number | null;
+  quota_storage_bytes?: number | null;
+  quota_training_minutes_per_day?: number | null;
+};
+
 type Project = {
   id: string;
   name: string;
   description: string | null;
   archived_at: string | null;
-  settings: { auto_approve_agent: boolean; require_prod_approval: boolean };
+  settings: ProjectSettings;
+};
+
+type SettingsUpdate = {
+  auto_approve_agent?: boolean;
+  require_prod_approval?: boolean;
+  quota_ai_tokens_per_day?: number | null;
+  quota_storage_bytes?: number | null;
+  quota_training_minutes_per_day?: number | null;
 };
 
 /** Rename, archive and delete a project (FR-1.4). Renders nothing for roles
@@ -82,7 +103,7 @@ function SettingsForm({ project, canDelete }: { project: Project; canDelete: boo
   });
 
   const updateSettings = useMutation({
-    mutationFn: async (body: { auto_approve_agent?: boolean; require_prod_approval?: boolean }) => {
+    mutationFn: async (body: SettingsUpdate) => {
       const { error } = await api.PATCH("/api/v1/projects/{project_id}/settings", {
         params: { path: { project_id: project.id } },
         body,
@@ -93,14 +114,62 @@ function SettingsForm({ project, canDelete }: { project: Project; canDelete: boo
       setError(null);
       refresh();
       void queryClient.invalidateQueries({ queryKey: ["project-settings-history", project.id] });
+      void queryClient.invalidateQueries({ queryKey: ["project-usage", project.id] });
       const changed = Object.fromEntries(
-        Object.entries(body).filter((e): e is [string, boolean] => e[1] !== undefined),
+        Object.entries(body).filter((e): e is [string, boolean | number | null] => e[1] !== undefined),
       );
       const description = describeSettingsChange(changed);
       setAnnounce(description.charAt(0).toUpperCase() + description.slice(1) + ".");
     },
     onError: (e) => setError(errorMessage(e)),
   });
+
+  const usage = useQuery({
+    queryKey: ["project-usage", project.id],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}/usage", {
+        params: { path: { project_id: project.id } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const [aiQuotaDraft, setAiQuotaDraft] = useState(
+    project.settings.quota_ai_tokens_per_day?.toString() ?? "",
+  );
+  const [storageQuotaDraft, setStorageQuotaDraft] = useState(
+    project.settings.quota_storage_bytes != null
+      ? Math.round(project.settings.quota_storage_bytes / 1024 ** 3).toString()
+      : "",
+  );
+  const [trainingQuotaDraft, setTrainingQuotaDraft] = useState(
+    project.settings.quota_training_minutes_per_day?.toString() ?? "",
+  );
+
+  const saveQuotas = () => {
+    const next = {
+      quota_ai_tokens_per_day: aiQuotaDraft.trim() === "" ? null : Number(aiQuotaDraft),
+      quota_storage_bytes:
+        storageQuotaDraft.trim() === "" ? null : Number(storageQuotaDraft) * 1024 ** 3,
+      quota_training_minutes_per_day:
+        trainingQuotaDraft.trim() === "" ? null : Number(trainingQuotaDraft),
+    };
+    // Only send fields that actually changed — a batch "Save quotas" button
+    // covering three independent fields shouldn't re-announce (or re-audit,
+    // via settings history) the two the user didn't touch.
+    const body: SettingsUpdate = {};
+    if (next.quota_ai_tokens_per_day !== project.settings.quota_ai_tokens_per_day) {
+      body.quota_ai_tokens_per_day = next.quota_ai_tokens_per_day;
+    }
+    if (next.quota_storage_bytes !== project.settings.quota_storage_bytes) {
+      body.quota_storage_bytes = next.quota_storage_bytes;
+    }
+    if (next.quota_training_minutes_per_day !== project.settings.quota_training_minutes_per_day) {
+      body.quota_training_minutes_per_day = next.quota_training_minutes_per_day;
+    }
+    if (Object.keys(body).length > 0) updateSettings.mutate(body);
+  };
 
   const history = useQuery({
     queryKey: ["project-settings-history", project.id],
@@ -189,6 +258,48 @@ function SettingsForm({ project, canDelete }: { project: Project; canDelete: boo
           disabled={updateSettings.isPending}
           onChange={(v) => updateSettings.mutate({ require_prod_approval: v })}
         />
+      </div>
+
+      <div className="mt-5 flex flex-col gap-3 border-t border-white/8 pt-4">
+        <h3 className="text-sm font-medium text-fg-secondary">Usage &amp; quotas</h3>
+        <p className="text-xs text-fg-muted">
+          Leave a field blank for unlimited. Daily quotas reset at midnight UTC.
+        </p>
+        <QuotaRow
+          label="AI tokens / day"
+          draft={aiQuotaDraft}
+          onDraftChange={setAiQuotaDraft}
+          used={
+            usage.data?.ai_tokens_per_day ? Math.round(usage.data.ai_tokens_per_day.used) : null
+          }
+          usedLabel={(n) => n.toLocaleString()}
+        />
+        <QuotaRow
+          label="Storage (GB)"
+          draft={storageQuotaDraft}
+          onDraftChange={setStorageQuotaDraft}
+          used={usage.data?.storage_bytes ? usage.data.storage_bytes.used / 1024 ** 3 : null}
+          usedLabel={(n) => `${n.toFixed(2)} GB`}
+        />
+        <QuotaRow
+          label="Training minutes / day"
+          draft={trainingQuotaDraft}
+          onDraftChange={setTrainingQuotaDraft}
+          used={
+            usage.data?.training_minutes_per_day
+              ? Math.round(usage.data.training_minutes_per_day.used)
+              : null
+          }
+          usedLabel={(n) => n.toLocaleString()}
+        />
+        <Button
+          variant="ghost"
+          className="self-start"
+          disabled={updateSettings.isPending}
+          onClick={saveQuotas}
+        >
+          {updateSettings.isPending ? "Saving…" : "Save quotas"}
+        </Button>
       </div>
 
       {history.data && history.data.length > 0 && (
@@ -295,6 +406,45 @@ function SettingToggle({
           }`}
         />
       </button>
+    </div>
+  );
+}
+
+/** One quota dimension (NFR-7): today's usage (once loaded) alongside an
+ * editable limit. Blank means unlimited — saved as `null`, not 0, so an
+ * empty field can't be mistaken for "allow nothing". */
+function QuotaRow({
+  label,
+  draft,
+  onDraftChange,
+  used,
+  usedLabel,
+}: {
+  label: string;
+  draft: string;
+  onDraftChange: (value: string) => void;
+  used: number | null;
+  usedLabel: (used: number) => string;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <div>
+        <p className="text-sm text-fg">{label}</p>
+        <p className="text-xs text-fg-muted">
+          {used === null ? "Loading…" : `${usedLabel(used)} used today`}
+        </p>
+      </div>
+      <div className="w-28">
+        <Input
+          type="number"
+          min={0}
+          inputMode="numeric"
+          placeholder="Unlimited"
+          value={draft}
+          onChange={(e) => onDraftChange(e.target.value)}
+          className="text-right"
+        />
+      </div>
     </div>
   );
 }

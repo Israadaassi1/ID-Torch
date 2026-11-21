@@ -70,6 +70,12 @@ jobs:
         run: uv run pytest -q
       - name: OpenAPI contract diff
         run: uv run python scripts/check_openapi_contract.py
+      - name: Dependency vulnerability scan
+        # --with, not a project dependency: keeps uv.lock untouched, so
+        # `uv sync --frozen` above stays the source of truth for what this
+        # scans. Fails the build on any known vulnerability with a fix
+        # available (pip-audit's default; R1.7).
+        run: uv run --with pip-audit pip-audit
 
   web:
     name: Web — lint, typecheck, test, build
@@ -91,3 +97,99 @@ jobs:
         run: pnpm --filter web test
       - name: Build
         run: pnpm --filter web build
+      - name: Dependency vulnerability scan
+        # --prod + critical-only: several HIGH findings live inside next's
+        # own vendored transitive deps (browserslist, source-map-js via
+        # postcss) with no independently-patchable version this project
+        # controls — gating on those would keep this red until Next.js
+        # itself re-vendors them, for CVEs this repo can't act on. critical
+        # is 0 today (verified after bumping next to 16.3.8, which fixed
+        # the one critical/real runtime CVE here, a Next.js image-optimization
+        # SSRF) and dev-only tooling (eslint-plugin-import, tailwindcss) is
+        # excluded by --prod since those never ship to users.
+        run: pnpm audit --audit-level=critical --prod
+
+  e2e:
+    name: E2E — browser smoke suite
+    runs-on: ubuntu-latest
+    needs: [api, web]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: studio
+          POSTGRES_PASSWORD: studio
+          POSTGRES_DB: studio
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U studio -d studio"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      STUDIO_DATABASE_URL: postgresql+asyncpg://studio:studio@localhost:5432/studio
+      STUDIO_REDIS_URL: redis://localhost:6379/0
+      STUDIO_RATE_LIMIT_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start MinIO
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=studio -e MINIO_ROOT_PASSWORD=studio-secret \
+            minio/minio server /data
+          timeout 60 bash -c 'until curl -sf http://localhost:9000/minio/health/live; do sleep 1; done'
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: apps/api/uv.lock
+      - name: API — install and migrate
+        working-directory: apps/api
+        run: |
+          uv sync --frozen
+          uv run alembic upgrade head
+      - name: API — start in the background
+        working-directory: apps/api
+        run: |
+          nohup uv run uvicorn studio_api.main:app --port 8000 > ../../api.log 2>&1 &
+          timeout 60 bash -c 'until curl -sf http://localhost:8000/api/v1/health; do sleep 1; done'
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Web — install, build, and start in the background
+        # No NEXT_PUBLIC_API_URL override: the client defaults to
+        # localhost:8000, which is exactly where the API above is listening.
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter web build
+          nohup pnpm --filter web start -- -p 3000 > web.log 2>&1 &
+          timeout 60 bash -c 'until curl -sf http://localhost:3000; do sleep 1; done'
+      - name: Install Playwright browsers
+        run: pnpm --filter web exec playwright install --with-deps chromium
+      - name: Run the smoke suite
+        run: pnpm --filter web e2e
+      - name: Upload API/web logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-server-logs
+          path: |
+            api.log
+            web.log
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: apps/web/playwright-report/

@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, status
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +17,7 @@ from studio_api.auth.deps import CurrentUser
 from studio_api.db import get_session
 from studio_api.deploy import inference
 from studio_api.deploy import service as deploy_service
+from studio_api.deploy.openapi_doc import build_endpoint_openapi
 from studio_api.errors import ApiError
 from studio_api.models import (
     BuildStatus,
@@ -29,6 +31,7 @@ from studio_api.models import (
 )
 from studio_api.models.project import ROLE_ORDER
 from studio_api.projects.deps import ProjectCtx, require_project_role
+from studio_api.storage import service as storage
 
 router = APIRouter(tags=["deployments"])
 serving = APIRouter(tags=["serving"])
@@ -52,6 +55,10 @@ class SetRateLimitRequest(BaseModel):
     rate_limit_per_minute: int | None = Field(default=None, ge=1, le=100_000)
 
 
+class SetSamplingRateRequest(BaseModel):
+    sampling_rate: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
 class DeploymentResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -63,6 +70,7 @@ class DeploymentResponse(BaseModel):
     active_build_id: uuid.UUID | None
     previous_build_id: uuid.UUID | None
     rate_limit_per_minute: int | None
+    sampling_rate: float
     created_at: datetime
 
 
@@ -90,13 +98,30 @@ class PredictRequest(BaseModel):
 
 
 class BuildResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
     id: uuid.UUID
     registry_version_id: uuid.UUID
     status: BuildStatus
     error: str | None
     created_at: datetime
+    # R3.3 export UI: the parity report (torchscript_parity_max_abs,
+    # onnx_parity_max_abs, onnx_included, output_shape, ok) build.py already
+    # computes and stores on every build — never exposed until now.
+    smoke_report: dict[str, Any] | None
+    has_torchscript: bool
+    has_onnx: bool
+
+    @classmethod
+    def from_build(cls, build: DeploymentBuild) -> "BuildResponse":
+        return cls(
+            id=build.id,
+            registry_version_id=build.registry_version_id,
+            status=build.status,
+            error=build.error,
+            created_at=build.created_at,
+            smoke_report=build.smoke_report,
+            has_torchscript=bool(build.torchscript_key),
+            has_onnx=bool(build.onnx_key),
+        )
 
 
 async def _resolve_deployment(
@@ -171,7 +196,71 @@ async def list_builds(
         .where(DeploymentBuild.deployment_id == deployment_id)
         .order_by(DeploymentBuild.created_at.desc())
     )
-    return [BuildResponse.model_validate(b) for b in rows.all()]
+    return [BuildResponse.from_build(b) for b in rows.all()]
+
+
+@router.get("/deployments/{deployment_id}/bundle")
+async def download_bundle(
+    deployment_id: uuid.UUID, user: CurrentUser, session: Session
+) -> RedirectResponse:
+    """FR-13.6: a downloadable, self-contained alternative to the managed
+    endpoint, built from the active build's own artifacts."""
+    deployment = await _resolve_deployment(session, deployment_id, user.id, Role.viewer)
+    if deployment.active_build_id is None:
+        raise ApiError("resource.conflict", "This deployment has no build yet.", 409)
+    build = await session.get(DeploymentBuild, deployment.active_build_id)
+    if build is None or not build.bundle_key:
+        raise ApiError("resource.not_found", "This build has no self-host bundle.", 404)
+    url = storage.presign_get(
+        "bundles", build.bundle_key, download_name=f"{deployment.slug}-self-host.zip"
+    )
+    return RedirectResponse(url, status_code=307)
+
+
+async def _resolve_build_artifact(
+    session: AsyncSession,
+    deployment_id: uuid.UUID,
+    build_id: uuid.UUID,
+    user_id: uuid.UUID,
+    key_attr: str,
+    kind: str,
+) -> str:
+    """Shared lookup for the per-build export downloads below — any build
+    belonging to this deployment, not just the currently active one, so a
+    user can still get yesterday's TorchScript file after a redeploy."""
+    deployment = await _resolve_deployment(session, deployment_id, user_id, Role.viewer)
+    build = await session.get(DeploymentBuild, build_id)
+    if build is None or build.deployment_id != deployment.id:
+        raise ApiError("resource.not_found", "Build not found.", 404)
+    key = getattr(build, key_attr)
+    if not key:
+        raise ApiError("resource.not_found", f"This build has no {kind} artifact.", 404)
+    return str(key)
+
+
+@router.get("/deployments/{deployment_id}/builds/{build_id}/torchscript")
+async def download_torchscript(
+    deployment_id: uuid.UUID, build_id: uuid.UUID, user: CurrentUser, session: Session
+) -> RedirectResponse:
+    """R3.3 export UI: direct access to one build's exported artifact,
+    independent of the self-host bundle (FR-13.6) — someone who just wants
+    the raw TorchScript file shouldn't have to unzip a bundle for it."""
+    key = await _resolve_build_artifact(
+        session, deployment_id, build_id, user.id, "torchscript_key", "TorchScript"
+    )
+    url = storage.presign_get("exports", key, download_name="model.ts")
+    return RedirectResponse(url, status_code=307)
+
+
+@router.get("/deployments/{deployment_id}/builds/{build_id}/onnx")
+async def download_onnx(
+    deployment_id: uuid.UUID, build_id: uuid.UUID, user: CurrentUser, session: Session
+) -> RedirectResponse:
+    key = await _resolve_build_artifact(
+        session, deployment_id, build_id, user.id, "onnx_key", "ONNX"
+    )
+    url = storage.presign_get("exports", key, download_name="model.onnx")
+    return RedirectResponse(url, status_code=307)
 
 
 @router.post("/deployments/{deployment_id}/redeploy")
@@ -212,6 +301,17 @@ async def set_rate_limit(
     deployment = await _resolve_deployment(session, deployment_id, user.id, Role.editor)
     updated = await deploy_service.set_rate_limit(
         session, deployment, body.rate_limit_per_minute, user.id
+    )
+    return DeploymentResponse.model_validate(updated)
+
+
+@router.patch("/deployments/{deployment_id}/sampling-rate")
+async def set_sampling_rate(
+    deployment_id: uuid.UUID, body: SetSamplingRateRequest, user: CurrentUser, session: Session
+) -> DeploymentResponse:
+    deployment = await _resolve_deployment(session, deployment_id, user.id, Role.editor)
+    updated = await deploy_service.set_sampling_rate(
+        session, deployment, body.sampling_rate, user.id
     )
     return DeploymentResponse.model_validate(updated)
 
@@ -272,6 +372,17 @@ async def endpoint_metadata(slug: str, session: Session) -> dict[str, Any]:
     return {"slug": slug, "signature": build.signature, "runtime": "torchscript"}
 
 
+@serving.get("/endpoints/{slug}/openapi.json")
+async def endpoint_openapi(slug: str, session: Session) -> dict[str, Any]:
+    """R3.5: a minimal OpenAPI doc scoped to this one endpoint's `/predict`
+    shape, built from its build signature — for Swagger UI or client
+    codegen, as distinct from the whole app's own `/api/v1/openapi.json`."""
+    from studio_api.settings import get_settings
+
+    _deployment, build = await _load_active(session, slug)
+    return build_endpoint_openapi(slug, build.signature, get_settings().api_base_url)
+
+
 @serving.post("/endpoints/{slug}/predict")
 async def endpoint_predict(
     slug: str,
@@ -319,5 +430,8 @@ async def endpoint_predict(
         raise
     finally:
         latency_ms = (time.perf_counter() - started) * 1000
-        await log_prediction(session, deployment.id, body.inputs, result, latency_ms, is_error)
+        await log_prediction(
+            session, deployment.id, body.inputs, result, latency_ms, is_error,
+            deployment.sampling_rate,
+        )
     return result

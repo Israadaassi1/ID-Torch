@@ -184,6 +184,7 @@ function ResultView({ result }: { result: ExplanationResult }) {
     case "shap":
       return <ShapView result={result} />;
     case "grad_cam":
+    case "grad_cam_pp":
     case "saliency":
       return <HeatGrid samples={(result.samples ?? []) as HeatSample[]} layer={result.layer} />;
     case "activation_maps":
@@ -354,26 +355,85 @@ function ActivationMaps({ samples }: { samples: HeatSample[] }) {
   );
 }
 
+/** "All heads (mean)" or one specific head, within one layer. */
+type AttentionSelection = { layerIndex: number; headIndex: number | null };
+
+function weightsFor(sample: AttentionSample, selection: AttentionSelection | null): number[] {
+  if (!selection || !sample.layers) return sample.attention;
+  const layer = sample.layers.find((l) => l.layer_index === selection.layerIndex);
+  if (!layer) return sample.attention;
+  if (selection.headIndex === null) return layer.attention_mean;
+  return layer.heads.find((h) => h.head_index === selection.headIndex)?.attention ?? layer.attention_mean;
+}
+
+function TokenAttention({ tokens, weights }: { tokens: string[]; weights: number[] }) {
+  const opacity = attentionOpacity(weights);
+  return (
+    <div className="flex flex-wrap gap-1">
+      {tokens.map((tok, j) => (
+        <span
+          key={j}
+          title={`attention ${weights[j]?.toFixed(3) ?? "0"}`}
+          className="rounded px-1 py-0.5 font-mono text-[11px] text-fg"
+          style={{ backgroundColor: `rgba(124, 92, 255, ${0.08 + 0.7 * (opacity[j] ?? 0)})` }}
+        >
+          {tok}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 function AttentionView({ samples }: { samples: AttentionSample[] }) {
+  const layers = samples[0]?.layers;
+  const [selection, setSelection] = useState<AttentionSelection | null>(null);
   if (samples.length === 0) return <p className="text-xs text-fg-muted">No samples.</p>;
+
+  const active = selection ?? (layers ? { layerIndex: layers.length - 1, headIndex: null } : null);
+
   return (
     <div className="flex flex-col gap-3">
+      {layers && layers.length > 0 && (
+        <div className="flex items-center gap-2 text-xs text-fg-muted">
+          <span>Layer</span>
+          <select
+            value={active?.layerIndex ?? 0}
+            onChange={(e) =>
+              setSelection({ layerIndex: Number(e.target.value), headIndex: active?.headIndex ?? null })
+            }
+            className="rounded border border-white/10 bg-elevated px-1.5 py-0.5 text-xs text-fg"
+          >
+            {layers.map((l) => (
+              <option key={l.layer_index} value={l.layer_index}>
+                {l.layer_index + 1} of {layers.length}
+              </option>
+            ))}
+          </select>
+          <span>Head</span>
+          <select
+            value={active?.headIndex ?? "mean"}
+            onChange={(e) =>
+              setSelection({
+                layerIndex: active?.layerIndex ?? layers.length - 1,
+                headIndex: e.target.value === "mean" ? null : Number(e.target.value),
+              })
+            }
+            className="rounded border border-white/10 bg-elevated px-1.5 py-0.5 text-xs text-fg"
+          >
+            <option value="mean">All heads (mean)</option>
+            {(layers.find((l) => l.layer_index === active?.layerIndex)?.heads ?? []).map((h) => (
+              <option key={h.head_index} value={h.head_index}>
+                Head {h.head_index + 1}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       {samples.map((s, i) => {
-        const opacity = attentionOpacity(s.attention);
+        const weights = weightsFor(s, active);
         return (
           <div key={i} className="flex flex-col gap-1">
-            <div className="flex flex-wrap gap-1">
-              {s.tokens.map((tok, j) => (
-                <span
-                  key={j}
-                  title={`attention ${s.attention[j]?.toFixed(3) ?? "0"}`}
-                  className="rounded px-1 py-0.5 font-mono text-[11px] text-fg"
-                  style={{ backgroundColor: `rgba(124, 92, 255, ${0.08 + 0.7 * (opacity[j] ?? 0)})` }}
-                >
-                  {tok}
-                </span>
-              ))}
-            </div>
+            <TokenAttention tokens={s.tokens} weights={weights} />
             <span className="text-[11px] text-fg-muted">
               {s.true_class} →{" "}
               <span className={s.predicted_class === s.true_class ? "text-success" : "text-danger"}>
@@ -442,11 +502,16 @@ function PredictionInspector({
 }) {
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
-  // FR-11.5: Grad-CAM/saliency for the exact uploaded sample. Defaults on
-  // for images — the whole point of an "inspector" is seeing why, not just
-  // what; a real backward pass isn't free, so it stays a per-request choice
-  // rather than something the backend always computes.
-  const [explainMethod, setExplainMethod] = useState<"grad_cam" | "saliency" | "">("grad_cam");
+  // FR-11.5: an explanation for the exact sample just entered — Grad-CAM/
+  // saliency for images, attention for text. Defaults on for both — the
+  // whole point of an "inspector" is seeing why, not just what — and stays
+  // a per-request choice (rather than something the backend always
+  // computes) since it's extra work the caller might not always want.
+  const [explainMethod, setExplainMethod] = useState<
+    "grad_cam" | "grad_cam_pp" | "saliency" | "attention" | ""
+  >(
+    modality === "text" ? "attention" : "grad_cam",
+  );
   const fileRef = useRef<HTMLInputElement>(null);
 
   const predict = useMutation({
@@ -474,7 +539,7 @@ function PredictionInspector({
       predict.mutate({ inputs });
     } else if (modality === "text") {
       if (!text.trim()) return setError("Enter some text.");
-      predict.mutate({ text });
+      predict.mutate({ text, ...(explainMethod ? { explain_method: explainMethod } : {}) });
     }
   }
 
@@ -506,6 +571,7 @@ function PredictionInspector({
               className="rounded-lg border border-white/10 bg-elevated px-2 text-xs text-fg-secondary"
             >
               <option value="grad_cam">Explain: Grad-CAM</option>
+              <option value="grad_cam_pp">Explain: Grad-CAM++</option>
               <option value="saliency">Explain: Saliency</option>
               <option value="">No explanation</option>
             </select>
@@ -529,6 +595,17 @@ function PredictionInspector({
               placeholder={modality === "text" ? "Type a sentence" : "0.2, 1.5, -3"}
               onKeyDown={(e) => e.key === "Enter" && submit()}
             />
+            {modality === "text" && (
+              <select
+                value={explainMethod}
+                onChange={(e) => setExplainMethod(e.target.value as typeof explainMethod)}
+                aria-label="Explanation method"
+                className="rounded-lg border border-white/10 bg-elevated px-2 text-xs text-fg-secondary"
+              >
+                <option value="attention">Explain: Attention</option>
+                <option value="">No explanation</option>
+              </select>
+            )}
             <Button onClick={submit} disabled={predict.isPending}>
               Inspect
             </Button>
@@ -543,6 +620,9 @@ function PredictionInspector({
             <strong className="text-fg">{String(result.predicted_class)}</strong> ·{" "}
             {(result.confidence * 100).toFixed(1)}% confident
           </span>
+          {result.tokens && result.attention && (
+            <TokenAttention tokens={result.tokens} weights={result.attention} />
+          )}
           {(result.original_png ?? result.heatmap_png) && (
             <div className="my-1 grid w-40 grid-cols-2 gap-1.5">
               <div className="aspect-square">

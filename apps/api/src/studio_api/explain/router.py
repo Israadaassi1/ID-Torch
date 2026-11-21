@@ -32,7 +32,7 @@ class ExplainRequest(BaseModel):
     method: str = Field(
         default="permutation_importance",
         pattern=(
-            "^(permutation_importance|shap|grad_cam|saliency|activation_maps"
+            "^(permutation_importance|shap|grad_cam|grad_cam_pp|saliency|activation_maps"
             "|embedding_projection|attention)$"
         ),
     )
@@ -46,10 +46,24 @@ class PredictSampleRequest(BaseModel):
     # (e.g. SendMessageRequest.content, agent/router.py).
     image_base64: str | None = Field(default=None, max_length=8_000_000)
     text: str | None = Field(default=None, max_length=20_000)
-    # FR-11.5: opt-in — Grad-CAM/saliency add a real backward pass, and not
-    # every image model has a Conv2d layer to hang Grad-CAM off of, so this
-    # stays None (no explanation computed) unless the caller asks for one.
-    explain_method: str | None = Field(default=None, pattern="^(grad_cam|saliency)$")
+    # FR-11.5: opt-in — Grad-CAM/saliency/attention each add a real extra
+    # pass, and not every model has the layer each one needs (a Conv2d for
+    # grad_cam, a TransformerEncoderLayer for attention), so this stays
+    # None (no explanation computed) unless the caller asks for one.
+    explain_method: str | None = Field(
+        default=None, pattern="^(grad_cam|grad_cam_pp|saliency|attention)$"
+    )
+
+
+class AttentionHead(BaseModel):
+    head_index: int
+    attention: list[float]
+
+
+class AttentionLayerResult(BaseModel):
+    layer_index: int
+    heads: list[AttentionHead]
+    attention_mean: list[float]
 
 
 class PredictSampleResponse(BaseModel):
@@ -60,6 +74,10 @@ class PredictSampleResponse(BaseModel):
     # FR-11.5: only set for an image model when explain_method was given.
     original_png: str | None = None
     heatmap_png: str | None = None
+    # FR-11.3/11.5: only set for a text model when explain_method="attention".
+    tokens: list[str] | None = None
+    attention: list[float] | None = None
+    layers: list[AttentionLayerResult] | None = None
 
 
 class ExplanationResponse(BaseModel):

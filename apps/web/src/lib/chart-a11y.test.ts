@@ -25,6 +25,20 @@ describe("chartSummary", () => {
     expect(chartSummary([])).toBe("No data yet.");
     expect(chartSummary([{ label: "x", points: [] }])).toBe("No data yet.");
   });
+  it("formats the x axis when given a formatter, for charts whose x is not a step", () => {
+    // A dataset time-series chart passes epoch milliseconds as x; without this
+    // the spoken fallback would read "at step 1704067200000".
+    const stamps = {
+      label: "sales",
+      points: [[1704067200000, 5], [1704153600000, 2]] as const,
+    };
+    expect(
+      chartSummary([stamps], (v) => v.toFixed(0), (x) => new Date(x).toISOString().slice(0, 10)),
+    ).toBe("sales: 2 points, from 5 to 2; lowest 2 at 2024-01-02, highest 5 at 2024-01-01.");
+  });
+  it("still says 'step N' when no x formatter is given", () => {
+    expect(chartSummary([loss], (v) => v.toFixed(2))).toContain("at step 3");
+  });
 });
 
 describe("chartTable", () => {

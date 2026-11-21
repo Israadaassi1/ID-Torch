@@ -149,6 +149,134 @@ async def test_bad_csv_marks_version_failed_with_reason(client: httpx.AsyncClien
         assert r.json()["status"] == "failed"
 
 
+async def test_resume_upload_before_any_part_lists_all_as_remaining(
+    client: httpx.AsyncClient,
+) -> None:
+    """FR-3.1 resumable uploads: before anything reaches storage, resume
+    reports every part as remaining — the same URLs start_upload gave."""
+    async with client:
+        user = await make_user(client, "resumeuser1")
+        pid = await make_project(client, user)
+        dataset = await create_dataset(client, user["headers"], pid, "resume1")
+
+        r = await client.post(
+            f"/api/v1/datasets/{dataset['id']}/upload-sessions",
+            json={"filename": "big.csv", "total_bytes": 10},
+            headers=user["headers"],
+        )
+        assert r.status_code == 201, r.text
+        session = r.json()
+
+        resume = await client.get(
+            f"/api/v1/upload-sessions/{session['session_id']}/resume",
+            headers=user["headers"],
+        )
+        assert resume.status_code == 200, resume.text
+        body = resume.json()
+        assert body["uploaded_parts"] == []
+        assert [p["part_number"] for p in body["part_urls"]] == [1]
+        assert body["total_bytes"] == 10
+        assert body["part_size"] == session["part_size"]
+
+
+async def test_resume_upload_skips_already_uploaded_parts(client: httpx.AsyncClient) -> None:
+    """A client that loses its in-memory progress (reload, crash) asks
+    resume what storage already has, instead of re-uploading everything."""
+    async with client:
+        user = await make_user(client, "resumeuser2")
+        pid = await make_project(client, user)
+        dataset = await create_dataset(client, user["headers"], pid, "resume2")
+
+        content = b"price,quantity,label\n10.5,2,a\n"
+        r = await client.post(
+            f"/api/v1/datasets/{dataset['id']}/upload-sessions",
+            json={"filename": "sales.csv", "total_bytes": len(content)},
+            headers=user["headers"],
+        )
+        session = r.json()
+        async with httpx.AsyncClient() as raw:  # direct to MinIO, like the browser
+            part = await raw.put(session["part_urls"][0], content=content)
+            assert part.status_code == 200, part.text
+            etag = part.headers["etag"]
+
+        # The client never calls .../complete — it reloads and resumes instead.
+        resume = await client.get(
+            f"/api/v1/upload-sessions/{session['session_id']}/resume",
+            headers=user["headers"],
+        )
+        assert resume.status_code == 200, resume.text
+        body = resume.json()
+        assert body["uploaded_parts"] == [{"part_number": 1, "etag": etag}]
+        assert body["part_urls"] == []  # nothing left to upload
+
+        r = await client.post(
+            f"/api/v1/upload-sessions/{session['session_id']}/complete",
+            json={"parts": body["uploaded_parts"]},
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+
+
+async def test_resume_rejects_a_session_that_is_already_completed(
+    client: httpx.AsyncClient,
+) -> None:
+    async with client:
+        user = await make_user(client, "resumeuser3")
+        pid = await make_project(client, user)
+        dataset = await create_dataset(client, user["headers"], pid, "resume3")
+
+        content = b"a,b\n1,2\n"
+        r = await client.post(
+            f"/api/v1/datasets/{dataset['id']}/upload-sessions",
+            json={"filename": "done.csv", "total_bytes": len(content)},
+            headers=user["headers"],
+        )
+        session = r.json()
+        async with httpx.AsyncClient() as raw:
+            part = await raw.put(session["part_urls"][0], content=content)
+            assert part.status_code == 200, part.text
+            etag = part.headers["etag"]
+        r = await client.post(
+            f"/api/v1/upload-sessions/{session['session_id']}/complete",
+            json={"parts": [{"part_number": 1, "etag": etag}]},
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+
+        resume = await client.get(
+            f"/api/v1/upload-sessions/{session['session_id']}/resume",
+            headers=user["headers"],
+        )
+        assert resume.status_code == 409, resume.text
+
+
+async def test_resume_rbac(client: httpx.AsyncClient) -> None:
+    async with client:
+        owner = await make_user(client, "resumeowner")
+        viewer = await make_user(client, "resumeviewer")
+        outsider = await make_user(client, "resumeoutsider")
+        pid = await make_project(client, owner)
+        await add_member(client, pid, owner, viewer, "viewer")
+        dataset = await create_dataset(client, owner["headers"], pid, "resume_rbac")
+
+        r = await client.post(
+            f"/api/v1/datasets/{dataset['id']}/upload-sessions",
+            json={"filename": "data.csv", "total_bytes": 10},
+            headers=owner["headers"],
+        )
+        session_id = r.json()["session_id"]
+
+        r = await client.get(
+            f"/api/v1/upload-sessions/{session_id}/resume", headers=viewer["headers"]
+        )
+        assert r.status_code == 403  # viewer is below the editor bar uploads need
+
+        r = await client.get(
+            f"/api/v1/upload-sessions/{session_id}/resume", headers=outsider["headers"]
+        )
+        assert r.status_code == 404  # no membership at all — not even visible
+
+
 async def test_upload_validation_and_rbac(client: httpx.AsyncClient) -> None:
     async with client:
         owner = await make_user(client, "owner")

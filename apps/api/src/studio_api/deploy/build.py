@@ -13,6 +13,7 @@ from typing import Any
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from studio_api.deploy import bundle
 from studio_api.deploy.build_script import EXPORT_SCRIPT
 from studio_api.events.service import emit
 from studio_api.jobs.runtime import JobContext, job_handler
@@ -116,21 +117,38 @@ async def _build(
             return
 
         ts_key = f"{build.deployment_id}/{build_id}/model.ts"
-        await storage.upload_file("exports", ts_key, str(workspace / "outputs" / "model.ts"))
+        ts_path = workspace / "outputs" / "model.ts"
+        await storage.upload_file("exports", ts_key, str(ts_path))
         onnx_key: str | None = None
         onnx_path = workspace / "outputs" / "model.onnx"
         if onnx_path.exists():
             onnx_key = f"{build.deployment_id}/{build_id}/model.onnx"
             await storage.upload_file("exports", onnx_key, str(onnx_path))
 
-    signature = {
-        "input_shape": input_shape,
-        "output_shape": report.get("output_shape"),
-        "dtype": "long" if vocab_size else "float32",
-    }
+        signature = {
+            "input_shape": input_shape,
+            "output_shape": report.get("output_shape"),
+            "dtype": "long" if vocab_size else "float32",
+        }
+
+        # FR-13.6: a downloadable, self-contained alternative to the managed
+        # endpoint — built from the same artifacts, so it's always available
+        # alongside hosted serving rather than gating it behind a separate
+        # deploy target.
+        bundle_key = f"{build.deployment_id}/{build_id}/self-host.zip"
+        bundle_bytes = bundle.build_bundle_zip(
+            slug=deployment.slug,
+            model_bytes=ts_path.read_bytes(),
+            signature=signature,
+            onnx_bytes=onnx_path.read_bytes() if onnx_path.exists() else None,
+        )
+        bundle_path = workspace / "outputs" / "self-host.zip"
+        bundle_path.write_bytes(bundle_bytes)
+        await storage.upload_file("bundles", bundle_key, str(bundle_path))
+
     await _ready_and_activate(
         sessions, ctx, build_id, deployment.id, project_id,
-        ts_key, onnx_key, signature, report,
+        ts_key, onnx_key, bundle_key, signature, report,
     )
 
 
@@ -208,6 +226,7 @@ async def _ready_and_activate(
     project_id: uuid.UUID,
     ts_key: str,
     onnx_key: str | None,
+    bundle_key: str,
     signature: dict[str, Any],
     report: dict[str, Any],
 ) -> None:
@@ -218,6 +237,7 @@ async def _ready_and_activate(
         build.status = BuildStatus.ready
         build.torchscript_key = ts_key
         build.onnx_key = onnx_key
+        build.bundle_key = bundle_key
         build.signature = signature
         build.smoke_report = report
         session.add(build)

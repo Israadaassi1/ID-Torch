@@ -16,7 +16,7 @@
 
 PyTorch Studio AI is an **AI-native platform** that transforms how developers, students, researchers, startups, and enterprises build machine learning applications with PyTorch. 
 It is not another ML dashboard or notebook environment.
-it combines modern AI agents with the flexibility of PyTorch so users can develop models through **natural language, visual interfaces, and traditional code**, all inside one cohesive workspace.
+it combines modern AI agents with the flexibility of PyTorch  so users can develop models through **natural language, visual interfaces, and traditional code**, all inside one cohesive workspace.
 
 Think of it as **Cursor for PyTorch and modern AI engineering**: 
 instead of memorizing APIs, writing boilerplate, configuring infrastructure by hand, and juggling a dozen disconnected tools, 

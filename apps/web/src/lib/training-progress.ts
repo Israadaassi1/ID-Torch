@@ -65,6 +65,35 @@ export function formatDuration(seconds: number): string {
   return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
 }
 
+/** Latest value of a "sys/*" series, e.g. throughput or LR — undefined/empty
+ * series (a run that hasn't emitted it, or hasn't started) is null, not 0,
+ * so the UI can tell "no data yet" from "a genuine zero reading" apart. */
+function latestSysValue(merged: MergedSeries, name: string): number | null {
+  const series = merged.get(`sys/${name}`);
+  if (!series || series.size === 0) return null;
+  const steps = [...series.keys()].sort((a, b) => a - b);
+  return series.get(steps[steps.length - 1]) ?? null;
+}
+
+export type SysGauges = {
+  lr: number | null;
+  gradNorm: number | null;
+  throughput: number | null;
+  gpuMemoryMb: number | null;
+};
+
+/** R2.1: the per-epoch system telemetry the trainer emits alongside loss —
+ * learning rate, gradient norm, samples/sec, and (GPU runs only) peak
+ * memory — rendered as small gauges next to the progress bar. */
+export function sysGauges(merged: MergedSeries): SysGauges {
+  return {
+    lr: latestSysValue(merged, "lr"),
+    gradNorm: latestSysValue(merged, "grad_norm"),
+    throughput: latestSysValue(merged, "throughput"),
+    gpuMemoryMb: latestSysValue(merged, "gpu_memory_mb"),
+  };
+}
+
 export type BestEpoch = { series: string; epoch: number; value: number; latest: number };
 
 /** Lower is better for losses and errors, higher for everything else. */

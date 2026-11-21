@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api import quotas
 from studio_api.agent import llm_client
 from studio_api.models import Conversation, Message, MessageRole
 
@@ -141,6 +142,10 @@ async def maybe_compact(session: AsyncSession, conversation: Conversation) -> No
         )
 
     try:
+        # A quota-exhausted project simply skips compaction this turn (caught
+        # below) — the main turn already checks the same quota and will
+        # raise there first if it matters; this is a background optimization.
+        await quotas.check_ai_quota(session, conversation.project_id)
         result, usage = await llm_client.generate_structured(
             ConversationSummary, system=SYSTEM_PROMPT, user_content=transcript
         )

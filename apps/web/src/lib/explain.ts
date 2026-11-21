@@ -7,6 +7,7 @@ export type ExplainMethod =
   | "permutation_importance"
   | "shap"
   | "grad_cam"
+  | "grad_cam_pp"
   | "saliency"
   | "activation_maps"
   | "embedding_projection"
@@ -16,6 +17,7 @@ export const METHOD_LABEL: Record<ExplainMethod, string> = {
   permutation_importance: "Permutation importance",
   shap: "SHAP",
   grad_cam: "Grad-CAM",
+  grad_cam_pp: "Grad-CAM++",
   saliency: "Saliency",
   activation_maps: "Activation maps",
   embedding_projection: "Embedding map",
@@ -24,7 +26,7 @@ export const METHOD_LABEL: Record<ExplainMethod, string> = {
 
 const METHODS: Record<Modality, ExplainMethod[]> = {
   tabular: ["permutation_importance", "shap", "embedding_projection"],
-  image: ["grad_cam", "saliency", "activation_maps", "embedding_projection"],
+  image: ["grad_cam", "grad_cam_pp", "saliency", "activation_maps", "embedding_projection"],
   text: ["attention", "embedding_projection"],
 };
 
@@ -48,12 +50,21 @@ export type HeatSample = {
   heatmap_png?: string;
   layers?: { layer: string; heatmap_png: string }[];
 };
+export type AttentionHead = { head_index: number; attention: number[] };
+export type AttentionLayerResult = {
+  layer_index: number;
+  heads: AttentionHead[];
+  attention_mean: number[];
+};
 export type AttentionSample = {
   text: string;
   true_class: string;
   predicted_class: string;
   tokens: string[];
+  /** The last layer's across-heads mean — the default, backward-compatible view. */
   attention: number[];
+  /** Every layer's full per-head breakdown, newest worker results only. */
+  layers?: AttentionLayerResult[];
 };
 export type ShapLocal = {
   row: number;
@@ -67,6 +78,7 @@ export type ExplanationResult = {
   global_importance?: ImportanceRow[];
   local_explanations?: ShapLocal[];
   layer?: string;
+  num_layers?: number;
   samples?: (HeatSample | AttentionSample)[];
   points?: EmbeddingPoint[];
 };

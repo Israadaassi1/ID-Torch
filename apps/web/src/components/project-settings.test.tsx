@@ -18,12 +18,30 @@ vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 
 import { ProjectSettings } from "@/components/project-settings";
 
-const PROJECT = {
+const PROJECT: {
+  id: string;
+  name: string;
+  description: string | null;
+  archived_at: string | null;
+  settings: {
+    auto_approve_agent: boolean;
+    require_prod_approval: boolean;
+    quota_ai_tokens_per_day: number | null;
+    quota_storage_bytes: number | null;
+    quota_training_minutes_per_day: number | null;
+  };
+} = {
   id: "p1",
   name: "Vision",
   description: null,
   archived_at: null,
-  settings: { auto_approve_agent: false, require_prod_approval: false },
+  settings: {
+    auto_approve_agent: false,
+    require_prod_approval: false,
+    quota_ai_tokens_per_day: null,
+    quota_storage_bytes: null,
+    quota_training_minutes_per_day: null,
+  },
 };
 
 function renderCard(project = PROJECT, role: "owner" | "admin" = "owner") {
@@ -88,5 +106,57 @@ describe("ProjectSettings announcements", () => {
 
     await waitFor(() => expect(del).toHaveBeenCalled());
     expect(await screen.findByText("Deleted project Vision.")).toBeTruthy();
+  });
+
+  it("saves a typed AI token quota as a number, blank quotas as null", async () => {
+    patch.mockResolvedValue({ error: undefined });
+    renderCard();
+
+    const inputs = await screen.findAllByPlaceholderText("Unlimited");
+    fireEvent.change(inputs[0], { target: { value: "50000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save quotas" }));
+
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith(
+        "/api/v1/projects/{project_id}/settings",
+        expect.objectContaining({
+          body: { quota_ai_tokens_per_day: 50000 },
+        }),
+      ),
+    );
+  });
+
+  it("announces clearing a quota back to unlimited", async () => {
+    patch.mockResolvedValue({ error: undefined });
+    renderCard({
+      ...PROJECT,
+      settings: { ...PROJECT.settings, quota_training_minutes_per_day: 60 },
+    });
+
+    const inputs = await screen.findAllByPlaceholderText("Unlimited");
+    fireEvent.change(inputs[2], { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save quotas" }));
+
+    expect(
+      await screen.findByText("Cleared Training-time quota/day (now unlimited)."),
+    ).toBeTruthy();
+  });
+
+  it("shows today's usage against the configured quota", async () => {
+    get.mockImplementation((path: string) =>
+      path.endsWith("/usage")
+        ? Promise.resolve({
+            data: {
+              ai_tokens_per_day: { used: 12345, quota: null },
+              storage_bytes: { used: 2 * 1024 ** 3, quota: null },
+              training_minutes_per_day: { used: 42, quota: null },
+            },
+          })
+        : Promise.resolve({ data: [] }),
+    );
+    renderCard();
+
+    expect(await screen.findByText("12,345 used today")).toBeTruthy();
+    expect(await screen.findByText("2.00 GB used today")).toBeTruthy();
   });
 });

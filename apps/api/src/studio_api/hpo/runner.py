@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from studio_api import quotas
 from studio_api.agent import llm_client
 from studio_api.events.service import emit
 from studio_api.jobs.runtime import JobContext, job_handler
@@ -72,6 +73,7 @@ async def _run(
         assert dataset_version is not None
         search_space = dict(study.search_space)
         direction = study.objective.get("direction", "maximize")
+        pruner_name = study.objective.get("pruner", "none")
         max_trials = study.max_trials
         algorithm = study.algorithm
         label_column = study.label_column
@@ -86,7 +88,7 @@ async def _run(
     trials_out: list[dict[str, Any]] = []
     best = await asyncio.to_thread(
         _optimize, csv_text, label_column, search_space, direction, max_trials,
-        algorithm, trials_out,
+        algorithm, pruner_name, trials_out,
     )
 
     async with sessions() as session:
@@ -103,7 +105,9 @@ async def _run(
         await session.commit()
 
     summary_md: str | None = None
-    if llm_client.is_configured() and best is not None:
+    async with sessions() as session:
+        quota_ok = await quotas.ai_quota_ok(session, project_id)
+    if llm_client.is_configured() and best is not None and quota_ok:
         rec, usage = await llm_client.generate_structured(
             HpoRecommendation,
             system=SYSTEM_PROMPT,
@@ -164,6 +168,7 @@ def _optimize(
     direction: str,
     max_trials: int,
     algorithm: str,
+    pruner_name: str,
     trials_out: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
     """Synchronous Optuna optimization. Appends per-trial records to
@@ -197,21 +202,26 @@ def _optimize(
 
     def objective(trial: "optuna.Trial") -> float:
         params = _suggest(trial, search_space)
-        return _train_eval(x_train, y_train, x_val, y_val, len(classes), params)
+        return _train_eval(trial, x_train, y_train, x_val, y_val, len(classes), params)
 
     sampler = _sampler(algorithm, search_space)
-    study = optuna.create_study(direction=direction, sampler=sampler)
+    pruner = _pruner(pruner_name)
+    study = optuna.create_study(direction=direction, sampler=sampler, pruner=pruner)
     study.optimize(objective, n_trials=max_trials)
 
     for trial in study.trials:
+        if trial.state == optuna.trial.TrialState.COMPLETE:
+            state = "complete"
+        elif trial.state == optuna.trial.TrialState.PRUNED:
+            state = "pruned"
+        else:
+            state = "failed"
         trials_out.append(
             {
                 "number": trial.number,
                 "params": trial.params,
                 "value": trial.value,
-                "state": "complete"
-                if trial.state == optuna.trial.TrialState.COMPLETE
-                else "failed",
+                "state": state,
             }
         )
     if study.best_trial is None:
@@ -235,6 +245,22 @@ def _sampler(algorithm: str, search_space: dict[str, Any]) -> Any:
     return optuna.samplers.TPESampler(seed=42)
 
 
+def _pruner(name: str) -> Any:
+    """R5.6: early-stop a trial whose per-epoch validation accuracy
+    (reported by _train_eval) is already clearly behind its peers, instead
+    of always running every trial to its full, independently-sampled
+    epoch count."""
+    import optuna
+
+    if name == "median":
+        return optuna.pruners.MedianPruner()
+    if name == "asha":
+        # Asynchronous Successive Halving — Optuna's own name for this
+        # algorithm is SuccessiveHalvingPruner.
+        return optuna.pruners.SuccessiveHalvingPruner()
+    return optuna.pruners.NopPruner()
+
+
 def _suggest(trial: Any, search_space: dict[str, Any]) -> dict[str, Any]:
     params: dict[str, Any] = {}
     for name, spec in search_space.items():
@@ -251,6 +277,7 @@ def _suggest(trial: Any, search_space: dict[str, Any]) -> dict[str, Any]:
 
 
 def _train_eval(
+    trial: Any,
     x_train: Any,
     y_train: Any,
     x_val: Any,
@@ -258,6 +285,7 @@ def _train_eval(
     num_classes: int,
     params: dict[str, Any],
 ) -> float:
+    import optuna
     import torch
     from torch import nn
 
@@ -277,14 +305,23 @@ def _train_eval(
     yt = torch.tensor(y_train)
     xv = torch.tensor(x_val)
 
-    model.train()
-    for _ in range(epochs):
+    accuracy = 0.0
+    for epoch in range(epochs):
+        model.train()
         optimizer.zero_grad()
         loss = loss_fn(model(xt), yt)
         loss.backward()
         optimizer.step()
 
-    model.eval()
-    with torch.no_grad():
-        preds = torch.argmax(model(xv), dim=-1).numpy()
-    return float((preds == y_val).mean())
+        # R5.6: report this epoch's validation accuracy so a median/ASHA
+        # pruner can cut a trial that's already clearly behind its peers,
+        # instead of always running every trial to its full epoch count.
+        model.eval()
+        with torch.no_grad():
+            preds = torch.argmax(model(xv), dim=-1).numpy()
+        accuracy = float((preds == y_val).mean())
+        trial.report(accuracy, epoch)
+        if trial.should_prune():
+            raise optuna.TrialPruned()
+
+    return accuracy

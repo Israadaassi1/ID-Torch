@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from studio_ir.schema import IrValidationError, LayerNode, ModelIR
+from studio_ir.schema import MERGE_LAYER_TYPES, IrValidationError, LayerNode, ModelIR
 
 Shape = tuple[int, ...]
 
@@ -47,6 +47,18 @@ def _conv_out(size: int, kernel: int, stride: int, padding: int) -> int:
     return out
 
 
+def _conv_transpose_out(
+    size: int, kernel: int, stride: int, padding: int, output_padding: int
+) -> int:
+    out = (size - 1) * stride - 2 * padding + kernel + output_padding
+    if out <= 0:
+        raise ShapeError(
+            f"Spatial size {size} collapses to {out} with kernel={kernel}, "
+            f"stride={stride}, padding={padding}, output_padding={output_padding}."
+        )
+    return out
+
+
 def infer_node(node: LayerNode, shape: Shape) -> tuple[Shape, int]:
     """Returns (output_shape, param_count) for one node."""
     t, p = node.type, node.params
@@ -66,6 +78,25 @@ def infer_node(node: LayerNode, shape: Shape) -> tuple[Shape, int]:
         if p.get("bias", True):
             params += p["out_features"]
         return (int(p["out_features"]),), params
+
+    if t == "Conv1d":
+        if len(shape) != 2:
+            raise ShapeError(f"{node.id}: Conv1d expects (C, L), got {list(shape)}.")
+        c, length = shape
+        if c != p["in_channels"]:
+            raise ShapeError(
+                f"{node.id}: Conv1d in_channels={p['in_channels']} but the "
+                f"incoming tensor has {c} channels."
+            )
+        kernel = int(p["kernel_size"])
+        stride = int(p.get("stride", 1))
+        padding = int(p.get("padding", 0))
+        out_c = int(p["out_channels"])
+        out_shape: Shape = (out_c, _conv_out(length, kernel, stride, padding))
+        params = out_c * (c * kernel)
+        if p.get("bias", True):
+            params += out_c
+        return out_shape, params
 
     if t == "Conv2d":
         if len(shape) != 3:
@@ -88,6 +119,32 @@ def infer_node(node: LayerNode, shape: Shape) -> tuple[Shape, int]:
             params += out_c
         return out_shape, params
 
+    if t == "ConvTranspose2d":
+        if len(shape) != 3:
+            raise ShapeError(f"{node.id}: ConvTranspose2d expects (C, H, W), got {list(shape)}.")
+        c, h, w = shape
+        if c != p["in_channels"]:
+            raise ShapeError(
+                f"{node.id}: ConvTranspose2d in_channels={p['in_channels']} but the "
+                f"incoming tensor has {c} channels."
+            )
+        kh, kw = _pair(p["kernel_size"])
+        sh, sw = _pair(p.get("stride", 1))
+        ph, pw = _pair(p.get("padding", 0))
+        oph, opw = _pair(p.get("output_padding", 0))
+        out_c = int(p["out_channels"])
+        out_shape = (
+            out_c,
+            _conv_transpose_out(h, kh, sh, ph, oph),
+            _conv_transpose_out(w, kw, sw, pw, opw),
+        )
+        # ConvTranspose2d's weight is shaped (in_channels, out_channels, kH, kW)
+        # — the transpose of a regular conv's (out, in, kH, kW).
+        params = c * out_c * kh * kw
+        if p.get("bias", True):
+            params += out_c
+        return out_shape, params
+
     if t in ("BatchNorm2d", "BatchNorm1d"):
         expected_rank = 3 if t == "BatchNorm2d" else 1
         if len(shape) != expected_rank or shape[0] != p["num_features"]:
@@ -96,6 +153,21 @@ def infer_node(node: LayerNode, shape: Shape) -> tuple[Shape, int]:
                 f"incoming shape {list(shape)}."
             )
         return shape, 2 * int(p["num_features"])
+
+    if t == "GroupNorm":
+        if len(shape) != 3 or shape[0] != p["num_channels"]:
+            raise ShapeError(
+                f"{node.id}: GroupNorm num_channels={p['num_channels']} does not "
+                f"match incoming shape {list(shape)} (expects (C, H, W))."
+            )
+        num_groups, num_channels = int(p["num_groups"]), int(p["num_channels"])
+        if num_channels % num_groups != 0:
+            raise ShapeError(
+                f"{node.id}: GroupNorm num_channels={num_channels} must be divisible "
+                f"by num_groups={num_groups}."
+            )
+        affine = bool(p.get("affine", True))
+        return shape, 2 * num_channels if affine else 0
 
     if t == "LayerNorm":
         normalized = p["normalized_shape"]
@@ -107,8 +179,17 @@ def infer_node(node: LayerNode, shape: Shape) -> tuple[Shape, int]:
             )
         return shape, 2 * n
 
-    if t in ("ReLU", "LeakyReLU", "GELU", "SiLU", "Sigmoid", "Tanh", "Softmax", "Dropout"):
+    if t in (
+        "ReLU", "LeakyReLU", "GELU", "SiLU", "Sigmoid", "Tanh", "Softmax", "Dropout", "Identity"
+    ):
         return shape, 0
+
+    if t == "Upsample":
+        if len(shape) != 3:
+            raise ShapeError(f"{node.id}: Upsample expects (C, H, W), got {list(shape)}.")
+        c, h, w = shape
+        sh, sw = _pair(p["scale_factor"])
+        return (c, int(h * sh), int(w * sw)), 0
 
     if t in ("MaxPool2d", "AvgPool2d"):
         if len(shape) != 3:
@@ -214,22 +295,75 @@ def infer_node(node: LayerNode, shape: Shape) -> tuple[Shape, int]:
     raise IrValidationError(f"No shape rule for layer type {t!r}.")
 
 
+def infer_merge_node(node: LayerNode, shapes: list[Shape]) -> tuple[Shape, int]:
+    """Returns (output_shape, param_count) for an Add/Concat merge node —
+    these combine 2+ branches (residual/concat blocks, R4.6) instead of
+    transforming a single input, so they take the whole list of each
+    branch's shape rather than one."""
+    t, p = node.type, node.params
+
+    if t == "Add":
+        first = shapes[0]
+        for s in shapes[1:]:
+            if s != first:
+                raise ShapeError(
+                    f"{node.id}: Add needs identical shapes on every branch, got "
+                    f"{[list(s) for s in shapes]}."
+                )
+        return first, 0
+
+    if t == "Concat":
+        dim = int(p["dim"])
+        rank = len(shapes[0])
+        if not (0 <= dim < rank):
+            raise ShapeError(
+                f"{node.id}: Concat dim={dim} is out of range for rank-{rank} "
+                f"shapes {[list(s) for s in shapes]}."
+            )
+        for s in shapes[1:]:
+            if len(s) != rank:
+                raise ShapeError(
+                    f"{node.id}: Concat needs the same rank on every branch, got "
+                    f"{[list(s) for s in shapes]}."
+                )
+            mismatched = [i for i in range(rank) if i != dim and s[i] != shapes[0][i]]
+            if mismatched:
+                raise ShapeError(
+                    f"{node.id}: Concat branches must match on every axis except "
+                    f"dim={dim}, got {[list(s) for s in shapes]}."
+                )
+        merged = list(shapes[0])
+        merged[dim] = sum(s[dim] for s in shapes)
+        return tuple(merged), 0
+
+    raise IrValidationError(f"No merge-shape rule for layer type {t!r}.")
+
+
 def build_shape_report(ir: ModelIR) -> ShapeReport:
     ir.validate_structure()
-    shape: Shape = tuple(int(d) for d in ir.input_shape)
+    model_input: Shape = tuple(int(d) for d in ir.input_shape)
+    shapes_by_id: dict[str, Shape] = {}
     nodes: list[NodeReport] = []
     total = 0
     for node in ir.nodes:
-        shape, params = infer_node(node, shape)
+        if node.type in MERGE_LAYER_TYPES:
+            branch_shapes = [shapes_by_id[i] for i in node.inputs]
+            shape, params = infer_merge_node(node, branch_shapes)
+        else:
+            in_shape = model_input if not node.inputs else shapes_by_id[node.inputs[0]]
+            shape, params = infer_node(node, in_shape)
+
+        shapes_by_id[node.id] = shape
         total += params
         nodes.append(
             NodeReport(
                 id=node.id, type=node.type, output_shape=list(shape), param_count=params
             )
         )
+    output_shape = shapes_by_id[ir.output]
     return ShapeReport(
         input_shape=list(ir.input_shape),
         nodes=nodes,
-        output_shape=list(shape),
+        output_shape=list(output_shape),
         total_params=total,
     )

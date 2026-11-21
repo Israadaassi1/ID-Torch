@@ -39,6 +39,81 @@ def set_seed(seed):
     torch.manual_seed(seed)
 
 
+def _hash_unit(index, seed):
+    import hashlib
+
+    digest = hashlib.sha256(f"{seed}:{index}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") / 2 ** 64
+
+
+def _bucket_for_value(value, fractions):
+    name = next(iter(fractions))
+    cumulative = 0.0
+    for name, fraction in fractions.items():
+        cumulative += fraction
+        if value < cumulative:
+            return name
+    return name
+
+
+def _split_for_index(index, seed, fractions):
+    return _bucket_for_value(_hash_unit(index, seed), fractions)
+
+
+def _stratified_splits(labels, seed, fractions):
+    # Mirrors studio_api/datasets/splits.py::stratified_splits exactly.
+    # Ordering within a label group reuses _hash_unit (tie-broken by index),
+    # and position j of m scores (j + 0.5) / m so a single-row class lands
+    # in whichever split covers the middle rather than always the first.
+    groups = {}
+    for index, label in enumerate(labels):
+        groups.setdefault(str(label), []).append(index)
+    assignment = [""] * len(labels)
+    for indices in groups.values():
+        ordered = sorted(indices, key=lambda i: (_hash_unit(i, seed), i))
+        size = len(ordered)
+        for position, index in enumerate(ordered):
+            assignment[index] = _bucket_for_value((position + 0.5) / size, fractions)
+    return assignment
+
+
+def _split_indices(n, seed, val_fraction, splits_cfg, labels=None):
+    # Real splits (R4.4): a dataset version created via "create splits"
+    # carries {seed, fractions, strategy} metadata that must determine every
+    # row's bucket deterministically — this mirrors
+    # studio_api/datasets/splits.py exactly (tests/test_splits.py
+    # cross-checks the two copies, since this script can import nothing from
+    # studio_api). No splits configured -> the original fresh-random-split
+    # behavior, unchanged, for every dataset version that predates this.
+    if splits_cfg:
+        split_seed = splits_cfg["seed"]
+        fractions = splits_cfg["fractions"]
+        # Every unexpected case below fails loudly rather than falling back
+        # to hashing by index. Quietly splitting differently than the user
+        # configured would invalidate every metric this run reports, which
+        # is far worse than a visible, fixable failure — including when the
+        # strategy is simply newer than this worker.
+        strategy = splits_cfg.get("strategy") or "hash_by_index"
+        if strategy == "stratified":
+            if labels is None or len(labels) != n:
+                raise SystemExit("stratified splits need one label per row")
+            buckets = _stratified_splits(labels, split_seed, fractions)
+        elif strategy == "hash_by_index":
+            buckets = [_split_for_index(i, split_seed, fractions) for i in range(n)]
+        else:
+            raise SystemExit(f"unknown split strategy {strategy!r} for this dataset version")
+        train_idx = [i for i, bucket in enumerate(buckets) if bucket == "train"]
+        val_idx = [i for i, bucket in enumerate(buckets) if bucket == "val"]
+        if not train_idx:
+            raise SystemExit("the configured splits leave no training rows for this dataset size")
+        if not val_idx:
+            raise SystemExit("the configured splits leave no validation rows for this dataset size")
+        return train_idx, val_idx
+    perm = torch.randperm(n, generator=torch.Generator().manual_seed(seed)).tolist()
+    n_val = max(1, int(n * val_fraction))
+    return perm[n_val:], perm[:n_val]
+
+
 def main():
     seed = int(CONFIG.get("seed", 42))
     set_seed(seed)
@@ -66,9 +141,15 @@ def main():
         criterion = nn.MSELoss()
 
     n = len(x)
-    perm = torch.randperm(n, generator=torch.Generator().manual_seed(seed))
-    n_val = max(1, int(n * val_fraction))
-    val_idx, train_idx = perm[:n_val], perm[n_val:]
+    # Stratifying a continuous target is meaningless (every value is its own
+    # class, so every group has one row); the API refuses that combination,
+    # and the raw label values are what a classification task stratifies by.
+    split_labels = [str(v) for v in frame[label_column].tolist()]
+    train_idx, val_idx = _split_indices(
+        n, seed, val_fraction, CONFIG.get("splits"), split_labels
+    )
+    train_idx = torch.tensor(train_idx, dtype=torch.long)
+    val_idx = torch.tensor(val_idx, dtype=torch.long)
     train_loader = DataLoader(TensorDataset(x[train_idx], y[train_idx]),
                               batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(TensorDataset(x[val_idx], y[val_idx]),
@@ -123,9 +204,15 @@ def main():
             count += len(xb)
         train_loss = total / max(count, 1)
         avg_grad_norm = grad_norm_total / max(grad_norm_batches, 1)
+        train_elapsed = time.time() - started
         emit(epoch, "train", "loss", train_loss)
         emit(epoch, "sys", "grad_norm", avg_grad_norm)
         emit(epoch, "sys", "lr", optimizer.param_groups[0]["lr"])
+        emit(epoch, "sys", "throughput", count / max(train_elapsed, 1e-6))
+        if device.type == "cuda":
+            emit(epoch, "sys", "gpu_memory_mb",
+                 torch.cuda.max_memory_allocated(device) / (1024 ** 2))
+            torch.cuda.reset_peak_memory_stats(device)
 
         # Divergence detection (FR-7.4): fail with a message the debugger's
         # rule-based classifier (training/debugger.py's _RULES) already
@@ -234,6 +321,81 @@ def set_seed(seed):
     torch.manual_seed(seed)
 
 
+def _hash_unit(index, seed):
+    import hashlib
+
+    digest = hashlib.sha256(f"{seed}:{index}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") / 2 ** 64
+
+
+def _bucket_for_value(value, fractions):
+    name = next(iter(fractions))
+    cumulative = 0.0
+    for name, fraction in fractions.items():
+        cumulative += fraction
+        if value < cumulative:
+            return name
+    return name
+
+
+def _split_for_index(index, seed, fractions):
+    return _bucket_for_value(_hash_unit(index, seed), fractions)
+
+
+def _stratified_splits(labels, seed, fractions):
+    # Mirrors studio_api/datasets/splits.py::stratified_splits exactly.
+    # Ordering within a label group reuses _hash_unit (tie-broken by index),
+    # and position j of m scores (j + 0.5) / m so a single-row class lands
+    # in whichever split covers the middle rather than always the first.
+    groups = {}
+    for index, label in enumerate(labels):
+        groups.setdefault(str(label), []).append(index)
+    assignment = [""] * len(labels)
+    for indices in groups.values():
+        ordered = sorted(indices, key=lambda i: (_hash_unit(i, seed), i))
+        size = len(ordered)
+        for position, index in enumerate(ordered):
+            assignment[index] = _bucket_for_value((position + 0.5) / size, fractions)
+    return assignment
+
+
+def _split_indices(n, seed, val_fraction, splits_cfg, labels=None):
+    # Real splits (R4.4): a dataset version created via "create splits"
+    # carries {seed, fractions, strategy} metadata that must determine every
+    # row's bucket deterministically — this mirrors
+    # studio_api/datasets/splits.py exactly (tests/test_splits.py
+    # cross-checks the two copies, since this script can import nothing from
+    # studio_api). No splits configured -> the original fresh-random-split
+    # behavior, unchanged, for every dataset version that predates this.
+    if splits_cfg:
+        split_seed = splits_cfg["seed"]
+        fractions = splits_cfg["fractions"]
+        # Every unexpected case below fails loudly rather than falling back
+        # to hashing by index. Quietly splitting differently than the user
+        # configured would invalidate every metric this run reports, which
+        # is far worse than a visible, fixable failure — including when the
+        # strategy is simply newer than this worker.
+        strategy = splits_cfg.get("strategy") or "hash_by_index"
+        if strategy == "stratified":
+            if labels is None or len(labels) != n:
+                raise SystemExit("stratified splits need one label per row")
+            buckets = _stratified_splits(labels, split_seed, fractions)
+        elif strategy == "hash_by_index":
+            buckets = [_split_for_index(i, split_seed, fractions) for i in range(n)]
+        else:
+            raise SystemExit(f"unknown split strategy {strategy!r} for this dataset version")
+        train_idx = [i for i, bucket in enumerate(buckets) if bucket == "train"]
+        val_idx = [i for i, bucket in enumerate(buckets) if bucket == "val"]
+        if not train_idx:
+            raise SystemExit("the configured splits leave no training rows for this dataset size")
+        if not val_idx:
+            raise SystemExit("the configured splits leave no validation rows for this dataset size")
+        return train_idx, val_idx
+    perm = torch.randperm(n, generator=torch.Generator().manual_seed(seed)).tolist()
+    n_val = max(1, int(n * val_fraction))
+    return perm[n_val:], perm[:n_val]
+
+
 class ImageFolderDataset(Dataset):
     def __init__(self, root, classes, shape):
         self.channels, self.height, self.width = shape
@@ -278,9 +440,12 @@ def main():
         raise SystemExit("no images found under the extracted dataset")
 
     n = len(dataset)
-    perm = torch.randperm(n, generator=torch.Generator().manual_seed(seed)).tolist()
-    n_val = max(1, int(n * val_fraction))
-    val_idx, train_idx = perm[:n_val], perm[n_val:]
+    # The folder-per-class label of every item, in the dataset's own index
+    # order — the order _split_indices buckets against.
+    split_labels = [str(label) for _path, label in dataset.items]
+    train_idx, val_idx = _split_indices(
+        n, seed, val_fraction, CONFIG.get("splits"), split_labels
+    )
     train_loader = DataLoader(
         torch.utils.data.Subset(dataset, train_idx), batch_size=batch_size, shuffle=True
     )
@@ -329,9 +494,15 @@ def main():
             count += len(xb)
         train_loss = total / max(count, 1)
         avg_grad_norm = grad_norm_total / max(grad_norm_batches, 1)
+        train_elapsed = time.time() - started
         emit(epoch, "train", "loss", train_loss)
         emit(epoch, "sys", "grad_norm", avg_grad_norm)
         emit(epoch, "sys", "lr", optimizer.param_groups[0]["lr"])
+        emit(epoch, "sys", "throughput", count / max(train_elapsed, 1e-6))
+        if device.type == "cuda":
+            emit(epoch, "sys", "gpu_memory_mb",
+                 torch.cuda.max_memory_allocated(device) / (1024 ** 2))
+            torch.cuda.reset_peak_memory_stats(device)
 
         # Divergence detection (FR-7.4): fail with a message the debugger's
         # rule-based classifier (training/debugger.py's _RULES) already
@@ -437,6 +608,81 @@ def set_seed(seed):
     torch.manual_seed(seed)
 
 
+def _hash_unit(index, seed):
+    import hashlib
+
+    digest = hashlib.sha256(f"{seed}:{index}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") / 2 ** 64
+
+
+def _bucket_for_value(value, fractions):
+    name = next(iter(fractions))
+    cumulative = 0.0
+    for name, fraction in fractions.items():
+        cumulative += fraction
+        if value < cumulative:
+            return name
+    return name
+
+
+def _split_for_index(index, seed, fractions):
+    return _bucket_for_value(_hash_unit(index, seed), fractions)
+
+
+def _stratified_splits(labels, seed, fractions):
+    # Mirrors studio_api/datasets/splits.py::stratified_splits exactly.
+    # Ordering within a label group reuses _hash_unit (tie-broken by index),
+    # and position j of m scores (j + 0.5) / m so a single-row class lands
+    # in whichever split covers the middle rather than always the first.
+    groups = {}
+    for index, label in enumerate(labels):
+        groups.setdefault(str(label), []).append(index)
+    assignment = [""] * len(labels)
+    for indices in groups.values():
+        ordered = sorted(indices, key=lambda i: (_hash_unit(i, seed), i))
+        size = len(ordered)
+        for position, index in enumerate(ordered):
+            assignment[index] = _bucket_for_value((position + 0.5) / size, fractions)
+    return assignment
+
+
+def _split_indices(n, seed, val_fraction, splits_cfg, labels=None):
+    # Real splits (R4.4): a dataset version created via "create splits"
+    # carries {seed, fractions, strategy} metadata that must determine every
+    # row's bucket deterministically — this mirrors
+    # studio_api/datasets/splits.py exactly (tests/test_splits.py
+    # cross-checks the two copies, since this script can import nothing from
+    # studio_api). No splits configured -> the original fresh-random-split
+    # behavior, unchanged, for every dataset version that predates this.
+    if splits_cfg:
+        split_seed = splits_cfg["seed"]
+        fractions = splits_cfg["fractions"]
+        # Every unexpected case below fails loudly rather than falling back
+        # to hashing by index. Quietly splitting differently than the user
+        # configured would invalidate every metric this run reports, which
+        # is far worse than a visible, fixable failure — including when the
+        # strategy is simply newer than this worker.
+        strategy = splits_cfg.get("strategy") or "hash_by_index"
+        if strategy == "stratified":
+            if labels is None or len(labels) != n:
+                raise SystemExit("stratified splits need one label per row")
+            buckets = _stratified_splits(labels, split_seed, fractions)
+        elif strategy == "hash_by_index":
+            buckets = [_split_for_index(i, split_seed, fractions) for i in range(n)]
+        else:
+            raise SystemExit(f"unknown split strategy {strategy!r} for this dataset version")
+        train_idx = [i for i, bucket in enumerate(buckets) if bucket == "train"]
+        val_idx = [i for i, bucket in enumerate(buckets) if bucket == "val"]
+        if not train_idx:
+            raise SystemExit("the configured splits leave no training rows for this dataset size")
+        if not val_idx:
+            raise SystemExit("the configured splits leave no validation rows for this dataset size")
+        return train_idx, val_idx
+    perm = torch.randperm(n, generator=torch.Generator().manual_seed(seed)).tolist()
+    n_val = max(1, int(n * val_fraction))
+    return perm[n_val:], perm[:n_val]
+
+
 def tokenize(text):
     return re.findall(r"[a-z0-9]+", text.lower())
 
@@ -498,9 +744,12 @@ def main():
     x = torch.tensor([encode(t, vocab, seq_len) for t in texts], dtype=torch.long)
 
     n = len(x)
-    perm = torch.randperm(n, generator=torch.Generator().manual_seed(seed))
-    n_val = max(1, int(n * val_fraction))
-    val_idx, train_idx = perm[:n_val], perm[n_val:]
+    split_labels = [str(v) for v in raw_labels]
+    train_idx, val_idx = _split_indices(
+        n, seed, val_fraction, CONFIG.get("splits"), split_labels
+    )
+    train_idx = torch.tensor(train_idx, dtype=torch.long)
+    val_idx = torch.tensor(val_idx, dtype=torch.long)
     train_loader = DataLoader(TensorDataset(x[train_idx], y[train_idx]),
                               batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(TensorDataset(x[val_idx], y[val_idx]), batch_size=batch_size)
@@ -551,9 +800,15 @@ def main():
             count += len(xb)
         train_loss = total / max(count, 1)
         avg_grad_norm = grad_norm_total / max(grad_norm_batches, 1)
+        train_elapsed = time.time() - started
         emit(epoch, "train", "loss", train_loss)
         emit(epoch, "sys", "grad_norm", avg_grad_norm)
         emit(epoch, "sys", "lr", optimizer.param_groups[0]["lr"])
+        emit(epoch, "sys", "throughput", count / max(train_elapsed, 1e-6))
+        if device.type == "cuda":
+            emit(epoch, "sys", "gpu_memory_mb",
+                 torch.cuda.max_memory_allocated(device) / (1024 ** 2))
+            torch.cuda.reset_peak_memory_stats(device)
 
         # Divergence detection (FR-7.4): fail with a message the debugger's
         # rule-based classifier (training/debugger.py's _RULES) already

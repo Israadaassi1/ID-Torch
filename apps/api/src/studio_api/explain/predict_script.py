@@ -1,0 +1,356 @@
+"""The prediction-inspector trainer-style script (R1.1), written out into
+the run workspace and executed as a subprocess by `explain/predict.py` —
+the same `sandbox_runner.resolve_launch` seam as training and agent
+snippets, so running untrusted `model.py` here gets a real process
+boundary instead of `exec_module`-ing it straight into the API process.
+
+Deliberately has no `studio_api` import of its own kind (mirrors
+`training/train_script.py`): a script that imported `studio_api.explain.*`
+would drag in that package's heavier dependency chain (SQLAlchemy, the job
+runtime, …) into what should be a minimal, auditable subprocess, and inside
+a container sandbox those packages may not even be installed. Reads
+inputs.json, writes result.json — the same convention `training/
+train_script.py` uses for its own outputs/summary.json, chosen over
+parsing stdout so output size and incidental print()s from user code never
+corrupt the structured result.
+"""
+
+PREDICT_SCRIPT = '''
+import base64
+import importlib.util
+import io
+import json
+import re
+import sys
+from pathlib import Path
+
+WORKSPACE = Path(__file__).resolve().parent
+INPUTS = json.loads((WORKSPACE / "inputs.json").read_text(encoding="utf-8"))
+
+
+def _load_model(entrypoint):
+    import torch
+
+    entry_file, entry_attr = entrypoint.split(":")
+    spec = importlib.util.spec_from_file_location("usermodel", WORKSPACE / entry_file)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    model = getattr(module, entry_attr)()
+    state = torch.load(WORKSPACE / "checkpoint.pt", map_location="cpu", weights_only=True)
+    model.load_state_dict(state)
+    model.eval()
+    return model
+
+
+def _last_conv_layer(model):
+    from torch import nn
+
+    conv_layers = [m for m in model.modules() if isinstance(m, nn.Conv2d)]
+    if not conv_layers:
+        raise ValueError("model has no Conv2d layer — Grad-CAM requires a CNN")
+    return conv_layers[-1]
+
+
+def _png_data_uri(array):
+    from PIL import Image
+
+    image = Image.fromarray(array)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+def _normalize_heat(heat):
+    heat = heat - heat.min()
+    if heat.max() > 0:
+        heat = heat / heat.max()
+    return heat
+
+
+def _overlay(base_rgb, heat):
+    import numpy as np
+
+    heat_rgb = np.zeros_like(base_rgb)
+    heat_rgb[:, :, 0] = heat * 255  # red overlay
+    return np.clip(base_rgb * 0.6 + heat_rgb * 0.4, 0, 255).astype("uint8")
+
+
+def predict_tabular(entrypoint, inputs):
+    import torch
+
+    model = _load_model(entrypoint)
+    with torch.no_grad():
+        logits = model(torch.tensor([inputs], dtype=torch.float32))
+        probs = torch.softmax(logits, dim=-1)[0].tolist()
+    predicted = int(max(range(len(probs)), key=lambda i: probs[i]))
+    return {
+        "predicted_class": predicted,
+        "confidence": round(probs[predicted], 4),
+        "probabilities": [round(p, 4) for p in probs],
+    }
+
+
+def _grad_cam_pp_heat(model, tensor, target_layer, predicted, size):
+    """Grad-CAM++ (Chattopadhay et al., WACV 2018) over `target_layer`.
+
+    Hand-rolled because captum ships `LayerGradCam` but has no
+    `LayerGradCamPlusPlus`. Where Grad-CAM weights each channel by the
+    *mean* of its gradients, Grad-CAM++ weights each spatial position
+    within a channel as well — which is what lets it light up several
+    instances of an object instead of fixating on whichever one activates
+    most strongly, the single thing plain Grad-CAM is worst at.
+
+    Uses the paper's own closed form for an exponential score: with
+    Y = exp(S), the second and third derivatives of Y collapse to powers of
+    dS/dA, so one backward pass is enough and no second-order autograd
+    (which many user-authored models would not support) is needed.
+    """
+    import torch
+
+    captured = {}
+
+    def forward_hook(_module, _inputs, output):
+        captured["activations"] = output
+        # retain_grad, not a tensor hook: the activations are a
+        # non-leaf tensor, so .grad is discarded after backward unless
+        # asked for. Needs the forward to be under grad, which it is —
+        # `tensor` requires grad.
+        output.retain_grad()
+
+    handle = target_layer.register_forward_hook(forward_hook)
+    try:
+        model.zero_grad(set_to_none=True)
+        logits = model(tensor)
+        logits[0, predicted].backward()
+    finally:
+        handle.remove()
+
+    activations = captured.get("activations")
+    if activations is None or activations.grad is None:
+        raise ValueError(
+            "Grad-CAM++ could not read gradients from this model's last "
+            "convolution; its forward pass may not actually use that layer"
+        )
+    acts = activations[0].detach()
+    grads = activations.grad[0].detach()
+
+    grads_2 = grads * grads
+    grads_3 = grads_2 * grads
+    channel_sums = acts.sum(dim=(1, 2), keepdim=True)
+    denominator = 2.0 * grads_2 + channel_sums * grads_3
+    # A vanishing denominator means that position carries no weight: it is
+    # a 0/0, not an infinity, so keep it at zero rather than letting an
+    # inf/nan propagate into the whole heatmap.
+    alpha = torch.where(
+        denominator != 0, grads_2 / denominator, torch.zeros_like(denominator)
+    )
+    weights = (alpha * torch.relu(grads)).sum(dim=(1, 2))
+    cam = torch.relu((weights[:, None, None] * acts).sum(dim=0))
+    cam = torch.nn.functional.interpolate(
+        cam[None, None], size=size, mode="bilinear", align_corners=False
+    )
+    return cam[0, 0].numpy()
+
+
+def _explain_image_sample(model, tensor, original_rgb_image, method):
+    import numpy as np
+    import torch
+    from captum.attr import LayerAttribution, LayerGradCam, Saliency
+
+    height, width = tensor.shape[-2], tensor.shape[-1]
+    grad_tensor = tensor.clone().requires_grad_()
+    needs_conv = method in ("grad_cam", "grad_cam_pp")
+    target_layer = _last_conv_layer(model) if needs_conv else None
+    if method == "grad_cam":
+        attributor = LayerGradCam(model, target_layer)
+    elif method == "grad_cam_pp":
+        attributor = None  # hand-rolled; captum has no Grad-CAM++
+    else:
+        attributor = Saliency(model)
+
+    logits = model(grad_tensor)
+    probs = torch.softmax(logits, dim=-1)[0].tolist()
+    predicted = int(max(range(len(probs)), key=lambda i: probs[i]))
+
+    if method == "grad_cam":
+        cam = attributor.attribute(grad_tensor, target=predicted, relu_attributions=True)
+        cam = LayerAttribution.interpolate(cam, (height, width))
+        heat = cam[0, 0].detach().numpy()
+    elif method == "grad_cam_pp":
+        heat = _grad_cam_pp_heat(
+            model, grad_tensor, target_layer, predicted, (height, width)
+        )
+    else:
+        grads = attributor.attribute(grad_tensor, target=predicted, abs=True)
+        heat = grads[0].detach().numpy().max(axis=0)  # max over channels
+
+    heat = _normalize_heat(heat)
+    base_rgb = np.asarray(original_rgb_image, dtype="float32")
+    overlay = _overlay(base_rgb, heat)
+    png = {
+        "original_png": _png_data_uri(np.asarray(original_rgb_image)),
+        "heatmap_png": _png_data_uri(overlay),
+    }
+    return predicted, probs, png
+
+
+def predict_image(entrypoint, image_base64, input_shape, classes, explain_method):
+    import numpy as np
+    import torch
+    from PIL import Image
+
+    channels, height, width = input_shape
+    raw = base64.b64decode(image_base64)
+    mode = "L" if channels == 1 else "RGB"
+    image = Image.open(io.BytesIO(raw)).convert(mode).resize((width, height))
+    array = np.asarray(image, dtype="float32") / 255.0
+    array = array[None, :, :] if channels == 1 else array.transpose(2, 0, 1)
+    x = torch.from_numpy(array.copy()).unsqueeze(0)
+
+    model = _load_model(entrypoint)
+    png = {}
+    if explain_method:
+        predicted, probs, png = _explain_image_sample(
+            model, x, image.convert("RGB"), explain_method
+        )
+    else:
+        with torch.no_grad():
+            logits = model(x)
+            probs = torch.softmax(logits, dim=-1)[0].tolist()
+        predicted = int(max(range(len(probs)), key=lambda i: probs[i]))
+    label = classes[predicted] if predicted < len(classes) else str(predicted)
+    return {
+        "predicted_class": label,
+        "confidence": round(probs[predicted], 4),
+        "probabilities": [round(p, 4) for p in probs],
+        "classes": classes,
+        **png,
+    }
+
+
+def _tokenize(text):
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _all_transformer_encoder_layers(model):
+    from torch import nn
+
+    layers = [m for m in model.modules() if isinstance(m, nn.TransformerEncoderLayer)]
+    if not layers:
+        raise ValueError("model has no TransformerEncoderLayer — attention requires one")
+    return layers
+
+
+def _explain_text_sample(model, tensor):
+    """Per-token, per-head, per-layer attention for one inspected sample
+    (FR-11.3/11.5) — same algorithm as explain/worker.py's _attention_for_sample,
+    duplicated rather than imported (this script has no studio_api import of
+    its own kind; see the module docstring), cross-checked against it in
+    tests/test_predict_script.py."""
+    import torch
+
+    target_layers = _all_transformer_encoder_layers(model)
+    captured = {}
+    handles = []
+    for layer_idx, layer in enumerate(target_layers):
+        def pre_hook(_module, args, _i=layer_idx):
+            captured[_i] = args[0]
+
+        handles.append(layer.register_forward_pre_hook(pre_hook))
+    try:
+        with torch.no_grad():
+            logits = model(tensor)
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    layer_results = []
+    for layer_idx, layer in enumerate(target_layers):
+        with torch.no_grad():
+            _, attn_weights = layer.self_attn(
+                captured[layer_idx], captured[layer_idx], captured[layer_idx],
+                need_weights=True, average_attn_weights=False,
+            )
+        num_heads = int(attn_weights.shape[1])
+        heads = [
+            {
+                "head_index": head_idx,
+                "attention": [
+                    round(float(v), 4) for v in attn_weights[0, head_idx].mean(dim=0).tolist()
+                ],
+            }
+            for head_idx in range(num_heads)
+        ]
+        mean_received = attn_weights[0].mean(dim=(0, 1)).tolist()
+        layer_results.append(
+            {
+                "layer_index": layer_idx,
+                "heads": heads,
+                "attention_mean": [round(float(v), 4) for v in mean_received],
+            }
+        )
+    probs = torch.softmax(logits, dim=-1)[0].tolist()
+    return probs, layer_results
+
+
+def predict_text(entrypoint, text, explain_method):
+    import torch
+
+    state = json.loads((WORKSPACE / "vocab.json").read_text(encoding="utf-8"))
+    vocab, classes, seq_len = state["vocab"], state["classes"], state["seq_len"]
+    unk, pad = vocab.get("<unk>", 1), vocab.get("<pad>", 0)
+    ids = [vocab.get(tok, unk) for tok in _tokenize(text)][:seq_len]
+    ids += [pad] * (seq_len - len(ids))
+
+    model = _load_model(entrypoint)
+    extra = {}
+    if explain_method == "attention":
+        probs, layer_results = _explain_text_sample(model, torch.tensor([ids], dtype=torch.long))
+        id_to_token = {i: tok for tok, i in vocab.items()}
+        extra = {
+            "tokens": [id_to_token.get(i, "<unk>") for i in ids],
+            "attention": layer_results[-1]["attention_mean"],
+            "layers": layer_results,
+        }
+    else:
+        with torch.no_grad():
+            logits = model(torch.tensor([ids], dtype=torch.long))
+            probs = torch.softmax(logits, dim=-1)[0].tolist()
+
+    predicted = int(max(range(len(probs)), key=lambda i: probs[i]))
+    label = classes[predicted] if predicted < len(classes) else str(predicted)
+    return {
+        "predicted_class": label,
+        "confidence": round(probs[predicted], 4),
+        "probabilities": [round(p, 4) for p in probs],
+        "classes": classes,
+        **extra,
+    }
+
+
+def main():
+    mode = INPUTS["mode"]
+    entrypoint = INPUTS["entrypoint"]
+    try:
+        if mode == "image":
+            result = predict_image(
+                entrypoint, INPUTS["image_base64"], INPUTS["input_shape"],
+                INPUTS["classes"], INPUTS.get("explain_method"),
+            )
+        elif mode == "text":
+            result = predict_text(entrypoint, INPUTS["text"], INPUTS.get("explain_method"))
+        else:
+            result = predict_tabular(entrypoint, INPUTS["inputs"])
+    except ValueError as exc:
+        # Caller maps this to a 422 (e.g. grad_cam on a model with no Conv2d).
+        (WORKSPACE / "result.json").write_text(
+            json.dumps({"error": str(exc), "validation_error": True}), encoding="utf-8"
+        )
+        return
+    (WORKSPACE / "result.json").write_text(json.dumps(result), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
+'''

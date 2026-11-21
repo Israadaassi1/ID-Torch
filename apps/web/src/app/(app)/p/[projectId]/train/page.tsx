@@ -12,9 +12,10 @@ import { Discussion } from "@/components/discussion";
 import { DiagnosisCard } from "@/components/run-diagnosis";
 import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
+import { runControlError } from "@/lib/run-controls";
 import { LOG_PAGE_SIZE, fetchAllLogs, mergeLogs, tailLines } from "@/lib/log-pages";
 import { resolveSelection, type Pick } from "@/lib/selection";
-import { bestEpoch, runProgress } from "@/lib/training-progress";
+import { bestEpoch, runProgress, sysGauges } from "@/lib/training-progress";
 import { studioSocket, type WsEnvelope } from "@/lib/ws";
 
 const STATUS_TONE: Record<string, Tone> = {
@@ -457,6 +458,13 @@ function RunDetail({
   const isActive = status === "running" || status === "starting" || status === "queued";
   const canPause = status === "running" || status === "starting";
   const canResume = status === "paused";
+  // Only one control runs at a time (the buttons are mutually exclusive on
+  // status), so the first error present is the one to show.
+  const controlError = runControlError({
+    stop: stop.error,
+    pause: pause.error,
+    resume: resume.error,
+  });
   const isFinished = status === "succeeded" || status === "failed" || status === "stopped";
 
   return (
@@ -510,6 +518,16 @@ function RunDetail({
         </div>
       </div>
 
+      {/* Pause/resume/stop each `throw` on a rejected call, which leaves the
+          reason in react-query's `.error` — but nothing rendered it, so a
+          refused control (a 409 because the run already finished, say) failed
+          completely silently. Success needs no announcement of its own: the
+          status change is what matters and the LiveRegion above already reads
+          it out via runStatusMessage. Failure is the half that was missing, and
+          ErrorText carries role="alert" app-wide, so rendering it is also what
+          announces it (R8.1). */}
+      <ErrorText>{controlError}</ErrorText>
+
       {run.data && (
         <RunProvenance
           seed={run.data.seed}
@@ -537,6 +555,7 @@ function RunDetail({
           status,
         )}
         best={bestEpoch(merged, run.data?.best_metric?.name as string | undefined)}
+        sys={sysGauges(merged)}
       />
 
       {status === "failed" && <DiagnosisCard runId={runId} onApplied={onReproduced} />}

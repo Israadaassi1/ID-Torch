@@ -13,7 +13,15 @@
   --danger: #f87171;
   --text-primary: #f2f4f8;
   --text-secondary: #9aa3b2;
-  --text-muted: #5c6470;
+  /* Was #5c6470, which measured 3.27/3.08/2.88 against base/surface/elevated —
+     below WCAG AA's 4.5:1 for normal text on every surface, and below even the
+     3:1 UI threshold on elevated. It is used ~174 times (table headers, chart
+     legends, captions, counts), so it was the app's widest accessibility gap.
+     Lightened along the same hue (216°) and saturation to 5.47/5.15/4.81, which
+     clears AA everywhere with enough headroom that rounding or a future surface
+     tweak won't silently re-break it. src/lib/contrast.test.ts now asserts this
+     against the real token values parsed out of this file. */
+  --text-muted: #7f8896;
 }
 
 @theme inline {

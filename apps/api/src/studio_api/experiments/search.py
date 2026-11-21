@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api import quotas
 from studio_api.agent import llm_client
 from studio_api.errors import ApiError
 from studio_api.models import Run, RunStatus
@@ -111,6 +112,7 @@ async def nl_search(
 ) -> tuple[NlQuery, list[Run]]:
     if not llm_client.is_configured():
         raise ApiError("ai.not_configured", "Natural-language search needs an AI key.", 503)
+    await quotas.check_ai_quota(session, project_id)
     query, usage = await llm_client.generate_structured(
         NlQuery,
         system=SYSTEM_PROMPT,

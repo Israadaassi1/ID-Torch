@@ -12,13 +12,16 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from studio_ir import (
+    CostReport,
     IrValidationError,
     ModelIR,
     ShapeError,
+    build_cost_report,
     build_shape_report,
     parse_model_code,
     render_model_code,
 )
+from studio_ir.shapes import ShapeReport
 
 from studio_api.errors import ApiError
 from studio_api.events.service import emit
@@ -156,6 +159,7 @@ async def save_code(
     await session.commit()
     await session.refresh(version)
     await _emit_version(session, project_id, model, version, actor_id)
+    await _refresh_architecture_diagram_if_present(session, project_id, actor_id)
     return version
 
 
@@ -192,7 +196,134 @@ async def save_ir(
     await session.commit()
     await session.refresh(version)
     await _emit_version(session, project_id, model, version, actor_id)
+    await _refresh_architecture_diagram_if_present(session, project_id, actor_id)
     return version
+
+
+def get_cost_estimate(version: ModelVersion, batch: int, optimizer: str) -> CostReport:
+    """FLOP + memory estimate for an already-saved version (R4.6, FR-5.5):
+    reuses the shape report computed at save time instead of re-inferring
+    shapes on every request."""
+    if version.ir is None:
+        raise ApiError(
+            "validation.failed", "This version has no IR; cost estimation needs one.", 422
+        )
+    ir = ModelIR.model_validate(version.ir)
+    shape_report = (
+        ShapeReport.model_validate(version.shape_report) if version.shape_report else None
+    )
+    return build_cost_report(ir, shape_report, batch=batch, optimizer=optimizer)
+
+
+async def _refresh_architecture_diagram_if_present(
+    session: AsyncSession, project_id: uuid.UUID, actor_id: uuid.UUID
+) -> None:
+    """R6.5: event-triggered regeneration — keeps an existing project-wide
+    architecture diagram in sync with model edits, without ever creating
+    one a user never asked for in the first place. Deliberately scoped to
+    this one doc kind: it's the only one both deterministic (free, no AI
+    quota — see docs/architecture_diagram.py's own docstring) and genuinely
+    invalidated by a model-version save. The LLM-authored kinds (readme/
+    model_card/experiment_report/deploy_guide) would need an explicit
+    opt-in before auto-regenerating on every edit, since each regeneration
+    is a real AI call against the project's quota — a separate decision,
+    not bundled into this slice."""
+    from studio_api.docs.service import generate_document
+    from studio_api.models import DocKind, Document
+
+    existing = await session.scalar(
+        select(Document.id)
+        .where(Document.project_id == project_id, Document.kind == DocKind.architecture_diagram)
+        .limit(1)
+    )
+    if existing is not None:
+        await generate_document(session, project_id, DocKind.architecture_diagram, actor_id)
+
+
+async def generate_project_version(
+    session: AsyncSession,
+    model: MlModel,
+    project_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    dataset_version_id: uuid.UUID,
+    instruction: str,
+) -> tuple[ModelVersion, str, list[str]]:
+    """Full-project codegen (FR-6.1, FR-6.2): dataset.py/train.py/evaluate.py/
+    config.yaml/requirements.txt/Dockerfile/README.md/tests generated around
+    the model's existing model.py, conditioned on the real dataset schema and
+    detected hardware, gated by a real lint+test sandbox run before anything
+    is saved. Shared by the agent's generate_code tool and the direct REST
+    endpoint — one orchestration, two entry points, so they can't drift.
+
+    Returns (new_version, generation_summary, generated_file_paths) — the
+    summary is the LLM's own 1-2 sentences on what it generated and why,
+    kept separate from the version record itself so callers that want it
+    (the agent's chat reply) can show it without every caller having to."""
+    from studio_api import quotas
+    from studio_api.agent import llm_client
+    from studio_api.hardware import detect_hardware
+    from studio_api.mlmodels.codegen import generate_project, lint_and_test
+    from studio_api.models import Dataset, DatasetVersion, Modality, VersionStatus
+
+    latest = await session.scalar(
+        select(ModelVersion)
+        .where(ModelVersion.ml_model_id == model.id)
+        .order_by(ModelVersion.version.desc())
+        .limit(1)
+    )
+    if latest is None:
+        raise ApiError("resource.conflict", "Model has no versions yet.", 409)
+
+    dataset_version = await session.get(DatasetVersion, dataset_version_id)
+    if dataset_version is None or dataset_version.status != VersionStatus.ready:
+        raise ApiError("resource.conflict", "Dataset version missing or not ready.", 409)
+    dataset = await session.get(Dataset, dataset_version.dataset_id)
+    if dataset is None or dataset.project_id != project_id:
+        raise ApiError("resource.not_found", "Dataset version not found.", 404)
+    supported = (Modality.tabular, Modality.image, Modality.text)
+    if dataset.modality not in supported:
+        label = dataset.modality.value if dataset.modality is not None else "unknown"
+        raise ApiError(
+            "validation.failed",
+            f"Project generation supports tabular, image, and text datasets (got {label}).",
+            422,
+        )
+
+    files = await load_snapshot(latest.code_snapshot_key)
+    model_code = files.get("model.py")
+    if model_code is None:
+        raise ApiError(
+            "validation.failed", "Model version has no model.py to build a project around.", 422
+        )
+
+    await quotas.check_ai_quota(session, project_id)
+    generated, usage = await generate_project(
+        model_name=model.name,
+        ir=latest.ir,
+        shape_report=latest.shape_report,
+        dataset_schema=dataset_version.schema_info or {},
+        num_samples=dataset_version.num_samples,
+        hardware=detect_hardware(),
+        instruction=instruction,
+    )
+    await llm_client.record_usage(session, usage, "codegen", project_id=project_id)
+
+    generated_files = {f.path: f.content for f in generated.files}
+    gate = await lint_and_test(model_code, generated_files)
+    if not gate.passed:
+        raise ApiError(
+            "sandbox.failed",
+            "Generated project failed the lint/test sandbox gate — nothing was saved.",
+            502,
+            {"lint_output": gate.lint_output, "test_output": gate.test_output},
+        )
+
+    new_version = await save_code(
+        session, model, project_id, actor_id,
+        {"model.py": model_code, **generated_files},
+        author=VersionAuthor.agent,
+    )
+    return new_version, generated.summary, sorted(generated_files)
 
 
 def _validate_files(files: dict[str, str]) -> None:
@@ -226,3 +357,96 @@ async def _emit_version(
         actor_type=ActorType.user,
         actor_id=actor_id,
     )
+
+
+async def propose_code_edit(
+    session: AsyncSession,
+    model: MlModel,
+    project_id: uuid.UUID,
+    path: str,
+    start_line: int,
+    end_line: int,
+    instruction: str,
+) -> tuple[str, str, str]:
+    """Propose a replacement for one line range of a model's file (R4.9, FR-5.3).
+
+    Returns (original_selection, replacement, explanation) and writes nothing:
+    the caller hands all three to the browser for a diff preview, and the user
+    applies it through `save_code` if they accept. Returning the original text
+    alongside the proposal is what lets the client notice the file moved on
+    under it — the alternative, trusting the line numbers alone, would splice
+    a proposal into whatever happens to be on those lines now.
+    """
+    from studio_api import quotas
+    from studio_api.agent import llm_client
+    from studio_api.mlmodels.code_edit import (
+        MAX_INSTRUCTION_CHARS,
+        MAX_SELECTION_LINES,
+        MAX_SOURCE_CHARS,
+        propose_edit,
+        selection_text,
+    )
+
+    instruction = instruction.strip()
+    if not instruction:
+        raise ApiError("validation.failed", "An instruction is required.", 422)
+    if len(instruction) > MAX_INSTRUCTION_CHARS:
+        raise ApiError(
+            "validation.failed",
+            f"Instruction is too long ({len(instruction)} chars, max {MAX_INSTRUCTION_CHARS}).",
+            422,
+        )
+
+    latest = await session.scalar(
+        select(ModelVersion)
+        .where(ModelVersion.ml_model_id == model.id)
+        .order_by(ModelVersion.version.desc())
+        .limit(1)
+    )
+    if latest is None:
+        raise ApiError("resource.conflict", "Model has no versions yet.", 409)
+
+    files = await load_snapshot(latest.code_snapshot_key)
+    source = files.get(path)
+    if source is None:
+        raise ApiError("resource.not_found", f"{path!r} is not in this model's code.", 404)
+    if len(source) > MAX_SOURCE_CHARS:
+        raise ApiError(
+            "validation.failed",
+            f"{path!r} is too large to edit this way "
+            f"({len(source)} chars, max {MAX_SOURCE_CHARS}).",
+            422,
+        )
+
+    # Validated here rather than trusted from the client: the editor's line
+    # numbers come from a buffer that may be ahead of the saved version, and an
+    # out-of-range selection would otherwise silently become an empty one —
+    # which the model would dutifully "replace", inserting code at a surprise
+    # location.
+    total_lines = len(source.splitlines())
+    if start_line < 1 or end_line < start_line or end_line > total_lines:
+        raise ApiError(
+            "validation.failed",
+            f"Selection {start_line}-{end_line} is outside {path!r} (1-{total_lines}).",
+            422,
+        )
+    if end_line - start_line + 1 > MAX_SELECTION_LINES:
+        raise ApiError(
+            "validation.failed",
+            f"Selection is too large ({end_line - start_line + 1} lines, "
+            f"max {MAX_SELECTION_LINES}).",
+            422,
+        )
+
+    await quotas.check_ai_quota(session, project_id)
+    proposal, usage = await propose_edit(
+        source=source,
+        path=path,
+        start_line=start_line,
+        end_line=end_line,
+        instruction=instruction,
+        ir=latest.ir,
+    )
+    await llm_client.record_usage(session, usage, "code_edit", project_id=project_id)
+    original = selection_text(source, start_line, end_line)
+    return original, proposal.replacement, proposal.explanation

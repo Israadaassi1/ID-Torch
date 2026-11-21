@@ -56,6 +56,100 @@ def image_classification_cnn(
     )
 
 
+def segmentation_fcn(
+    input_shape: list[int] | None = None, num_classes: int = 2
+) -> ModelIR:
+    """A fully-convolutional encoder/decoder for dense per-pixel labels:
+    the output is (num_classes, H, W) — one logit per class per pixel at the
+    input resolution — not a single per-image label.
+
+    Two deliberate limitations, both to stay inside what the IR guarantees:
+
+    * No U-Net skip connections. They would need `Concat` nodes, and a
+      merge graph renders as a named-variable forward() that parse.py
+      re-reads as opaque custom code (see codegen._forward_lines_dag) —
+      i.e. it would break the round trip templates promise. A plain FCN
+      encoder/decoder is purely sequential, so code <-> IR stays exact.
+    * A fixed input_shape whose spatial dims must divide by 4 (two 2x
+      pools, two 2x transposed convs). Unlike the classifier's flatten —
+      where a bad size surfaces as a shape error anyway — a stride
+      mismatch here would silently return a mask at the wrong resolution,
+      so it is rejected up front instead.
+    """
+    shape = input_shape or [3, 64, 64]
+    channels, height, width = shape
+    if height % 4 or width % 4:
+        raise ApiError(
+            "validation.failed",
+            f"segmentation_fcn needs height and width divisible by 4 (got {height}x{width}) "
+            "so the decoder restores the input resolution exactly.",
+            422,
+        )
+    return ModelIR(
+        name="SegmentationFcn",
+        input_shape=shape,
+        nodes=[
+            LayerNode(
+                id="enc1", type="Conv2d",
+                params={"in_channels": channels, "out_channels": 32, "kernel_size": 3,
+                        "padding": 1},
+            ),
+            LayerNode(id="enc1_norm", type="BatchNorm2d", params={"num_features": 32},
+                      inputs=["enc1"]),
+            LayerNode(id="enc1_act", type="ReLU", inputs=["enc1_norm"]),
+            LayerNode(id="pool1", type="MaxPool2d", params={"kernel_size": 2},
+                      inputs=["enc1_act"]),
+            LayerNode(
+                id="enc2", type="Conv2d",
+                params={"in_channels": 32, "out_channels": 64, "kernel_size": 3,
+                        "padding": 1},
+                inputs=["pool1"],
+            ),
+            LayerNode(id="enc2_norm", type="BatchNorm2d", params={"num_features": 64},
+                      inputs=["enc2"]),
+            LayerNode(id="enc2_act", type="ReLU", inputs=["enc2_norm"]),
+            LayerNode(id="pool2", type="MaxPool2d", params={"kernel_size": 2},
+                      inputs=["enc2_act"]),
+            LayerNode(
+                id="bottleneck", type="Conv2d",
+                params={"in_channels": 64, "out_channels": 128, "kernel_size": 3,
+                        "padding": 1},
+                inputs=["pool2"],
+            ),
+            LayerNode(id="bottleneck_norm", type="BatchNorm2d", params={"num_features": 128},
+                      inputs=["bottleneck"]),
+            LayerNode(id="bottleneck_act", type="ReLU", inputs=["bottleneck_norm"]),
+            # kernel_size=stride=2 doubles H and W exactly: out = (in-1)*2 + 2.
+            LayerNode(
+                id="up1", type="ConvTranspose2d",
+                params={"in_channels": 128, "out_channels": 64, "kernel_size": 2,
+                        "stride": 2},
+                inputs=["bottleneck_act"],
+            ),
+            LayerNode(id="up1_norm", type="BatchNorm2d", params={"num_features": 64},
+                      inputs=["up1"]),
+            LayerNode(id="up1_act", type="ReLU", inputs=["up1_norm"]),
+            LayerNode(
+                id="up2", type="ConvTranspose2d",
+                params={"in_channels": 64, "out_channels": 32, "kernel_size": 2,
+                        "stride": 2},
+                inputs=["up1_act"],
+            ),
+            LayerNode(id="up2_norm", type="BatchNorm2d", params={"num_features": 32},
+                      inputs=["up2"]),
+            LayerNode(id="up2_act", type="ReLU", inputs=["up2_norm"]),
+            # 1x1 classifier over channels, applied at every pixel: the
+            # segmentation equivalent of the classifier's Linear head.
+            LayerNode(
+                id="head", type="Conv2d",
+                params={"in_channels": 32, "out_channels": num_classes, "kernel_size": 1},
+                inputs=["up2_act"],
+            ),
+        ],
+        output="head",
+    )
+
+
 def tabular_mlp(num_features: int = 20, num_outputs: int = 2) -> ModelIR:
     return ModelIR(
         name="TabularMlp",
@@ -75,6 +169,50 @@ def tabular_mlp(num_features: int = 20, num_outputs: int = 2) -> ModelIR:
             LayerNode(
                 id="head", type="Linear",
                 params={"in_features": 32, "out_features": num_outputs},
+                inputs=["act2"],
+            ),
+        ],
+        output="head",
+    )
+
+
+def tabular_regression_mlp(num_features: int = 20, num_targets: int = 1) -> ModelIR:
+    """A regression MLP, deliberately NOT tabular_mlp with a renamed head:
+    the head emits `num_targets` continuous values (one by default, which is
+    the shape the tabular trainer's MSELoss target has — a (N, 1) column of
+    floats, see training/train_script.py), with no activation after it, so
+    the output is an unbounded prediction rather than class logits waiting
+    for a softmax/CrossEntropyLoss.
+
+    The hidden stack also differs where regression actually demands it:
+    BatchNorm1d after each Linear (unstandardized tabular features otherwise
+    make squared-error gradients explode, which classification's
+    log-softmax largely absorbs) and lighter dropout, since dropout noise
+    biases a conditional-mean estimate more than it does an argmax.
+    """
+    return ModelIR(
+        name="TabularRegressor",
+        input_shape=[num_features],
+        nodes=[
+            LayerNode(
+                id="fc1", type="Linear",
+                params={"in_features": num_features, "out_features": 64},
+            ),
+            LayerNode(id="norm1", type="BatchNorm1d", params={"num_features": 64},
+                      inputs=["fc1"]),
+            LayerNode(id="act1", type="ReLU", inputs=["norm1"]),
+            LayerNode(id="drop1", type="Dropout", params={"p": 0.1}, inputs=["act1"]),
+            LayerNode(
+                id="fc2", type="Linear", params={"in_features": 64, "out_features": 32},
+                inputs=["drop1"],
+            ),
+            LayerNode(id="norm2", type="BatchNorm1d", params={"num_features": 32},
+                      inputs=["fc2"]),
+            LayerNode(id="act2", type="ReLU", inputs=["norm2"]),
+            # No activation on the head: a regression output is unbounded.
+            LayerNode(
+                id="head", type="Linear",
+                params={"in_features": 32, "out_features": num_targets},
                 inputs=["act2"],
             ),
         ],
@@ -142,12 +280,26 @@ def build_template(
             input_shape if isinstance(input_shape, list) else None,
             int(num_classes) if isinstance(num_classes, int) else 10,
         )
+    if template == "segmentation_fcn":
+        seg_shape = params.get("input_shape")
+        seg_classes = params.get("num_classes", 2)
+        return segmentation_fcn(
+            seg_shape if isinstance(seg_shape, list) else None,
+            int(seg_classes) if isinstance(seg_classes, int) else 2,
+        )
     if template == "tabular_mlp":
         num_features = params.get("num_features", 20)
         num_outputs = params.get("num_outputs", 2)
         return tabular_mlp(
             int(num_features) if isinstance(num_features, int) else 20,
             int(num_outputs) if isinstance(num_outputs, int) else 2,
+        )
+    if template == "tabular_regression_mlp":
+        num_features = params.get("num_features", 20)
+        num_targets = params.get("num_targets", 1)
+        return tabular_regression_mlp(
+            int(num_features) if isinstance(num_features, int) else 20,
+            int(num_targets) if isinstance(num_targets, int) else 1,
         )
     if template == "text_classification_transformer":
         int_params = {k: v for k, v in params.items() if isinstance(v, int)}
@@ -167,4 +319,10 @@ def build_template(
     )
 
 
-TEMPLATES = ["image_classification_cnn", "tabular_mlp", "text_classification_transformer"]
+TEMPLATES = [
+    "image_classification_cnn",
+    "segmentation_fcn",
+    "tabular_mlp",
+    "tabular_regression_mlp",
+    "text_classification_transformer",
+]

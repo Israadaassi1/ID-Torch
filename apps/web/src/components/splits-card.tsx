@@ -7,11 +7,14 @@ import { Button, Card, ErrorText, Input } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import {
   SPLIT_PRESETS,
+  SPLIT_STRATEGIES,
   approxCounts,
   percentsFromSplits,
   splitProblem,
+  strategyFromSplits,
   toFractions,
   type SplitPercents,
+  type SplitStrategy,
 } from "@/lib/splits";
 
 const PARTS = [
@@ -27,12 +30,16 @@ export function SplitsCard({
   versionId,
   numSamples,
   splits,
+  stratify,
   onCreated,
 }: {
   datasetId: string;
   versionId: string;
   numSamples: number | null;
   splits: Record<string, unknown> | null;
+  /** Whether this version's classes are known, so stratifying is possible at
+   *  all. Resolved by the page, which holds the analysis summary. */
+  stratify: { available: boolean; reason: string | null };
   onCreated: (versionId: string) => void;
 }) {
   const queryClient = useQueryClient();
@@ -41,6 +48,7 @@ export function SplitsCard({
     existing?.percents ?? SPLIT_PRESETS[0].percents,
   );
   const [seed, setSeed] = useState(existing?.seed ?? 42);
+  const [strategy, setStrategy] = useState<SplitStrategy>(strategyFromSplits(splits));
   const [error, setError] = useState<string | null>(null);
 
   const problem = splitProblem(percents);
@@ -50,7 +58,7 @@ export function SplitsCard({
     mutationFn: async () => {
       const { data, error } = await api.POST("/api/v1/dataset-versions/{version_id}/splits", {
         params: { path: { version_id: versionId } },
-        body: { ...toFractions(percents), seed },
+        body: { ...toFractions(percents), seed, strategy },
       });
       if (error) throw error;
       return data;
@@ -123,6 +131,26 @@ export function SplitsCard({
           ))}
         </div>
         <label className="flex items-center gap-2 text-xs text-fg-muted">
+          Assign
+          <select
+            className="rounded-md border border-white/10 bg-bg-raised px-2 py-1.5 text-xs text-fg"
+            value={strategy}
+            onChange={(e) => setStrategy(e.target.value as SplitStrategy)}
+          >
+            {SPLIT_STRATEGIES.map((option) => (
+              <option
+                key={option.value}
+                value={option.value}
+                // Disabled with a reason shown below rather than offered and
+                // then rejected by the API with a 422.
+                disabled={option.value === "stratified" && !stratify.available}
+              >
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex items-center gap-2 text-xs text-fg-muted">
           Seed
           <Input
             type="number"
@@ -140,7 +168,10 @@ export function SplitsCard({
         </Button>
       </div>
       <p className="mt-2 text-xs text-fg-muted">
-        {problem ?? "Deterministic: the same seed always yields the same assignment."}
+        {problem ??
+          (!stratify.available && stratify.reason
+            ? stratify.reason
+            : SPLIT_STRATEGIES.find((o) => o.value === strategy)?.help)}
       </p>
       <ErrorText>{error}</ErrorText>
     </Card>

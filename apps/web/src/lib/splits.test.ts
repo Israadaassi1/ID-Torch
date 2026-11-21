@@ -5,6 +5,8 @@ import {
   approxCounts,
   percentsFromSplits,
   splitProblem,
+  stratifyAvailability,
+  strategyFromSplits,
   toFractions,
 } from "./splits";
 
@@ -61,5 +63,65 @@ describe("percentsFromSplits", () => {
     expect(percentsFromSplits(null)).toBeNull();
     expect(percentsFromSplits({})).toBeNull();
     expect(percentsFromSplits({ fractions: { train: "x" } })).toBeNull();
+  });
+});
+
+describe("strategyFromSplits", () => {
+  it("reads a stratified version back as stratified", () => {
+    expect(strategyFromSplits({ strategy: "stratified" })).toBe("stratified");
+  });
+
+  it("treats a version with no strategy field as hashed by row position", () => {
+    // Every version created before the strategy field existed was assigned
+    // that way, and the API still defaults to it — so this is a fact about
+    // those versions, not a guess.
+    expect(strategyFromSplits({ seed: 42 })).toBe("hash_by_index");
+    expect(strategyFromSplits(null)).toBe("hash_by_index");
+    expect(strategyFromSplits(undefined)).toBe("hash_by_index");
+  });
+
+  it("does not take an unrecognized strategy for stratified", () => {
+    expect(strategyFromSplits({ strategy: "something_else" })).toBe("hash_by_index");
+  });
+});
+
+describe("stratifyAvailability", () => {
+  it("allows it when a tabular label column has known classes", () => {
+    const result = stratifyAvailability(
+      { label_column: "species", class_counts: { a: 10, b: 4 } },
+      { kind: "csv" },
+    );
+    expect(result).toEqual({ available: true, reason: null });
+  });
+
+  it("allows it for a folder-per-class image version", () => {
+    expect(
+      stratifyAvailability({}, { kind: "image_folder", class_counts: { cats: 5, dogs: 5 } })
+        .available,
+    ).toBe(true);
+  });
+
+  it("refuses it when no classes were recorded, with a reason", () => {
+    // The continuous-target case: the profiler records class_counts only for
+    // a bounded set of label values, so its absence is the signal.
+    const result = stratifyAvailability({ label_column: "price" }, { kind: "csv" });
+    expect(result.available).toBe(false);
+    expect(result.reason).toContain("known set of classes");
+  });
+
+  it("refuses it when class_counts is present but empty", () => {
+    expect(
+      stratifyAvailability({ label_column: "x", class_counts: {} }, null).available,
+    ).toBe(false);
+  });
+
+  it("refuses it when there are classes but no label column to balance on", () => {
+    // Tabular needs both: which column, and what its classes are.
+    expect(stratifyAvailability({ class_counts: { a: 1 } }, null).available).toBe(false);
+  });
+
+  it("survives missing summary and schema entirely", () => {
+    expect(stratifyAvailability(null, null).available).toBe(false);
+    expect(stratifyAvailability(undefined, undefined).available).toBe(false);
   });
 });

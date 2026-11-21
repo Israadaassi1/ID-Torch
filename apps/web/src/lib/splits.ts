@@ -52,3 +52,63 @@ export function percentsFromSplits(
   const seed = typeof splits?.seed === "number" ? splits.seed : null;
   return { percents, seed };
 }
+
+/** Split strategies the API accepts (R4.4, FR-3.6). `hash_by_index` buckets
+ *  each row by hashing its position; `stratified` preserves every class's
+ *  proportions in every split, which needs the label values. */
+export type SplitStrategy = "hash_by_index" | "stratified";
+
+export const SPLIT_STRATEGIES: {
+  value: SplitStrategy;
+  label: string;
+  help: string;
+}[] = [
+  {
+    value: "hash_by_index",
+    label: "By row position",
+    help: "Deterministic: the same seed always yields the same assignment.",
+  },
+  {
+    value: "stratified",
+    label: "Stratified by class",
+    help:
+      "Each class keeps its proportions in every split — so a rare class still " +
+      "appears in training instead of landing entirely in one split by chance.",
+  },
+];
+
+export function strategyFromSplits(
+  splits: Record<string, unknown> | null | undefined,
+): SplitStrategy {
+  // Versions created before the strategy field existed carry no strategy and
+  // were all assigned by row position, which is what the API defaults to.
+  return splits?.strategy === "stratified" ? "stratified" : "hash_by_index";
+}
+
+/** Whether this version can be stratified at all.
+ *
+ *  Mirrors the server's own gate (`datasets/service._stratification_label`)
+ *  so the option is disabled with a reason rather than offered and then
+ *  rejected with a 422. The question is "are this version's classes known":
+ *  a continuous target has none to balance, and the tabular profiler records
+ *  `class_counts` only for a label column with a bounded set of values. */
+export function stratifyAvailability(
+  summary: Record<string, unknown> | null | undefined,
+  schemaInfo: Record<string, unknown> | null | undefined,
+): { available: boolean; reason: string | null } {
+  const hasClasses = (value: unknown) =>
+    typeof value === "object" && value !== null && Object.keys(value).length > 0;
+
+  if (hasClasses(summary?.class_counts) && typeof summary?.label_column === "string") {
+    return { available: true, reason: null };
+  }
+  if (hasClasses(schemaInfo?.class_counts)) {
+    return { available: true, reason: null };
+  }
+  return {
+    available: false,
+    reason:
+      "Stratifying needs a label column with a known set of classes, and none " +
+      "was recorded for this version.",
+  };
+}

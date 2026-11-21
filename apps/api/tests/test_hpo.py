@@ -32,6 +32,100 @@ async def _dataset(client: httpx.AsyncClient, user: dict[str, Any], pid: str) ->
     return r.json()["id"]
 
 
+# --- Pruning (R5.6), pure — no DB, direct calls into the Optuna runner ------
+
+
+def test_optimize_with_median_pruner_cuts_unpromising_trials_short() -> None:
+    """Not just accepted and ignored: the pruner actually does something,
+    verified against a fixed (seeded, deterministic) sweep."""
+    from studio_api.hpo.runner import _optimize
+
+    csv_text = separable_csv(rows=120, seed=7).decode()
+    search_space = {
+        "lr": {"type": "loguniform", "low": 1e-4, "high": 1e-1},
+        "hidden_dim": {"type": "categorical", "choices": [16, 32, 64]},
+        "epochs": {"type": "int", "low": 10, "high": 30},
+    }
+    trials_out: list[dict[str, Any]] = []
+    best = _optimize(
+        csv_text, "label", search_space, "maximize", 15, "tpe", "median", trials_out
+    )
+    assert best is not None
+    states = {t["state"] for t in trials_out}
+    assert states <= {"complete", "pruned"}
+    assert "pruned" in states
+
+
+def test_optimize_with_no_pruner_never_prunes() -> None:
+    from studio_api.hpo.runner import _optimize
+
+    csv_text = separable_csv(rows=60, seed=3).decode()
+    search_space = {"lr": {"type": "loguniform", "low": 1e-4, "high": 1e-1}}
+    trials_out: list[dict[str, Any]] = []
+    _optimize(csv_text, "label", search_space, "maximize", 5, "tpe", "none", trials_out)
+    assert all(t["state"] == "complete" for t in trials_out)
+
+
+def test_optimize_with_asha_pruner_cuts_unpromising_trials_short() -> None:
+    from studio_api.hpo.runner import _optimize
+
+    csv_text = separable_csv(rows=120, seed=7).decode()
+    search_space = {
+        "lr": {"type": "loguniform", "low": 1e-4, "high": 1e-1},
+        "hidden_dim": {"type": "categorical", "choices": [16, 32, 64]},
+        "epochs": {"type": "int", "low": 10, "high": 30},
+    }
+    trials_out: list[dict[str, Any]] = []
+    _optimize(csv_text, "label", search_space, "maximize", 10, "tpe", "asha", trials_out)
+    states = {t["state"] for t in trials_out}
+    assert "pruned" in states
+
+
+async def test_hpo_study_with_median_pruner_persists_pruned_trials(
+    client: httpx.AsyncClient,
+) -> None:
+    """End-to-end: the pruner choice travels from the create request through
+    the study's objective JSONB to the real Optuna run and back out as
+    persisted trial rows — not just accepted and dropped along the way."""
+    async with client:
+        user = await make_user(client, "pruner-user")
+        pid = await make_project(client, user)
+        dataset = await create_dataset(client, user["headers"], pid, "blobs2")
+        r = await upload_and_complete(
+            client, user["headers"], dataset["id"], "blobs2.csv", separable_csv(rows=120, seed=7)
+        )
+        assert r.status_code == 200, r.text
+        dsv = r.json()["id"]
+
+        r = await client.post(
+            f"/api/v1/projects/{pid}/hpo-studies",
+            json={
+                "name": "pruned-sweep",
+                "dataset_version_id": dsv,
+                "algorithm": "tpe",
+                "pruner": "median",
+                "max_trials": 15,
+                "search_space": {
+                    "lr": {"type": "loguniform", "low": 1e-4, "high": 1e-1},
+                    "hidden_dim": {"type": "categorical", "choices": [16, 32, 64]},
+                    "epochs": {"type": "int", "low": 10, "high": 30},
+                },
+            },
+            headers=user["headers"],
+        )
+        assert r.status_code == 201, r.text
+        study = r.json()
+        assert study["status"] == "completed"
+        assert study["objective"]["pruner"] == "median"
+
+        r = await client.get(
+            f"/api/v1/hpo-studies/{study['id']}/trials", headers=user["headers"]
+        )
+        trials = r.json()
+        assert any(t["state"] == "pruned" for t in trials)
+        assert any(t["state"] == "complete" for t in trials)
+
+
 async def test_hpo_study_runs_trials_and_picks_best(client: httpx.AsyncClient) -> None:
     async with client:
         user = await make_user(client, "sweeper")

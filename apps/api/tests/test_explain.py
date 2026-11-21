@@ -255,6 +255,81 @@ async def test_attention_explanation_on_text_model(client: httpx.AsyncClient) ->
             assert abs(sum(sample["attention"]) - 1.0) < 1e-2
 
 
+async def test_attention_explanation_covers_every_layer_and_head(
+    client: httpx.AsyncClient,
+) -> None:
+    """FR-11.3: attention used to only report the last layer, averaged over
+    heads. A 2-layer model now gets a full per-layer, per-head breakdown,
+    with the single-vector "attention" field kept as the back-compat
+    default (the last layer's across-heads mean)."""
+    async with client:
+        from test_training import _sentiment_jsonl
+
+        user = await make_user(client, "attention2")
+        pid = await make_project(client, user)
+        dataset = await create_dataset(client, user["headers"], pid, "reviews")
+        r = await upload_and_complete(
+            client, user["headers"], dataset["id"], "reviews.jsonl", _sentiment_jsonl()
+        )
+        dsv = r.json()["id"]
+        r = await client.post(
+            f"/api/v1/projects/{pid}/models",
+            json={
+                "name": "deep-sentiment-transformer",
+                "task": "text_classification",
+                "template": "text_classification_transformer",
+                "template_params": {
+                    "vocab_size": 200, "seq_len": 16, "num_classes": 2,
+                    "embed_dim": 16, "nhead": 2, "num_encoder_layers": 2,
+                },
+            },
+            headers=user["headers"],
+        )
+        mv = r.json()["id"]
+        r = await client.post(
+            f"/api/v1/projects/{pid}/runs",
+            json={"model_version_id": mv, "dataset_version_id": dsv, "config": {"epochs": 2}},
+            headers=user["headers"],
+        )
+        run_id = r.json()["id"]
+        r = await client.post(
+            f"/api/v1/registry/{mv}/versions", json={"run_id": run_id}, headers=user["headers"]
+        )
+        version_id = r.json()["id"]
+
+        r = await client.post(
+            f"/api/v1/registry-versions/{version_id}/explain",
+            json={"method": "attention"},
+            headers=user["headers"],
+        )
+        assert r.status_code == 201, r.text
+
+        result = (
+            await client.get(
+                f"/api/v1/registry-versions/{version_id}/explanations",
+                headers=user["headers"],
+            )
+        ).json()[0]
+        assert result["status"] == "ready", result
+        assert result["result"]["num_layers"] == 2
+
+        for sample in result["result"]["samples"]:
+            layers = sample["layers"]
+            assert len(layers) == 2
+            assert sample["attention"] == layers[-1]["attention_mean"]
+            for layer in layers:
+                assert len(layer["heads"]) == 2  # nhead=2
+                for head in layer["heads"]:
+                    assert len(head["attention"]) == 16  # seq_len
+                    assert abs(sum(head["attention"]) - 1.0) < 1e-2
+                manual_mean = [
+                    sum(h["attention"][i] for h in layer["heads"]) / len(layer["heads"])
+                    for i in range(16)
+                ]
+                for a, b in zip(manual_mean, layer["attention_mean"], strict=True):
+                    assert abs(a - b) < 1e-2
+
+
 async def test_embedding_projection_text(client: httpx.AsyncClient) -> None:
     async with client:
         user = await make_user(client, "embedder3")
@@ -606,6 +681,37 @@ async def test_predict_sample_rejects_unknown_explain_method(
             headers=user["headers"],
         )
         assert r.status_code == 422
+
+
+async def test_predict_sample_text_with_attention_explanation(
+    client: httpx.AsyncClient,
+) -> None:
+    """FR-11.3/11.5: explaining the exact text sample just typed in, not a
+    stored dataset sample — the same per-layer, per-head attention core
+    the dataset-sample explainer uses, now also reachable via
+    predict-sample's opt-in explain_method."""
+    async with client:
+        user = await make_user(client, "inspector-attention")
+        pid = await make_project(client, user)
+        version_id = await _registered_text_model(client, user, pid)
+
+        r = await client.post(
+            f"/api/v1/registry-versions/{version_id}/predict-sample",
+            json={
+                "text": "this was a wonderful and excellent experience",
+                "explain_method": "attention",
+            },
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["predicted_class"] in {"positive", "negative"}
+        assert len(body["tokens"]) == 16  # seq_len
+        assert len(body["layers"]) == 1  # default num_encoder_layers
+        assert body["attention"] == body["layers"][-1]["attention_mean"]
+        for head in body["layers"][0]["heads"]:
+            assert len(head["attention"]) == 16
+            assert abs(sum(head["attention"]) - 1.0) < 1e-2
 
 
 async def test_predict_sample_text(client: httpx.AsyncClient) -> None:

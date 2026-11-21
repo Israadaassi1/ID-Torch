@@ -23,15 +23,31 @@ describe("nodeFlops", () => {
     expect(nodeFlops(rect, [3, 8, 8], [4, 8, 8])).toBe(23296);
   });
 
+  it("Conv1d: 2·out·in·k·ol plus the bias add", () => {
+    // 2·(4·3·3·8) + 4·8 = 576 + 32
+    const conv1d = node("Conv1d", { in_channels: 3, out_channels: 4, kernel_size: 3 });
+    expect(nodeFlops(conv1d, [3, 10], [4, 8])).toBe(608);
+  });
+
+  it("ConvTranspose2d: same weight-usage count as a conv, keyed off the output size", () => {
+    const deconv = node("ConvTranspose2d", {
+      in_channels: 4, out_channels: 3, kernel_size: 3, stride: 2, padding: 1, output_padding: 1,
+    });
+    // 2·(4·3·3·3·16·16) + 3·16·16 = 55296 + 768
+    expect(nodeFlops(deconv, [4, 8, 8], [3, 16, 16])).toBe(56064);
+  });
+
   it("pooling: comparisons for max, additions for average, one pass for adaptive", () => {
     expect(nodeFlops(node("MaxPool2d", { kernel_size: 2 }), [4, 8, 8], [4, 4, 4])).toBe(192); // (4−1)·64
     expect(nodeFlops(node("AvgPool2d", { kernel_size: 2 }), [4, 8, 8], [4, 4, 4])).toBe(256); // 4·64
     expect(nodeFlops(node("AdaptiveAvgPool2d", { output_size: 1 }), [4, 8, 8], [4, 1, 1])).toBe(256); // every input once
+    expect(nodeFlops(node("Upsample", { scale_factor: 2 }), [3, 4, 4], [3, 8, 8])).toBe(192); // one read per output
   });
 
   it("normalisation and activations scale with the output size", () => {
     expect(nodeFlops(node("BatchNorm2d", { num_features: 4 }), [4, 8, 8], [4, 8, 8])).toBe(512); // 2·256
     expect(nodeFlops(node("LayerNorm", { normalized_shape: 64 }), [10, 64], [10, 64])).toBe(1280); // 2·640
+    expect(nodeFlops(node("GroupNorm", { num_groups: 2, num_channels: 4 }), [4, 8, 8], [4, 8, 8])).toBe(512); // 2·256
     expect(nodeFlops(node("ReLU"), [4, 8, 8], [4, 8, 8])).toBe(256);
     expect(nodeFlops(node("GELU"), [4, 8, 8], [4, 8, 8])).toBe(1024); // 4·256
     expect(nodeFlops(node("Softmax"), [10], [10])).toBe(50); // 5·10
@@ -55,7 +71,9 @@ describe("nodeFlops", () => {
   });
 
   it("layers that do no arithmetic cost nothing", () => {
-    for (const type of ["Flatten", "Dropout", "Embedding"]) expect(nodeFlops(node(type), [3, 4], [12])).toBe(0);
+    for (const type of ["Flatten", "Dropout", "Embedding", "Identity"]) {
+      expect(nodeFlops(node(type), [3, 4], [12])).toBe(0);
+    }
   });
 
   it("does not throw on missing parameters", () => {

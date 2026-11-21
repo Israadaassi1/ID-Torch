@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api import quotas
 from studio_api.agent import llm_client
 from studio_api.docs.api_reference import render_openapi_markdown
 from studio_api.docs.architecture_diagram import render_architecture_markdown
@@ -166,7 +167,7 @@ async def generate_document(
             title=f"{context['project']['name']} Architecture",
             content_md=render_architecture_markdown(context["project"]["name"], models_with_ir),
         )
-    elif llm_client.is_configured():
+    elif llm_client.is_configured() and await quotas.ai_quota_ok(session, project_id):
         generated, usage = await llm_client.generate_structured(
             GeneratedDoc,
             system=SYSTEM_PROMPTS[kind],

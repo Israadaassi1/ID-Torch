@@ -43,6 +43,7 @@ from studio_api.models import (
     RunStatus,
 )
 from studio_api.sandbox_env import child_env
+from studio_api.sandbox_runner import resolve_launch
 from studio_api.settings import get_settings
 from studio_api.storage import service as storage
 from studio_api.training.environment import collect_environment
@@ -114,6 +115,15 @@ async def execute_training(ctx: JobContext) -> None:
                 shape_report = version.shape_report or {}
                 config["seq_len"] = (shape_report.get("input_shape") or [32])[0]
                 config["vocab_size"] = _embedding_vocab_size(version.ir or {})
+            # R4.4: a dataset version created via "create splits" carries
+            # real {seed, fractions, strategy} metadata — train_script.py's
+            # _split_indices honors it deterministically instead of the
+            # fresh random split every run used to do, ignoring it
+            # entirely. A version with no configured splits (every
+            # dataset before this feature, and any that never called
+            # create_splits) is unaffected — splits stays unset.
+            if dataset_version is not None and dataset_version.splits:
+                config["splits"] = dataset_version.splits
 
         start_epoch = await _resume_state(sessions, run_id)
         if start_epoch is not None:
@@ -250,14 +260,21 @@ async def _run_and_stream(
     workspace: Path,
 ) -> int | str:
     """Runs the trainer, streaming metrics/logs. Returns exit code or 'cancelled'."""
+    # No STUDIO_METRICS_FILE override: train_script.py already defaults to
+    # the relative "metrics.jsonl", which resolves correctly against cwd in
+    # both subprocess mode (cwd=workspace) and container mode (the image's
+    # -w /workspace) — an absolute host path here would point nowhere
+    # inside a container, which only ever sees the workspace at /workspace.
     metrics_path = workspace / "metrics.jsonl"
+    launch = resolve_launch(
+        workspace, [sys.executable, "train.py"], {"PYTHONUNBUFFERED": "1"}
+    )
     process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "train.py",
-        cwd=str(workspace),
+        *launch.argv,
+        cwd=launch.cwd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=child_env({"STUDIO_METRICS_FILE": str(metrics_path), "PYTHONUNBUFFERED": "1"}),
+        env=child_env(launch.extra_env),
     )
     await _set_status(sessions, ctx, run_id, RunStatus.running)
 

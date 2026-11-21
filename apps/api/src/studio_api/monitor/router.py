@@ -81,6 +81,17 @@ async def endpoint_metrics(
     return await monitor_service.live_metrics(session, deployment_id)
 
 
+@router.get("/deployments/{deployment_id}/feature-statistics")
+async def feature_statistics(
+    deployment_id: uuid.UUID, user: CurrentUser, session: Session
+) -> list[dict[str, Any]]:
+    """R6.4, FR-14.2: per-feature mean/min/max/std over recent traffic —
+    a separate, on-demand call rather than bundled into /metrics, since
+    it's a heavier query over raw inputs that most metric polls don't need."""
+    await _resolve_deployment(session, deployment_id, user.id, Role.viewer)
+    return await monitor_service.feature_statistics(session, deployment_id)
+
+
 @router.post("/deployments/{deployment_id}/drift-check", status_code=status.HTTP_202_ACCEPTED)
 async def trigger_drift(
     deployment_id: uuid.UUID, user: CurrentUser, session: Session

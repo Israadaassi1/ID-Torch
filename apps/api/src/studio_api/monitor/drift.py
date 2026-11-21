@@ -347,9 +347,17 @@ async def _run_drift(
     # dependencies pulled in for every caller, most of which never hit this.
     narrative: str | None = None
     if severity != DriftSeverity.ok:
+        from studio_api import quotas
         from studio_api.agent import llm_client
 
-        if llm_client.is_configured():
+        async with sessions() as quota_session:
+            quota_ok = await quotas.ai_quota_ok(quota_session, project_id)
+        # Quota-exhausted degrades the same as "not configured" — the
+        # narrative is a nice-to-have on top of the PSI/KS numbers already
+        # computed and stored above, never worth failing the drift job over.
+        if llm_client.is_configured() and quota_ok:
+            # Alert copy — cheap tier (docs/06-ai-agent-spec.md §2): a short
+            # summary + action, not an analytical task worth opus pricing.
             rec, usage = await llm_client.generate_structured(
                 DriftRecommendation,
                 system=SYSTEM_PROMPT,
@@ -357,6 +365,9 @@ async def _run_drift(
                     "Per-feature input drift (PSI):\n"
                     + "\n".join(f"{k}: {v}" for k, v in per_feature.items())
                 ),
+                model=llm_client.CHEAP_MODEL,
+                max_tokens=512,
+                thinking=False,
             )
             narrative = f"**{rec.summary}**\n\n{rec.recommended_action}"
 

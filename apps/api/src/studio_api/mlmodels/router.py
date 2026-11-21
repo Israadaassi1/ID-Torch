@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from studio_ir import CostReport
 
 from studio_api.auth.deps import CurrentUser
 from studio_api.db import get_session
@@ -75,6 +76,40 @@ class SaveCodeRequest(BaseModel):
 
 class SaveIrRequest(BaseModel):
     ir: dict[str, Any]
+
+
+class GenerateProjectRequest(BaseModel):
+    dataset_version_id: uuid.UUID
+    instruction: str = Field(min_length=1, max_length=2000)
+
+
+class GenerateProjectResponse(BaseModel):
+    version: VersionResponse
+    summary: str
+    files: list[str]
+
+
+class CodeEditRequest(BaseModel):
+    """An AI edit to one line range of a model file (R4.9, FR-5.3).
+
+    Lines are 1-based and inclusive, matching the editor's own selection."""
+
+    path: str = Field(default="model.py", min_length=1, max_length=255)
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    instruction: str = Field(min_length=1, max_length=2000)
+
+
+class CodeEditResponse(BaseModel):
+    """A proposal, not an applied change.
+
+    `original` is the text the proposal replaces, returned so the client can
+    render a diff and notice if the saved file moved on under its line
+    numbers; applying it is a separate `PUT /models/{id}/code`."""
+
+    original: str
+    replacement: str
+    explanation: str
 
 
 class FilesResponse(BaseModel):
@@ -192,6 +227,51 @@ async def save_ir(
     return VersionResponse.model_validate(version)
 
 
+@router.post("/models/{model_id}/code/edit")
+async def propose_code_edit_route(
+    model_id: uuid.UUID, body: CodeEditRequest, user: CurrentUser, session: Session
+) -> CodeEditResponse:
+    """Propose an AI edit to a selected range of a model file (FR-5.3).
+
+    Nothing is written: the response is replacement text for the editor to
+    show as a diff, which the user applies with `PUT /models/{id}/code` if
+    they accept it. Editor role, because it spends the project's AI budget
+    even though it changes no state."""
+    model = await resolve_model(session, model_id, user.id, Role.editor)
+    original, replacement, explanation = await service.propose_code_edit(
+        session,
+        model,
+        model.project_id,
+        body.path,
+        body.start_line,
+        body.end_line,
+        body.instruction,
+    )
+    return CodeEditResponse(
+        original=original, replacement=replacement, explanation=explanation
+    )
+
+
+@router.post("/models/{model_id}/generate-project")
+async def generate_project_route(
+    model_id: uuid.UUID, body: GenerateProjectRequest, user: CurrentUser, session: Session
+) -> GenerateProjectResponse:
+    """Full-project codegen (FR-6.1/6.2) as a direct action, independent of
+    the agent chat: dataset.py/train.py/evaluate.py/config.yaml/
+    requirements.txt/Dockerfile/README.md/tests, generated around the
+    model's existing model.py and conditioned on a real dataset version and
+    the detected hardware. Gated by a real lint+test sandbox run — on
+    failure, nothing is saved and the gate's own output comes back in the
+    error (ApiError.details)."""
+    model = await resolve_model(session, model_id, user.id, Role.editor)
+    new_version, summary, files = await service.generate_project_version(
+        session, model, model.project_id, user.id, body.dataset_version_id, body.instruction
+    )
+    return GenerateProjectResponse(
+        version=VersionResponse.model_validate(new_version), summary=summary, files=files
+    )
+
+
 @router.get("/model-versions/{version_id}")
 async def get_version(
     version_id: uuid.UUID, user: CurrentUser, session: Session
@@ -212,3 +292,22 @@ async def get_files(
         raise ApiError("resource.not_found", "Model version not found.", 404)
     await resolve_model(session, version.ml_model_id, user.id, Role.viewer)
     return FilesResponse(files=await service.load_snapshot(version.code_snapshot_key))
+
+
+@router.get("/model-versions/{version_id}/cost")
+async def get_cost(
+    version_id: uuid.UUID,
+    user: CurrentUser,
+    session: Session,
+    batch: int = 32,
+    optimizer: str = "adam",
+) -> CostReport:
+    """FLOP + memory estimate for a saved version (R4.6, FR-5.5) — the
+    same analytic estimate the builder's footer shows, available without a
+    round trip through the editor for programmatic consumers (the agent,
+    docs generation)."""
+    version = await session.get(ModelVersion, version_id)
+    if version is None:
+        raise ApiError("resource.not_found", "Model version not found.", 404)
+    await resolve_model(session, version.ml_model_id, user.id, Role.viewer)
+    return service.get_cost_estimate(version, batch, optimizer)

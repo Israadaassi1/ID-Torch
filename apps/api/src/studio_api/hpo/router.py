@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api import quotas
 from studio_api.auth.deps import CurrentUser
 from studio_api.db import get_session
 from studio_api.errors import ApiError
@@ -50,6 +51,9 @@ class CreateStudyRequest(BaseModel):
     dataset_version_id: uuid.UUID
     direction: str = Field(default="maximize", pattern="^(maximize|minimize)$")
     algorithm: str = Field(default="tpe", pattern="^(tpe|random|grid)$")
+    # R5.6: early-stops an unpromising trial using its per-epoch validation
+    # accuracy instead of always running every trial to completion.
+    pruner: str = Field(default="none", pattern="^(none|median|asha)$")
     max_trials: int = Field(default=10, ge=1, le=100)
     label_column: str = Field(default="label", max_length=120)
     search_space: dict[str, Any] | None = None
@@ -112,7 +116,11 @@ async def create_study(body: CreateStudyRequest, ctx: ProjectEditor) -> StudyRes
         project_id=ctx.project.id,
         dataset_version_id=body.dataset_version_id,
         name=body.name,
-        objective={"metric": "val_accuracy", "direction": body.direction},
+        objective={
+            "metric": "val_accuracy",
+            "direction": body.direction,
+            "pruner": body.pruner,
+        },
         search_space=body.search_space or DEFAULT_SEARCH_SPACE,
         algorithm=body.algorithm,
         max_trials=body.max_trials,
@@ -187,6 +195,7 @@ async def promote_study(
 
     config = RunConfig(label_column=study.label_column, **promotable_config(study.best_params))
 
+    await quotas.check_training_quota(session, study.project_id)
     run = Run(
         project_id=study.project_id,
         ml_model_id=model.id,

@@ -59,7 +59,7 @@ Conventions: trunk-based development, short-lived branches, squash merges, Conve
 | `studio-api`                     | FastAPI + gateway                                                                             | per merge                                    |
 | `studio-worker-cpu`              | Celery + analysis deps                                                                        | per merge                                    |
 | `studio-worker-gpu`              | Celery + CUDA + PyTorch                                                                       | per merge (heavy layers cached)              |
-| `studio-runtime:pt{ver}-cu{ver}` | **sandbox base** — PyTorch, torchvision/audio, timm, transformers, torchmetrics, captum, shap | weekly rebuild + on-demand; pinned by digest |
+| `studio-runtime:pt{ver}-cu{ver}` | **sandbox base** — PyTorch, torchvision/audio, timm, transformers, torchmetrics, captum, shap, scikit-learn, pandas, pillow | weekly rebuild + on-demand; pinned by digest |
 | `studio-serving-{cpu,gpu}`       | inference server base                                                                         | weekly                                       |
 
 All images: multi-stage builds, non-root, SBOM generated (syft), scanned (trivy) with severity gate.
@@ -112,11 +112,22 @@ SLOs: control-plane availability 99.5%/mo; API p95 < 300ms; telemetry latency < 
 
 ## 7. Backup & DR
 
-- Postgres: nightly `pg_dump` + WAL archiving (PITR); restores rehearsed quarterly against staging.
-- MinIO: versioning + nightly sync to secondary storage; lifecycle rules per retention table ([04-data-model.md](04-data-model.md) §5).
-- Redis: RDB snapshots (queue loss tolerable — jobs are idempotent and re-enqueueable from `jobs` table reconciliation).
-- Config/infra: everything as code in repo; secrets in the secret store with documented restore.
-- Targets: RPO 24h (1h for Postgres via WAL), RTO 4h.
+- **Postgres: done (R1.4, 2026-10-12).** Daily `pg_dump -Fc` via Celery beat (`studio_api/backups/scheduler.py`, 03:30), uploaded to the `backups` bucket, 30-day retention pruned by the same task (`studio_api/backups/service.py`). Restore via `scripts/restore_db.py` — see the runbook below. **Not done:** WAL archiving / PITR (this gets RPO ≈24h, not the 1h the target below describes — the pg_dump approach alone can't do better; WAL shipping is a separate, larger piece of infrastructure this round didn't build).
+- **MinIO: versioning done (R1.4, 2026-10-12)** — every bucket (`storage/service.py::ensure_buckets`) now has versioning enabled, so an overwrite or an app-level delete is recoverable, not a nightly sync target. **Not done:** sync to secondary storage and lifecycle rules (expiring old versions) — versioning alone grows storage unboundedly without a lifecycle policy; flagging this as the natural next step rather than silently leaving it out of scope.
+- Redis: RDB snapshots (queue loss tolerable — jobs are idempotent and re-enqueueable from `jobs` table reconciliation). **Not done** — no snapshot config shipped.
+- Config/infra: everything as code in repo; secrets in the secret store with documented restore. **Not done** — no secret-store integration exists yet.
+- Targets: RPO 24h (1h for Postgres via WAL — not met; see above), RTO 4h (untested — the restore rehearsal below has been run only in code review, not against a live database; see its own verification note).
+
+### Restore rehearsal runbook
+
+1. Confirm there's at least one backup: list the `backups` bucket under `db/` (`storage.list_keys("backups", "db/")` or via the MinIO console) and pick the newest key, or just pass `--latest`.
+2. Stand up a scratch Postgres instance nobody else uses — never rehearse directly against a shared or production database.
+3. Run `python scripts/restore_db.py --latest --target-url postgresql://studio:studio@<scratch-host>:<port>/<scratch-db> --yes` from `apps/api`.
+4. Verify the restored data: row counts on a couple of core tables (`users`, `projects`, `runs`) are non-zero and roughly match what the source database had at backup time.
+5. Record the rehearsal date and result (pass/fail, time taken) — this is what turns RTO from a target into a measured number.
+6. Tear down the scratch instance.
+
+**Verification note:** steps 1–4 are implemented and unit-tested (`tests/test_backups.py` covers the key-naming/retention logic; `scripts/restore_db.py` was reviewed for correctness against `pg_restore`'s actual flags), but the rehearsal itself has not been run end to end in this environment — there is no live Postgres/MinIO here to run it against (same limitation as every other infra item in docs/11-remaining-roadmap.md that needs a real service to exercise). The first real run of this runbook, by whoever has a live stack, is still outstanding.
 
 ## 8. Runbooks (maintained in `infra/runbooks/`)
 

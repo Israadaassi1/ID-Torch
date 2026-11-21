@@ -26,6 +26,9 @@ from studio_api.models import AiUsage
 from studio_api.settings import get_settings
 
 DEFAULT_MODEL = "claude-opus-4-8"
+# Micro-tasks (conversation titles, alert copy, classification of user
+# intent) — no thinking, low max_tokens (docs/06-ai-agent-spec.md §2).
+CHEAP_MODEL = "claude-haiku-4-5"
 
 _clients: "WeakKeyDictionary[AbstractEventLoop, AsyncAnthropic]" = WeakKeyDictionary()
 
@@ -61,13 +64,19 @@ async def generate_structured[SchemaT: BaseModel](
     user_content: str,
     max_tokens: int = 8192,
     model: str = DEFAULT_MODEL,
+    thinking: bool = True,
 ) -> tuple[SchemaT, LlmUsage]:
-    """One-shot schema-validated generation (reports, diagnoses, narratives)."""
+    """One-shot schema-validated generation (reports, diagnoses, narratives).
+
+    `thinking=False` is for the cheap-tier model (CHEAP_MODEL): micro-tasks
+    don't need adaptive thinking, and the fast model isn't spec'd to accept
+    the key at all (docs/06-ai-agent-spec.md §2).
+    """
     client = get_client()
+    extra: dict[str, Any] = {"thinking": {"type": "adaptive"}} if thinking else {}
     response = await client.messages.parse(
         model=model,
         max_tokens=max_tokens,
-        thinking={"type": "adaptive"},
         system=[
             {
                 "type": "text",
@@ -78,6 +87,7 @@ async def generate_structured[SchemaT: BaseModel](
         ],
         messages=[{"role": "user", "content": user_content}],
         output_format=schema,
+        **extra,
     )
     # A safety refusal (HTTP 200, stop_reason "refusal") must not be reported as
     # a transient overload — clients should not retry it. Check before content.

@@ -80,6 +80,14 @@ class Deployment(TimestampMixin, Base):
     # means no deployment-specific cap (platform defaults still apply).
     rate_limit_per_minute: Mapped[int | None] = mapped_column(Integer)
 
+    @property
+    def sampling_rate(self) -> float:
+        """R6.4: what fraction of this endpoint's (non-error) predictions
+        get logged — stored in `config` rather than its own column, since
+        it's the first thing that column (declared but never read or
+        written until now) is actually used for."""
+        return float((self.config or {}).get("sampling_rate", 1.0))
+
 
 class DeploymentBuild(TimestampMixin, Base):
     __tablename__ = "deployment_builds"

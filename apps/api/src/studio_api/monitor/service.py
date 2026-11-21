@@ -1,5 +1,6 @@
 """Prediction logging + endpoint metric rollups (FR-14.1/14.2)."""
 
+import random
 import statistics
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -10,8 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.models import EndpointMetricRollup, PredictionLog
 
-# Sample every prediction at v1 scale; a sampling_rate config slots in here.
-SAMPLE_RATE = 1.0
+# Feature statistics are injected on demand, not every turn, but a
+# flattened-image input can still be thousands of "features" — cap so the
+# response stays bounded and useful (this is really meant for the low-
+# dimensional tabular case; a wide input just gets its first N truncated).
+MAX_FEATURES = 50
 
 
 async def log_prediction(
@@ -21,7 +25,15 @@ async def log_prediction(
     prediction: dict[str, Any],
     latency_ms: float,
     is_error: bool,
+    sampling_rate: float = 1.0,
 ) -> None:
+    """R6.4, FR-14.2: `sampling_rate` trades monitoring precision for
+    storage/query cost on a noisy endpoint. An error is always logged
+    regardless of sampling — errors are rare and valuable, and a sampled-
+    out error would silently hide a real problem; only routine successful
+    traffic gets thinned."""
+    if not is_error and sampling_rate < 1.0 and random.random() >= sampling_rate:
+        return
     session.add(
         PredictionLog(
             deployment_id=deployment_id,
@@ -34,6 +46,58 @@ async def log_prediction(
     await session.commit()
 
 
+def _flatten_samples(inputs: Any) -> list[list[float]]:
+    """A PredictionLog's `inputs` is either one flat feature vector or a
+    batch of them (same shape endpoint_predict itself accepts) — normalize
+    to a list of per-sample feature vectors either way."""
+    if isinstance(inputs, list) and inputs and isinstance(inputs[0], list):
+        return [[float(v) for v in row] for row in inputs]
+    if isinstance(inputs, list):
+        return [[float(v) for v in inputs]]
+    return []
+
+
+async def feature_statistics(
+    session: AsyncSession, deployment_id: uuid.UUID, window_minutes: int = 60
+) -> list[dict[str, Any]]:
+    """Per-feature-index mean/min/max/std over real recent traffic (R6.4,
+    FR-14.2) — what the endpoint is actually being asked to predict on
+    right now, distinct from drift's "vs. the training baseline" question.
+    Error requests are excluded (often malformed, not representative)."""
+    window_start = datetime.now(UTC) - timedelta(minutes=window_minutes)
+    rows = (
+        await session.scalars(
+            select(PredictionLog.inputs).where(
+                PredictionLog.deployment_id == deployment_id,
+                PredictionLog.created_at >= window_start,
+                PredictionLog.is_error.is_(False),
+            )
+        )
+    ).all()
+
+    samples: list[list[float]] = []
+    for inputs in rows:
+        samples.extend(_flatten_samples(inputs))
+    if not samples:
+        return []
+
+    num_features = min(min(len(s) for s in samples), MAX_FEATURES)
+    stats: list[dict[str, Any]] = []
+    for i in range(num_features):
+        values = [s[i] for s in samples if len(s) > i]
+        stats.append(
+            {
+                "feature_index": i,
+                "count": len(values),
+                "mean": round(statistics.fmean(values), 4),
+                "min": round(min(values), 4),
+                "max": round(max(values), 4),
+                "std": round(statistics.pstdev(values), 4) if len(values) > 1 else 0.0,
+            }
+        )
+    return stats
+
+
 def _percentile(values: list[float], q: float) -> float:
     if not values:
         return 0.0
@@ -43,15 +107,25 @@ def _percentile(values: list[float], q: float) -> float:
 
 
 async def rollup_metrics(
-    session: AsyncSession, deployment_id: uuid.UUID, window_minutes: int = 60
+    session: AsyncSession,
+    deployment_id: uuid.UUID,
+    window_minutes: int = 60,
+    window_end: datetime | None = None,
 ) -> EndpointMetricRollup:
-    """Aggregate recent prediction logs into a serving-metrics rollup."""
-    window_start = datetime.now(UTC) - timedelta(minutes=window_minutes)
+    """Aggregate prediction logs in [end - window_minutes, end) into a
+    serving-metrics rollup. `window_end` defaults to now (the original,
+    unbounded-at-the-top behavior); a caller passing an earlier `window_end`
+    gets a bounded historical window — e.g. R6.3's anomaly rule compares
+    the current hour against a 24h baseline ending where the current hour
+    begins, so the two windows never overlap."""
+    end = window_end or datetime.now(UTC)
+    window_start = end - timedelta(minutes=window_minutes)
     rows = (
         await session.execute(
             select(PredictionLog.latency_ms, PredictionLog.is_error).where(
                 PredictionLog.deployment_id == deployment_id,
                 PredictionLog.created_at >= window_start,
+                PredictionLog.created_at < end,
             )
         )
     ).all()
@@ -91,6 +165,9 @@ async def live_metrics(
     )
     return {
         "requests_window": rollup.requests,
+        # R6.4: a rate, not just a raw count — comparable across windows of
+        # different lengths, which the console's own live window may use.
+        "requests_per_minute": round(rollup.requests / window_minutes, 2),
         "errors_window": rollup.errors,
         "p50_ms": round(rollup.p50_ms, 2),
         "p95_ms": round(rollup.p95_ms, 2),

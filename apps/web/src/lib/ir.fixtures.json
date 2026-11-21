@@ -505,6 +505,104 @@
     "total_params": 1282
    }
   },
+  "conv1d": {
+   "ir": {
+    "name": "C1",
+    "input_shape": [3, 10],
+    "nodes": [
+     {
+      "id": "conv1",
+      "type": "Conv1d",
+      "params": {"in_channels": 3, "out_channels": 4, "kernel_size": 3},
+      "inputs": []
+     },
+     {
+      "id": "flatten",
+      "type": "Flatten",
+      "params": {},
+      "inputs": ["conv1"]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {"in_features": 32, "out_features": 2},
+      "inputs": ["flatten"]
+     }
+    ],
+    "output": "head"
+   },
+   "report": {
+    "input_shape": [3, 10],
+    "nodes": [
+     {"id": "conv1", "type": "Conv1d", "output_shape": [4, 8], "param_count": 40},
+     {"id": "flatten", "type": "Flatten", "output_shape": [32], "param_count": 0},
+     {"id": "head", "type": "Linear", "output_shape": [2], "param_count": 66}
+    ],
+    "output_shape": [2],
+    "total_params": 106
+   }
+  },
+  "new_layers": {
+   "ir": {
+    "name": "NewLayers",
+    "input_shape": [4, 8, 8],
+    "nodes": [
+     {
+      "id": "deconv",
+      "type": "ConvTranspose2d",
+      "params": {
+       "in_channels": 4, "out_channels": 3, "kernel_size": 3,
+       "stride": 2, "padding": 1, "output_padding": 1
+      },
+      "inputs": []
+     },
+     {
+      "id": "gn",
+      "type": "GroupNorm",
+      "params": {"num_groups": 1, "num_channels": 3},
+      "inputs": ["deconv"]
+     },
+     {
+      "id": "up",
+      "type": "Upsample",
+      "params": {"scale_factor": 2},
+      "inputs": ["gn"]
+     },
+     {
+      "id": "id1",
+      "type": "Identity",
+      "params": {},
+      "inputs": ["up"]
+     },
+     {
+      "id": "flatten",
+      "type": "Flatten",
+      "params": {},
+      "inputs": ["id1"]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {"in_features": 3072, "out_features": 5},
+      "inputs": ["flatten"]
+     }
+    ],
+    "output": "head"
+   },
+   "report": {
+    "input_shape": [4, 8, 8],
+    "nodes": [
+     {"id": "deconv", "type": "ConvTranspose2d", "output_shape": [3, 16, 16], "param_count": 111},
+     {"id": "gn", "type": "GroupNorm", "output_shape": [3, 16, 16], "param_count": 6},
+     {"id": "up", "type": "Upsample", "output_shape": [3, 32, 32], "param_count": 0},
+     {"id": "id1", "type": "Identity", "output_shape": [3, 32, 32], "param_count": 0},
+     {"id": "flatten", "type": "Flatten", "output_shape": [3072], "param_count": 0},
+     {"id": "head", "type": "Linear", "output_shape": [5], "param_count": 15365}
+    ],
+    "output_shape": [5],
+    "total_params": 15482
+   }
+  },
   "avgpool": {
    "ir": {
     "name": "P",
@@ -729,6 +827,22 @@
     "output": "a"
    },
    "message": "a: embed_dim=30 must be divisible by num_heads=4."
+  },
+  "group_norm_indivisible": {
+   "ir": {
+    "name": "E",
+    "input_shape": [8, 4, 4],
+    "nodes": [
+     {
+      "id": "gn",
+      "type": "GroupNorm",
+      "params": {"num_groups": 3, "num_channels": 8},
+      "inputs": []
+     }
+    ],
+    "output": "gn"
+   },
+   "message": "gn: GroupNorm num_channels=8 must be divisible by num_groups=3."
   },
   "second_layer_fails": {
    "ir": {
