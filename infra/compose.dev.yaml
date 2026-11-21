@@ -57,8 +57,9 @@ services:
     entrypoint: >
       /bin/sh -c "
       mc alias set local http://minio:9000 studio studio-secret &&
-      for b in datasets code runs viz exports bundles predlogs docs; do
+      for b in datasets code runs viz exports bundles predlogs docs backups; do
         mc mb --ignore-existing local/$$b;
+        mc version enable local/$$b;
       done &&
       echo 'buckets ready'
       "
@@ -122,6 +123,34 @@ services:
       - training,analysis,build
       - --concurrency
       - "2"
+      - --loglevel
+      - info
+    volumes:
+      - ../apps/api/src:/app/apps/api/src
+      - ../packages/ir/src:/app/packages/ir/src
+    depends_on:
+      api:
+        condition: service_started
+      redis:
+        condition: service_healthy
+
+  # Same image again: the beat process that actually fires every scheduled
+  # task in celery_app.py's beat_schedule (drift checks, the job reaper,
+  # project purge, daily DB backups). Without this process running
+  # somewhere, every one of those features is dead code — nothing else in
+  # this stack ever calls them.
+  beat:
+    build:
+      context: ..
+      dockerfile: apps/api/Dockerfile
+      target: runtime
+    image: studio-api:dev
+    environment: *api-env
+    command:
+      - celery
+      - -A
+      - studio_api.jobs.celery_app
+      - beat
       - --loglevel
       - info
     volumes:

@@ -7,6 +7,12 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api import quotas
+from studio_api.datasets.splits import (
+    STRATEGIES,
+    STRATEGY_HASH,
+    STRATEGY_STRATIFIED,
+)
 from studio_api.errors import ApiError
 from studio_api.events.service import emit
 from studio_api.jobs.service import enqueue_job
@@ -52,6 +58,14 @@ def _safe_filename(filename: str) -> str:
     return name
 
 
+#: (R4.1, FR-3.2) a public URL or a torchvision built-in kick off their
+#: first version's fetch immediately — there is no separate "upload
+#: session" step for them the way there is for `upload`. Hugging Face
+#: dataset ids are deliberately not supported; see datasets/fetch.py's
+#: module docstring for why.
+AUTO_FETCH_SOURCES = (DatasetSource.url, DatasetSource.torchvision)
+
+
 async def create_dataset(
     session: AsyncSession,
     project_id: uuid.UUID,
@@ -60,9 +74,15 @@ async def create_dataset(
     source: DatasetSource,
     source_ref: str | None,
 ) -> Dataset:
-    if source != DatasetSource.upload:
-        # URL / HF / torchvision sources arrive in a later work package (FR-3.2).
-        raise ApiError("validation.failed", "Only 'upload' datasets are supported yet.", 422)
+    if source == DatasetSource.huggingface:
+        raise ApiError(
+            "validation.failed",
+            "Hugging Face dataset ids aren't supported — use the direct file URL "
+            "(https://huggingface.co/datasets/<id>/resolve/main/<path>) with the 'url' source.",
+            422,
+        )
+    if source in AUTO_FETCH_SOURCES and not (source_ref or "").strip():
+        raise ApiError("validation.failed", f"{source.value} datasets need a source_ref.", 422)
     dataset = Dataset(
         project_id=project_id, name=name.strip(), source=source, source_ref=source_ref
     )
@@ -77,7 +97,38 @@ async def create_dataset(
         actor_type=ActorType.user,
         actor_id=actor_id,
     )
+    if source in AUTO_FETCH_SOURCES:
+        assert source_ref is not None
+        await _start_fetch(session, dataset, source, source_ref)
     return dataset
+
+
+async def _start_fetch(
+    session: AsyncSession, dataset: Dataset, source: DatasetSource, source_ref: str
+) -> DatasetVersion:
+    """Creates version 1 in-flight and enqueues the job that actually
+    fetches it (datasets/fetch.py) — mirrors `complete_upload`'s own
+    version lifecycle, just with the bytes arriving from a job instead of
+    a browser multipart upload."""
+    version = DatasetVersion(
+        dataset_id=dataset.id,
+        version=1,
+        storage_prefix=f"{dataset.project_id}/{dataset.id}/v1",
+        status=VersionStatus.uploading,
+    )
+    session.add(version)
+    await session.commit()
+    await session.refresh(version)
+    job_kind = {
+        DatasetSource.url: "analysis.dataset_fetch_url",
+        DatasetSource.torchvision: "analysis.dataset_fetch_torchvision",
+    }[source]
+    await enqueue_job(
+        session, job_kind,
+        {"dataset_version_id": str(version.id), "source_ref": source_ref},
+        project_id=dataset.project_id,
+    )
+    return version
 
 
 async def list_datasets(session: AsyncSession, project_id: uuid.UUID) -> list[Dataset]:
@@ -141,11 +192,80 @@ async def start_upload_session(
     return upload, part_urls
 
 
+async def resume_upload_session(
+    upload: UploadSession,
+) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """Re-presigns URLs for whatever parts S3 doesn't have yet, so a client
+    that lost its in-memory progress (page reload, crash, a long pause past
+    the original URLs' TTL) can continue an interrupted upload instead of
+    restarting it from byte zero (FR-3.1). Returns (uploaded, remaining),
+    where `remaining` pairs each missing part number with a fresh URL."""
+    if upload.status != UploadStatus.pending:
+        raise ApiError(
+            "resource.conflict", f"Upload session already {upload.status.value}.", 409
+        )
+    if upload.expires_at <= _now():
+        raise ApiError("auth.token_expired", "Upload session has expired.", 401)
+
+    uploaded = sorted(
+        await storage.list_uploaded_parts(
+            "datasets", upload.object_key, upload.multipart_upload_id
+        )
+    )
+    uploaded_numbers = {n for n, _ in uploaded}
+    part_count = max(1, math.ceil(upload.total_bytes / upload.part_size))
+    remaining_numbers = [n for n in range(1, part_count + 1) if n not in uploaded_numbers]
+    remaining = [
+        (
+            n,
+            storage.presign_upload_part(
+                "datasets", upload.object_key, upload.multipart_upload_id, n
+            ),
+        )
+        for n in remaining_numbers
+    ]
+    return uploaded, remaining
+
+
 async def _next_version_number(session: AsyncSession, dataset_id: uuid.UUID) -> int:
     current = await session.scalar(
         select(func.max(DatasetVersion.version)).where(DatasetVersion.dataset_id == dataset_id)
     )
     return (current or 0) + 1
+
+
+async def _stratification_label(session: AsyncSession, version: DatasetVersion) -> str:
+    """The column a stratified split balances on, or a 422 explaining why
+    this version cannot be stratified.
+
+    Checked here, against statistics already computed at ingest, so the
+    request path still reads no dataset file. The gate is "do we know this
+    version's classes", which is also exactly the right question: a
+    continuous target has no classes to balance (every value would be its
+    own class of size one, so every row would land in the same split and the
+    user would get a silently *unstratified* split instead of an error).
+    """
+    analysis = await session.scalar(
+        select(DatasetAnalysis).where(DatasetAnalysis.dataset_version_id == version.id)
+    )
+    summary = (analysis.summary if analysis is not None else None) or {}
+    schema_info = version.schema_info or {}
+
+    # Tabular: the profiler records class_counts only when the label column
+    # has at most 100 distinct values, which is the cardinality gate too.
+    if summary.get("class_counts") and summary.get("label_column"):
+        return str(summary["label_column"])
+    # Image: folder-per-class, so the class list lives in schema_info.
+    if schema_info.get("class_counts"):
+        return "class"
+
+    raise ApiError(
+        "validation.failed",
+        "This version cannot be stratified: no class statistics were recorded for it. "
+        "Stratified splits need a label column with a known, bounded set of classes — "
+        "a continuous target has none to balance. Use the hash_by_index strategy instead.",
+        422,
+    )
 
 
 async def create_splits(
@@ -155,6 +275,7 @@ async def create_splits(
     actor_id: uuid.UUID,
     fractions: dict[str, float],
     seed: int,
+    strategy: str = STRATEGY_HASH,
 ) -> DatasetVersion:
     """Versions are immutable — a split spec creates a new version over the
     same stored data (FR-3.6, FR-3.7)."""
@@ -167,6 +288,11 @@ async def create_splits(
             f"Split fractions must sum to 1.0 (got {total:.4f}).",
             422,
         )
+    if strategy not in STRATEGIES:
+        raise ApiError("validation.failed", f"Unknown split strategy {strategy!r}.", 422)
+    label_column = None
+    if strategy == STRATEGY_STRATIFIED:
+        label_column = await _stratification_label(session, version)
 
     new_version = DatasetVersion(
         dataset_id=version.dataset_id,
@@ -175,7 +301,16 @@ async def create_splits(
         size_bytes=version.size_bytes,
         num_samples=version.num_samples,
         schema_info=version.schema_info,
-        splits={"seed": seed, "fractions": fractions, "strategy": "hash_by_index"},
+        splits={
+            "seed": seed,
+            "fractions": fractions,
+            "strategy": strategy,
+            # Recorded even though the trainer reads its own labels: it is
+            # what tells a reader *which* column a stratified split was
+            # balanced on, and the splits metadata is the only durable
+            # record of that choice.
+            "label_column": label_column,
+        },
         status=VersionStatus.ready,
     )
     session.add(new_version)
@@ -211,6 +346,17 @@ async def create_splits(
         actor_type=ActorType.user,
         actor_id=actor_id,
     )
+
+    # Cross-split leakage (R4.4, FR-3.4): queued rather than computed here,
+    # because answering it means reading the dataset file — see
+    # datasets/leakage.py. The version is returned ready either way; the
+    # finding lands on its analysis when the job completes.
+    await enqueue_job(
+        session,
+        "analysis.split_leakage",
+        {"dataset_version_id": str(new_version.id)},
+        project_id=project_id,
+    )
     return new_version
 
 
@@ -234,6 +380,15 @@ async def complete_upload(
     stat = await storage.stat_object("datasets", upload.object_key)
     if stat is None:
         raise ApiError("sandbox.failed", "Upload completed but the object is missing.", 502)
+
+    try:
+        await quotas.check_storage_quota(session, project_id, additional_bytes=stat.size_bytes)
+    except ApiError:
+        # The bytes are already in the bucket (multipart completion can't be
+        # gated before the fact) — don't leave a quota-rejected upload
+        # occupying the storage it was just refused for.
+        await storage.delete_object("datasets", upload.object_key)
+        raise
 
     version = DatasetVersion(
         dataset_id=upload.dataset_id,

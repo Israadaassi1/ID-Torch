@@ -1,5 +1,6 @@
 import asyncio
 import os
+import warnings
 from pathlib import Path
 
 # Must be set before any studio_api import caches Settings.
@@ -50,6 +51,17 @@ async def _test_cancels_handler(ctx: JobContext) -> None:
     raise JobCancelled()
 
 
+# Opt-in escape hatch for running the pure (non-DB) tests without Postgres.
+# This fixture is session-scoped AND autouse, so an unreachable database used
+# to error *every* test in the suite, including the hundreds that never touch
+# it — which meant no one could run a single unit test without standing up
+# Docker first. With this set, a missing database is a warning instead, and
+# the DB-backed tests fail on their own first query rather than at setup.
+# Deliberately opt-in: CI does not set it, so a database outage there still
+# fails immediately and unmistakably, exactly as before.
+ALLOW_NO_DB = os.environ.get("STUDIO_TEST_ALLOW_NO_DB", "").lower() in ("1", "true", "yes")
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _database() -> None:
     """Recreate the test database and apply migrations (validates them too)."""
@@ -62,7 +74,17 @@ def _database() -> None:
         finally:
             await conn.close()
 
-    asyncio.run(recreate())
+    try:
+        asyncio.run(recreate())
+    except OSError as exc:
+        if not ALLOW_NO_DB:
+            raise
+        warnings.warn(
+            f"Test database at {PG_HOST}:{PG_PORT} is unreachable ({exc}); "
+            "STUDIO_TEST_ALLOW_NO_DB is set, so only the pure tests will pass.",
+            stacklevel=1,
+        )
+        return
 
     cfg = Config(str(API_DIR / "alembic.ini"))
     cfg.set_main_option("script_location", str(API_DIR / "migrations"))

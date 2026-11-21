@@ -3,7 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { RunProgressCard } from "@/components/run-progress";
-import type { BestEpoch, RunProgress } from "@/lib/training-progress";
+import type { BestEpoch, RunProgress, SysGauges } from "@/lib/training-progress";
 
 afterEach(cleanup);
 
@@ -56,5 +56,30 @@ describe("RunProgressCard", () => {
     const empty: RunProgress = { done: 0, total: null, fraction: null, elapsedSeconds: null, etaSeconds: null };
     const { container } = render(<RunProgressCard status="queued" progress={empty} best={null} />);
     expect(container.firstChild).toBeNull();
+  });
+
+  it("shows system gauges once they have data (R2.1)", () => {
+    const sys: SysGauges = { lr: 0.0008, gradNorm: 1.2345, throughput: 256.7, gpuMemoryMb: null };
+    render(<RunProgressCard status="running" progress={running} best={null} sys={sys} />);
+    expect(screen.getByText("LR")).toBeTruthy();
+    expect(screen.getByText("8.00e-4")).toBeTruthy();
+    expect(screen.getByText("Grad norm")).toBeTruthy();
+    expect(screen.getByText("1.2345")).toBeTruthy();
+    expect(screen.getByText("Throughput")).toBeTruthy();
+    expect(screen.getByText("256.7/s")).toBeTruthy();
+    expect(screen.queryByText("GPU mem")).toBeNull();
+  });
+
+  it("shows GPU memory only when present (CPU-only runs never emit it)", () => {
+    const sys: SysGauges = { lr: null, gradNorm: null, throughput: null, gpuMemoryMb: 512 };
+    render(<RunProgressCard status="running" progress={running} best={null} sys={sys} />);
+    expect(screen.getByText("GPU mem")).toBeTruthy();
+    expect(screen.getByText("512 MB")).toBeTruthy();
+  });
+
+  it("renders no gauge row when no system telemetry has arrived yet", () => {
+    const sys: SysGauges = { lr: null, gradNorm: null, throughput: null, gpuMemoryMb: null };
+    render(<RunProgressCard status="running" progress={running} best={null} sys={sys} />);
+    expect(screen.queryByText("LR")).toBeNull();
   });
 });

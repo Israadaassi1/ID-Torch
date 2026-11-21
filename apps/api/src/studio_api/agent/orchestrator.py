@@ -21,6 +21,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api import quotas
 from studio_api.agent import llm_client
 from studio_api.agent.compaction import maybe_compact
 from studio_api.agent.context import build_context_block
@@ -104,6 +105,7 @@ async def _loop(
         async def on_text(delta: str, _mid: uuid.UUID = message_id) -> None:
             await publish(channel, "message.delta", {"message_id": str(_mid), "text": delta})
 
+        await quotas.check_ai_quota(session, project_id)
         turn = await llm_client.stream_agent_turn(
             system_prompt, anthropic_tool_defs(), request_messages, on_text=on_text
         )

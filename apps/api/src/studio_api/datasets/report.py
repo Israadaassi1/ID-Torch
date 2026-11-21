@@ -12,6 +12,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from studio_api import quotas
 from studio_api.agent import llm_client
 from studio_api.datasets.ingest import _emit_status, _sessions
 from studio_api.jobs.runtime import JobContext, job_handler
@@ -96,6 +97,7 @@ async def generate_dataset_report(ctx: JobContext) -> None:
                 raise ValueError("dataset version or analysis missing for report")
             dataset = await session.get(Dataset, version.dataset_id)
             assert dataset is not None
+            await quotas.check_ai_quota(session, ctx.project_id)
 
         await ctx.report_progress(0.2)
         report, usage = await llm_client.generate_structured(

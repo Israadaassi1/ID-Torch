@@ -36,6 +36,31 @@ class Settings(BaseSettings):
     # Jobs
     celery_eager: bool = False  # tests: run tasks inline without a broker
 
+    # Sandbox isolation (R1.1, docs/02-architecture.md §4, docs/08-security.md
+    # §3). "subprocess" is today's dev-mode seam: a plain child process, no
+    # network isolation or resource caps. "container" runs the same code
+    # inside the pinned runtime image with --network none and CPU/RAM caps —
+    # needs a container runtime (gVisor-backed in production), so it is not
+    # the default; existing deployments are unaffected until explicitly set.
+    sandbox_mode: str = "subprocess"  # "subprocess" | "container"
+    sandbox_image: str = "studio-runtime:pytorch2.x-cudaY"
+    sandbox_memory_limit: str = "2g"
+    sandbox_cpu_limit: str = "2"
+    # "" = plain Docker namespace isolation. "runsc" = gVisor, which
+    # infra/ansible/roles/docker already provisions as a named Docker
+    # runtime on hosts that ran that role — genuine kernel-level isolation,
+    # not just namespaces. Left empty by default since a host that hasn't
+    # run that role (a laptop with plain Docker Desktop, for instance)
+    # doesn't have the `runsc` runtime registered at all.
+    sandbox_container_runtime: str = ""
+    # Wall-clock cap for one explainability job's subprocess (R1.1). Generous
+    # because SHAP's permutation explainer and t-SNE are genuinely slow on
+    # real data, but finite: in-process compute could previously hang the
+    # worker forever. Kept below jobs/service.py::reap_stale_jobs' 30-minute
+    # staleness window so a stuck explanation fails as itself, with the
+    # model's own stderr, rather than later and anonymously as a reaped job.
+    explain_timeout_seconds: int = 900
+
     # Rate limiting (docs/05-api-spec.md §1)
     rate_limit_enabled: bool = True
     rate_limit_api_per_minute: int = 100
@@ -66,6 +91,15 @@ class Settings(BaseSettings):
     # The API's own public origin, for the redirect_uri GitHub calls back —
     # distinct from web_base_url, which is where the *browser* ends up after.
     api_base_url: str = "http://localhost:8000"
+
+    # Observability (R8.2, docs/10-devops-deployment.md §6). Prometheus metrics
+    # are always on; these two are the off-host sinks, and both empty means
+    # "not configured" — same degrade-mode philosophy as the integrations
+    # above. Sentry takes a DSN; the OTel value is the full OTLP/HTTP traces
+    # endpoint (e.g. http://otel-collector:4318/v1/traces), and leaving it
+    # empty installs no tracer provider at all rather than a no-op one.
+    sentry_dsn: str = ""
+    otel_exporter_endpoint: str = ""
 
     @field_validator("jwt_secret")
     @classmethod

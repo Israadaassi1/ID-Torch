@@ -30,6 +30,18 @@ export const LAYERS: LayerDef[] = [
   { type: "Dropout", group: "Linear", params: [opt("p", "float")] },
   { type: "Embedding", group: "Linear", params: [req("num_embeddings", "int"), req("embedding_dim", "int")] },
   {
+    type: "Conv1d",
+    group: "Convolution",
+    params: [
+      req("in_channels", "int"),
+      req("out_channels", "int"),
+      req("kernel_size", "int"),
+      opt("stride", "int"),
+      opt("padding", "int"),
+      opt("bias", "bool"),
+    ],
+  },
+  {
     type: "Conv2d",
     group: "Convolution",
     params: [
@@ -41,10 +53,25 @@ export const LAYERS: LayerDef[] = [
       opt("bias", "bool"),
     ],
   },
+  {
+    type: "ConvTranspose2d",
+    group: "Convolution",
+    params: [
+      req("in_channels", "int"),
+      req("out_channels", "int"),
+      req("kernel_size", "size"),
+      opt("stride", "size"),
+      opt("padding", "size"),
+      opt("output_padding", "size"),
+      opt("bias", "bool"),
+    ],
+  },
   { type: "BatchNorm2d", group: "Normalization", params: [req("num_features", "int")] },
   { type: "BatchNorm1d", group: "Normalization", params: [req("num_features", "int")] },
   { type: "LayerNorm", group: "Normalization", params: [req("normalized_shape", "int")] },
+  { type: "GroupNorm", group: "Normalization", params: [req("num_groups", "int"), req("num_channels", "int"), opt("affine", "bool")] },
   { type: "ReLU", group: "Activation", params: [] },
+  { type: "Identity", group: "Activation", params: [] },
   { type: "LeakyReLU", group: "Activation", params: [opt("negative_slope", "float")] },
   { type: "GELU", group: "Activation", params: [] },
   { type: "SiLU", group: "Activation", params: [] },
@@ -54,6 +81,10 @@ export const LAYERS: LayerDef[] = [
   { type: "MaxPool2d", group: "Pooling", params: [req("kernel_size", "size"), opt("stride", "size"), opt("padding", "size")] },
   { type: "AvgPool2d", group: "Pooling", params: [req("kernel_size", "size"), opt("stride", "size"), opt("padding", "size")] },
   { type: "AdaptiveAvgPool2d", group: "Pooling", params: [req("output_size", "size")] },
+  // `mode` (e.g. "nearest"/"bilinear") is a string enum the editor has no
+  // ParamKind for yet, so it's left out of the editable params here; it
+  // stays a valid optional param server-side and simply defaults there.
+  { type: "Upsample", group: "Pooling", params: [req("scale_factor", "size")] },
   {
     type: "LSTM",
     group: "Sequence",
@@ -119,6 +150,16 @@ function convOut(size: number, kernel: number, stride: number, padding: number):
   return out;
 }
 
+function convTransposeOut(size: number, kernel: number, stride: number, padding: number, outputPadding: number): number {
+  const out = (size - 1) * stride - 2 * padding + kernel + outputPadding;
+  if (out <= 0) {
+    throw new ShapeError(
+      `Spatial size ${size} collapses to ${out} with kernel=${kernel}, stride=${stride}, padding=${padding}, output_padding=${outputPadding}.`,
+    );
+  }
+  return out;
+}
+
 const num = (v: ParamValue | undefined, fallback: number): number =>
   typeof v === "number" ? v : fallback;
 
@@ -141,6 +182,21 @@ function inferNode(node: IrNode, shape: number[]): { shape: number[]; params: nu
       const outF = num(p.out_features, 0);
       return { shape: [outF], params: inF * outF + (flag("bias", true) ? outF : 0) };
     }
+    case "Conv1d": {
+      if (shape.length !== 2) throw new ShapeError(`${id}: Conv1d expects (C, L), got ${fmt(shape)}.`);
+      const [c, length] = shape;
+      if (c !== p.in_channels) {
+        throw new ShapeError(`${id}: Conv1d in_channels=${p.in_channels} but the incoming tensor has ${c} channels.`);
+      }
+      const kernel = num(p.kernel_size, 0);
+      const stride = num(p.stride, 1);
+      const padding = num(p.padding, 0);
+      const outC = num(p.out_channels, 0);
+      return {
+        shape: [outC, convOut(length, kernel, stride, padding)],
+        params: outC * (c * kernel) + (flag("bias", true) ? outC : 0),
+      };
+    }
     case "Conv2d": {
       if (shape.length !== 3) throw new ShapeError(`${id}: Conv2d expects (C, H, W), got ${fmt(shape)}.`);
       const [c, h, w] = shape;
@@ -156,6 +212,22 @@ function inferNode(node: IrNode, shape: number[]): { shape: number[]; params: nu
         params: outC * (c * kh * kw) + (flag("bias", true) ? outC : 0),
       };
     }
+    case "ConvTranspose2d": {
+      if (shape.length !== 3) throw new ShapeError(`${id}: ConvTranspose2d expects (C, H, W), got ${fmt(shape)}.`);
+      const [c, h, w] = shape;
+      if (c !== p.in_channels) {
+        throw new ShapeError(`${id}: ConvTranspose2d in_channels=${p.in_channels} but the incoming tensor has ${c} channels.`);
+      }
+      const [kh, kw] = pair(p.kernel_size);
+      const [sh, sw] = pair(p.stride ?? 1);
+      const [ph, pw] = pair(p.padding ?? 0);
+      const [oph, opw] = pair(p.output_padding ?? 0);
+      const outC = num(p.out_channels, 0);
+      return {
+        shape: [outC, convTransposeOut(h, kh, sh, ph, oph), convTransposeOut(w, kw, sw, pw, opw)],
+        params: c * outC * kh * kw + (flag("bias", true) ? outC : 0),
+      };
+    }
     case "BatchNorm2d":
     case "BatchNorm1d": {
       const rank = t === "BatchNorm2d" ? 3 : 1;
@@ -163,6 +235,19 @@ function inferNode(node: IrNode, shape: number[]): { shape: number[]; params: nu
         throw new ShapeError(`${id}: ${t} num_features=${p.num_features} does not match incoming shape ${fmt(shape)}.`);
       }
       return { shape, params: 2 * num(p.num_features, 0) };
+    }
+    case "GroupNorm": {
+      if (shape.length !== 3 || shape[0] !== p.num_channels) {
+        throw new ShapeError(
+          `${id}: GroupNorm num_channels=${p.num_channels} does not match incoming shape ${fmt(shape)} (expects (C, H, W)).`,
+        );
+      }
+      const numGroups = num(p.num_groups, 1);
+      const numChannels = num(p.num_channels, 0);
+      if (numChannels % numGroups !== 0) {
+        throw new ShapeError(`${id}: GroupNorm num_channels=${numChannels} must be divisible by num_groups=${numGroups}.`);
+      }
+      return { shape, params: flag("affine", true) ? 2 * numChannels : 0 };
     }
     case "LayerNorm": {
       const ns = p.normalized_shape;
@@ -180,6 +265,7 @@ function inferNode(node: IrNode, shape: number[]): { shape: number[]; params: nu
     case "Tanh":
     case "Softmax":
     case "Dropout":
+    case "Identity":
       return { shape, params: 0 };
     case "MaxPool2d":
     case "AvgPool2d": {
@@ -194,6 +280,12 @@ function inferNode(node: IrNode, shape: number[]): { shape: number[]; params: nu
       if (shape.length !== 3) throw new ShapeError(`${id}: AdaptiveAvgPool2d expects (C, H, W).`);
       const [oh, ow] = pair(p.output_size);
       return { shape: [shape[0], oh, ow], params: 0 };
+    }
+    case "Upsample": {
+      if (shape.length !== 3) throw new ShapeError(`${id}: Upsample expects (C, H, W), got ${fmt(shape)}.`);
+      const [c, h, w] = shape;
+      const [sh, sw] = pair(p.scale_factor);
+      return { shape: [c, h * sh, w * sw], params: 0 };
     }
     case "Flatten": {
       if (num(p.start_dim, 1) !== 1) throw new ShapeError(`${id}: only start_dim=1 is supported in v1.`);
@@ -300,13 +392,21 @@ export function defaultParams(type: string, incoming: number[]): Params {
   switch (type) {
     case "Linear":
       return { in_features: incoming.length === 1 ? first : 1, out_features: 64 };
+    case "Conv1d":
+      return { in_channels: incoming.length === 2 ? first : 1, out_channels: 32, kernel_size: 3, padding: 1 };
     case "Conv2d":
       return { in_channels: incoming.length === 3 ? first : 3, out_channels: 32, kernel_size: 3, padding: 1 };
+    case "ConvTranspose2d":
+      return { in_channels: incoming.length === 3 ? first : 3, out_channels: 32, kernel_size: 3, stride: 2, padding: 1 };
     case "BatchNorm2d":
     case "BatchNorm1d":
       return { num_features: first };
     case "LayerNorm":
       return { normalized_shape: last };
+    case "GroupNorm":
+      return { num_groups: 1, num_channels: first };
+    case "Upsample":
+      return { scale_factor: 2 };
     case "LeakyReLU":
       return { negative_slope: 0.01 };
     case "Softmax":

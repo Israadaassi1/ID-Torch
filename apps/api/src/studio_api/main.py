@@ -69,6 +69,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    # Before the app exists: an exception while building it is exactly the kind
+    # of startup failure worth reporting. No-ops when sentry_dsn is unset.
+    observability.configure_sentry(settings)
     app = FastAPI(
         title="PyTorch Studio AI",
         version=__version__,
@@ -91,6 +94,7 @@ def create_app() -> FastAPI:
     ) -> Response:
         request_id = request.headers.get("x-request-id") or new_request_id()
         request_id_var.set(request_id)
+        observability.annotate_request_id(request_id)
         started = time.perf_counter()
         with observability.track_in_progress(request.method):
             limited = await rate_limit_request(request)
@@ -128,6 +132,12 @@ def create_app() -> FastAPI:
     app.include_router(explain_router, prefix="/api/v1")
     app.include_router(agent_router, prefix="/api/v1")
     app.include_router(collab_router, prefix="/api/v1")
+    # Last, so OpenTelemetry's ASGI middleware ends up outermost: Starlette
+    # treats the most recently added middleware as the outer layer, which puts
+    # the server span around request_context and lets annotate_request_id above
+    # stamp the request id on a span that is already current. No-ops when
+    # otel_exporter_endpoint is unset.
+    observability.configure_tracing(app, settings)
     return app
 
 

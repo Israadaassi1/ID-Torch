@@ -142,6 +142,27 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # celery_app.py's beat_schedule (drift checks, the job reaper, project
+  # purge, daily DB backups — R1.4) only fires if something runs `celery
+  # beat` somewhere. Exactly one instance must ever run — a second beat
+  # process double-fires every scheduled task.
+  beat:
+    image: ${STUDIO_IMAGE_REGISTRY:-ghcr.io/your-org}/studio-api:${STUDIO_IMAGE_TAG:-latest}
+    environment: *app-env
+    command:
+      - celery
+      - -A
+      - studio_api.jobs.celery_app
+      - beat
+      - --loglevel
+      - info
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
   web:
     image: ${STUDIO_IMAGE_REGISTRY:-ghcr.io/your-org}/studio-web:${STUDIO_IMAGE_TAG:-latest}
     environment:

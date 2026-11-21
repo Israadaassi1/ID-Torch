@@ -4,6 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api import quotas
 from studio_api.apikeys import service as apikeys_service
 from studio_api.auth.deps import CurrentUser
 from studio_api.db import get_session
@@ -25,6 +26,7 @@ from studio_api.projects.schemas import (
     UpdateMemberRequest,
     UpdateProjectRequest,
     UpdateProjectSettingsRequest,
+    UsageSummaryResponse,
     settings_updates,
 )
 
@@ -89,6 +91,13 @@ async def update_project_settings(
         ctx.session, ctx.project, settings_updates(body), ctx.user_id
     )
     return _project_response(project, ctx.role)
+
+
+@router.get("/projects/{project_id}/usage")
+async def get_usage(ctx: ViewerCtx) -> UsageSummaryResponse:
+    """NFR-7: today's usage against each configured quota."""
+    summary = await quotas.usage_summary(ctx.session, ctx.project.id)
+    return UsageSummaryResponse.model_validate(summary)
 
 
 @router.get("/projects/{project_id}/settings/history")

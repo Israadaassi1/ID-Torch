@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api import quotas
 from studio_api.auth.deps import CurrentUser
 from studio_api.db import get_session
 from studio_api.errors import ApiError
@@ -143,6 +144,7 @@ async def summarize_thread(
         raise ApiError("resource.not_found", "No comments on this target.", 404)
     if not llm_client.is_configured():
         raise ApiError("ai.not_configured", "Thread summary needs an AI key.", 503)
+    await quotas.check_ai_quota(ctx.session, ctx.project.id)
 
     from pydantic import BaseModel as PydModel
 

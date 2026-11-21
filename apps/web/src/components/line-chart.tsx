@@ -1,15 +1,10 @@
 "use client";
 
-import { useId, useRef, useState } from "react";
+import { useId } from "react";
 
 import { ErrorText } from "@/components/ui";
 import { chartSummary, chartTable } from "@/lib/chart-a11y";
-import {
-  chartExportFilename,
-  downloadDataUrl,
-  serializeSvgElement,
-  svgMarkupToPngDataUrl,
-} from "@/lib/chart-export";
+import { useSvgPngExport } from "@/lib/use-chart-export";
 
 /** Lightweight SVG line chart for epoch-level training curves.
  *  (uPlot arrives with high-frequency step metrics per the UI/UX spec.)
@@ -24,15 +19,24 @@ export function LineChart({
   title = "training metric chart",
   height = 180,
   valueFormat = (v: number) => v.toPrecision(3),
+  xFormat,
+  xLabel = "step",
 }: {
   series: Series[];
   title?: string;
   height?: number;
   valueFormat?: (v: number) => string;
+  /** Formats the x axis wherever it is spoken or tabulated. Training curves
+   *  leave it unset and keep reading as "step 4"; a chart whose x is a
+   *  timestamp passes a date formatter so the accessible fallback shows dates
+   *  rather than epoch milliseconds. */
+  xFormat?: (x: number) => string;
+  xLabel?: string;
 }) {
   const summaryId = useId();
-  const svgRef = useRef<SVGSVGElement>(null);
-  const [exportError, setExportError] = useState<string | null>(null);
+  // Width is fixed below; height is a prop, so the export matches whatever
+  // this instance actually renders rather than a hardcoded box.
+  const { svgRef, exportError, exportPng } = useSvgPngExport(title, 560, height);
   const all = series.flatMap((s) => s.points);
   if (all.length === 0) {
     return (
@@ -57,19 +61,6 @@ export function LineChart({
 
   const toX = (x: number) => pad + ((x - xMin) / xSpan) * (width - 2 * pad);
   const toY = (y: number) => height - pad - ((y - yMin) / ySpan) * (height - 2 * pad);
-
-  async function exportPng() {
-    const svg = svgRef.current;
-    if (!svg) return;
-    setExportError(null);
-    try {
-      const markup = serializeSvgElement(svg, width, height);
-      const dataUrl = await svgMarkupToPngDataUrl(markup, width, height);
-      downloadDataUrl(chartExportFilename(title), dataUrl);
-    } catch (e) {
-      setExportError(e instanceof Error ? e.message : "Could not export the chart.");
-    }
-  }
 
   return (
     <div>
@@ -104,7 +95,7 @@ export function LineChart({
         )}
       </svg>
       <p id={summaryId} className="sr-only">
-        {chartSummary(series, valueFormat)}
+        {chartSummary(series, valueFormat, xFormat)}
       </p>
       <div className="mt-1 flex items-center justify-between">
         <div className="flex gap-4">
@@ -132,7 +123,13 @@ export function LineChart({
         </div>
       </div>
       <ErrorText>{exportError}</ErrorText>
-      <DataTable series={series} title={title} valueFormat={valueFormat} />
+      <DataTable
+        series={series}
+        title={title}
+        valueFormat={valueFormat}
+        xFormat={xFormat}
+        xLabel={xLabel}
+      />
     </div>
   );
 }
@@ -141,10 +138,14 @@ function DataTable({
   series,
   title,
   valueFormat,
+  xFormat,
+  xLabel,
 }: {
   series: Series[];
   title: string;
   valueFormat: (v: number) => string;
+  xFormat?: (x: number) => string;
+  xLabel: string;
 }) {
   const table = chartTable(series);
   return (
@@ -158,7 +159,7 @@ function DataTable({
           <thead className="sticky top-0 bg-surface text-fg-muted">
             <tr>
               <th scope="col" className="px-2 py-1 font-medium">
-                step
+                {xLabel}
               </th>
               {table.columns.map((c) => (
                 <th key={c} scope="col" className="px-2 py-1 font-medium">
@@ -171,7 +172,7 @@ function DataTable({
             {table.rows.map((row) => (
               <tr key={row.x} className="border-t border-white/5">
                 <th scope="row" className="px-2 py-1 font-normal text-fg-muted">
-                  {row.x}
+                  {xFormat ? xFormat(row.x) : row.x}
                 </th>
                 {row.values.map((v, i) => (
                   <td key={table.columns[i]} className="px-2 py-1">

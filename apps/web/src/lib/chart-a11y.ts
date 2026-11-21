@@ -44,6 +44,7 @@ export function seriesStats(series: readonly ChartSeries[]): SeriesStats[] {
 export function chartSummary(
   series: readonly ChartSeries[],
   fmt: (v: number) => string = (v) => v.toPrecision(3),
+  xFmt: (x: number) => string = (x) => `step ${x}`,
 ): string {
   const stats = seriesStats(series);
   if (stats.length === 0) return "No data yet.";
@@ -51,7 +52,7 @@ export function chartSummary(
     .map((s) => {
       const points = `${s.count} point${s.count === 1 ? "" : "s"}`;
       if (s.count === 1) return `${s.label}: ${points}, value ${fmt(s.last)}.`;
-      return `${s.label}: ${points}, from ${fmt(s.first)} to ${fmt(s.last)}; lowest ${fmt(s.min)} at step ${s.minAt}, highest ${fmt(s.max)} at step ${s.maxAt}.`;
+      return `${s.label}: ${points}, from ${fmt(s.first)} to ${fmt(s.last)}; lowest ${fmt(s.min)} at ${xFmt(s.minAt)}, highest ${fmt(s.max)} at ${xFmt(s.maxAt)}.`;
     })
     .join(" ");
 }

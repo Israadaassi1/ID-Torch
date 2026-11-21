@@ -100,6 +100,7 @@ function NewStudy({
           dataset_version_id: versionId,
           direction: String(form.get("direction")) as "maximize" | "minimize",
           algorithm: String(form.get("algorithm")) as "tpe" | "random" | "grid",
+          pruner: String(form.get("pruner")) as "none" | "median" | "asha",
           max_trials: Number(form.get("max_trials")),
           label_column: String(form.get("label_column")) || "label",
         },
@@ -175,7 +176,7 @@ function NewStudy({
             ))}
           </select>
         </div>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
           <select
             name="algorithm"
             defaultValue="tpe"
@@ -184,6 +185,16 @@ function NewStudy({
             <option value="tpe">TPE</option>
             <option value="random">Random</option>
             <option value="grid">Grid</option>
+          </select>
+          <select
+            name="pruner"
+            defaultValue="none"
+            title="Early-stop a trial whose per-epoch validation accuracy is already clearly behind its peers"
+            className="rounded-lg border border-white/10 bg-elevated px-3 py-2.5 text-sm text-fg-secondary"
+          >
+            <option value="none">No pruning</option>
+            <option value="median">Median pruning</option>
+            <option value="asha">ASHA pruning</option>
           </select>
           <select
             name="direction"
@@ -272,6 +283,7 @@ function StudyCard({
 }) {
   const [expanded, setExpanded] = useState(false);
   const direction = String(study.objective.direction ?? "maximize");
+  const pruner = String(study.objective.pruner ?? "none");
 
   return (
     <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}>
@@ -285,6 +297,7 @@ function StudyCard({
             <Badge tone={STUDY_TONE[study.status] ?? "default"}>{study.status}</Badge>
             <span className="text-xs text-fg-muted">
               {study.algorithm} · {study.max_trials} trials · {direction}
+              {pruner !== "none" && ` · ${pruner} pruning`}
             </span>
           </div>
           {study.best_value != null && (

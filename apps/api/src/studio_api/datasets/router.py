@@ -11,10 +11,13 @@ from studio_api.datasets import service
 from studio_api.datasets.deps import DatasetCtx, require_dataset_role, resolve_dataset
 from studio_api.datasets.schemas import (
     AnalysisResponse,
+    CompletedPart,
     CompleteUploadRequest,
     CreateDatasetRequest,
     CreateSplitsRequest,
     DatasetResponse,
+    PartUrl,
+    ResumeUploadResponse,
     StartUploadRequest,
     StartUploadResponse,
     VersionResponse,
@@ -66,6 +69,29 @@ async def start_upload(body: StartUploadRequest, ctx: DatasetEditor) -> StartUpl
     )
     return StartUploadResponse(
         session_id=upload.id, part_size=upload.part_size, part_urls=part_urls
+    )
+
+
+@router.get("/upload-sessions/{session_id}/resume")
+async def resume_upload(
+    session_id: uuid.UUID,
+    user: CurrentUser,
+    session: Session,
+) -> ResumeUploadResponse:
+    """A client that lost its progress (reload, crash, a pause long enough
+    for the original part URLs to expire) calls this instead of starting a
+    brand-new session, to pick up only the parts it hasn't sent yet."""
+    upload = await session.get(UploadSession, session_id)
+    if upload is None:
+        raise ApiError("resource.not_found", "Upload session not found.", 404)
+    await resolve_dataset(session, upload.dataset_id, user.id, Role.editor)
+    uploaded, remaining = await service.resume_upload_session(upload)
+    return ResumeUploadResponse(
+        session_id=upload.id,
+        part_size=upload.part_size,
+        total_bytes=upload.total_bytes,
+        uploaded_parts=[CompletedPart(part_number=n, etag=e) for n, e in uploaded],
+        part_urls=[PartUrl(part_number=n, url=u) for n, u in remaining],
     )
 
 
@@ -139,6 +165,7 @@ async def create_splits(
             "test": body.test.fraction,
         },
         seed=body.seed,
+        strategy=body.strategy,
     )
     return VersionResponse.model_validate(new_version)
 

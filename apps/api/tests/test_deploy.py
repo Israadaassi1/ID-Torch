@@ -207,6 +207,131 @@ async def test_endpoint_key_list_and_revoke(client: httpx.AsyncClient) -> None:
         assert r.status_code == 404, r.text
 
 
+async def test_bundle_download_redirects_to_a_presigned_zip(
+    client: httpx.AsyncClient,
+) -> None:
+    """FR-13.6: every successful build now produces a self-host bundle
+    alongside the managed endpoint, not gated behind a separate deploy
+    target — so it's always available as a downloadable alternative."""
+    async with client:
+        user = await make_user(client, "bundler")
+        pid = await make_project(client, user)
+        version = await _registered_version(client, user, pid)
+        deployment = (await client.post(
+            f"/api/v1/projects/{pid}/deployments",
+            json={"registry_version_id": version, "name": "bundled"},
+            headers=user["headers"],
+        )).json()
+        assert deployment["status"] == "healthy"
+
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}/bundle",
+            headers=user["headers"],
+            follow_redirects=False,
+        )
+        assert r.status_code == 307, r.text
+        assert "self-host.zip" in r.headers["location"]
+
+        # An outsider gets 404 — existence not leaked.
+        outsider = await make_user(client, "bundle-outsider")
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}/bundle",
+            headers=outsider["headers"],
+        )
+        assert r.status_code == 404
+
+
+async def test_build_history_reports_the_parity_smoke_report_and_artifact_flags(
+    client: httpx.AsyncClient,
+) -> None:
+    """R3.3 export UI: build.py has always computed a parity report
+    (torchscript_parity_max_abs, onnx_parity_max_abs, onnx_included,
+    output_shape) and stored it on the build row — this is the first time
+    anything has ever read it back out."""
+    async with client:
+        user = await make_user(client, "exportdetails")
+        pid = await make_project(client, user)
+        version = await _registered_version(client, user, pid)
+        deployment = (await client.post(
+            f"/api/v1/projects/{pid}/deployments",
+            json={"registry_version_id": version, "name": "exported"},
+            headers=user["headers"],
+        )).json()
+        assert deployment["status"] == "healthy"
+
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}/builds", headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+        builds = r.json()
+        assert len(builds) == 1
+        build = builds[0]
+        assert build["status"] == "ready"
+        assert build["has_torchscript"] is True
+        report = build["smoke_report"]
+        assert report is not None
+        assert report["ok"] is True
+        assert isinstance(report["torchscript_parity_max_abs"], float)
+        assert report["torchscript_parity_max_abs"] < 1e-4
+        # A plain Linear-based tabular MLP exports to ONNX cleanly — this is
+        # the real export/parity pipeline (R3.3), not mocked.
+        assert build["has_onnx"] is True
+        assert isinstance(report["onnx_parity_max_abs"], float)
+        assert report["onnx_included"] is True
+
+
+async def test_torchscript_and_onnx_download_redirect_to_presigned_urls(
+    client: httpx.AsyncClient,
+) -> None:
+    async with client:
+        user = await make_user(client, "artifactdl")
+        pid = await make_project(client, user)
+        version = await _registered_version(client, user, pid)
+        deployment = (await client.post(
+            f"/api/v1/projects/{pid}/deployments",
+            json={"registry_version_id": version, "name": "artifacts"},
+            headers=user["headers"],
+        )).json()
+        build_id = (await client.get(
+            f"/api/v1/deployments/{deployment['id']}/builds", headers=user["headers"],
+        )).json()[0]["id"]
+
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}/builds/{build_id}/torchscript",
+            headers=user["headers"], follow_redirects=False,
+        )
+        assert r.status_code == 307, r.text
+        assert "model.ts" in r.headers["location"]
+
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}/builds/{build_id}/onnx",
+            headers=user["headers"], follow_redirects=False,
+        )
+        assert r.status_code == 307, r.text
+        assert "model.onnx" in r.headers["location"]
+
+        # An outsider gets 404 — same existence-not-leaked rule as the bundle.
+        outsider = await make_user(client, "artifact-outsider")
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}/builds/{build_id}/torchscript",
+            headers=outsider["headers"],
+        )
+        assert r.status_code == 404
+
+        # A build id from a different deployment must not resolve either,
+        # even for a member of this project.
+        other = (await client.post(
+            f"/api/v1/projects/{pid}/deployments",
+            json={"registry_version_id": version, "name": "other-artifacts"},
+            headers=user["headers"],
+        )).json()
+        r = await client.get(
+            f"/api/v1/deployments/{other['id']}/builds/{build_id}/torchscript",
+            headers=user["headers"],
+        )
+        assert r.status_code == 404
+
+
 async def test_failed_redeploy_falls_back_to_the_still_healthy_previous_build(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

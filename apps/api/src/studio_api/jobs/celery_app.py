@@ -7,6 +7,7 @@ The schedule below also needs a beat process:  celery -A studio_api.jobs.celery_
 
 from celery import Celery
 from celery.schedules import crontab
+from celery.signals import worker_process_init
 
 from studio_api.settings import get_settings
 
@@ -40,6 +41,7 @@ celery_app.conf.update(
         "studio_api.hpo",
         "studio_api.explain",
         "studio_api.projects.scheduler",
+        "studio_api.backups.scheduler",
     ),
     # R6.1: nothing scheduled a drift check before this — only the Deploy
     # page's manual button did. Runs on the hour for every deployment
@@ -52,6 +54,11 @@ celery_app.conf.update(
     # ever revisited it (studio_api.jobs.scheduler). Runs every 10 minutes
     # so a stuck job is caught soon after it crosses the 30-minute
     # staleness threshold, not an arbitrary amount of time afterwards.
+    # R1.4: nothing backed up the database before this (studio_api.backups).
+    # Runs off-peak, after the project-purge job so a backup never races a
+    # purge that's still deleting rows (not a hard dependency — pg_dump
+    # against a live DB is consistent either way — just avoids the two
+    # heaviest scheduled jobs overlapping for no reason).
     beat_schedule={
         "drift-checks-hourly": {
             "task": "studio.schedule_drift_checks",
@@ -65,5 +72,28 @@ celery_app.conf.update(
             "task": "studio.reap_stale_jobs",
             "schedule": crontab(minute="*/10"),
         },
+        "db-backup-daily": {
+            "task": "studio.daily_db_backup",
+            "schedule": crontab(hour=3, minute=30),
+        },
     },
 )
+
+
+@worker_process_init.connect  # type: ignore[untyped-decorator]  # celery has no stubs
+def _init_worker_tracing(**_kwargs: object) -> None:
+    """Start OpenTelemetry inside each worker child (R8.2).
+
+    Hooked to `worker_process_init` rather than done at import because Celery
+    forks its workers, and the span exporter's background thread does not
+    survive a fork: instrumenting the parent would leave every child queueing
+    spans that nothing drains. This signal fires inside the child, after the
+    fork, which is the only place the exporter thread can actually live.
+
+    Does nothing unless `otel_exporter_endpoint` is set, so an untraced
+    deployment is unaffected — and nothing is imported at module scope for it,
+    keeping `celery -A ... beat` and the eager test path as cheap as before.
+    """
+    from studio_api.observability import configure_worker_tracing
+
+    configure_worker_tracing(get_settings())

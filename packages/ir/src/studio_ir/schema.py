@@ -1,8 +1,14 @@
 """IR schema + layer registry.
 
 v1 scope: sequential chains of the supported layer set (docs/01-srs.md
-Appendix A). DAG composites (residual/concat) extend `inputs` later —
-the schema already carries the list.
+Appendix A), plus composite Sequential/Residual/Concat blocks (R4.6):
+`Add`/`Concat` nodes may take 2+ inputs, letting a branch split off an
+earlier node and merge back later (a ResNet-style skip connection, or a
+channel-concat block). This is deliberately short of general DAG graphs
+or an opaque custom-module node (both still open) — every node, merge or
+not, still names its input(s) by id by referencing already-declared
+nodes, so the graph is always a DAG by construction (no cycle check
+needed) and always has one linear declaration order to generate code in.
 """
 
 import keyword
@@ -47,8 +53,10 @@ class ModelIR(BaseModel):
         known = set(ids)
         if self.output not in known:
             raise IrValidationError(f"Output node {self.output!r} does not exist.")
+        if self.output != self.nodes[-1].id:
+            raise IrValidationError("Output must be the last declared node.")
 
-        previous: str | None = None
+        declared: set[str] = set()
         for node in self.nodes:
             if node.type not in LAYER_SPECS:
                 raise IrValidationError(
@@ -67,16 +75,44 @@ class ModelIR(BaseModel):
                 raise IrValidationError(
                     f"Node {node.id!r} ({node.type}) has unknown parameters: {unknown}."
                 )
-            # v1: sequential chain — each node feeds from the previous one.
-            expected = [] if previous is None else [previous]
-            if node.inputs != expected:
-                raise IrValidationError(
-                    f"Node {node.id!r} must take input from "
-                    f"{previous or 'the model input'} (sequential v1 graphs)."
-                )
-            previous = node.id
-        if self.output != previous:
-            raise IrValidationError("Output must be the last node in a sequential graph.")
+
+            if node.type in MERGE_LAYER_TYPES:
+                # A merge node always combines already-computed branches —
+                # "the raw model input" isn't one of `declared`, by design:
+                # give it an explicit Identity(inputs=[]) node and reference
+                # that instead, rather than overloading an empty slot here.
+                if len(node.inputs) < 2:
+                    raise IrValidationError(
+                        f"Node {node.id!r} ({node.type}) needs at least 2 inputs to merge."
+                    )
+                if len(set(node.inputs)) != len(node.inputs):
+                    raise IrValidationError(f"Node {node.id!r} has duplicate inputs.")
+                unknown_inputs = [i for i in node.inputs if i not in declared]
+                if unknown_inputs:
+                    raise IrValidationError(
+                        f"Node {node.id!r} inputs {unknown_inputs} are not declared "
+                        "before it (use an Identity node to name the model input as "
+                        "a branch)."
+                    )
+            else:
+                # Empty inputs means "read the model's raw input" — allowed
+                # for any single-input node, not just the first one, so
+                # multiple branches can each start from the model input.
+                if len(node.inputs) > 1 or (node.inputs and node.inputs[0] not in declared):
+                    raise IrValidationError(
+                        f"Node {node.id!r} must take input from the model input "
+                        f"(no inputs) or exactly one already-declared node "
+                        f"(got {node.inputs})."
+                    )
+            declared.add(node.id)
+
+        # Every node but the final output must feed something later — an
+        # unused branch (split but never merged back, or never reaching the
+        # output) is a dead end the generated forward() would never compute.
+        used = {i for node in self.nodes for i in node.inputs}
+        for node in self.nodes:
+            if node.id != self.output and node.id not in used:
+                raise IrValidationError(f"Node {node.id!r} is never used by a later node.")
 
 
 class LayerSpec(BaseModel):
@@ -87,13 +123,24 @@ class LayerSpec(BaseModel):
 # The supported layer set (Appendix A, sequential subset).
 LAYER_SPECS: dict[str, LayerSpec] = {
     "Linear": LayerSpec(required=["in_features", "out_features"], optional=["bias"]),
+    "Conv1d": LayerSpec(
+        required=["in_channels", "out_channels", "kernel_size"],
+        optional=["stride", "padding", "bias"],
+    ),
     "Conv2d": LayerSpec(
         required=["in_channels", "out_channels", "kernel_size"],
         optional=["stride", "padding", "bias"],
     ),
+    "ConvTranspose2d": LayerSpec(
+        required=["in_channels", "out_channels", "kernel_size"],
+        optional=["stride", "padding", "output_padding", "bias"],
+    ),
     "BatchNorm2d": LayerSpec(required=["num_features"]),
     "BatchNorm1d": LayerSpec(required=["num_features"]),
     "LayerNorm": LayerSpec(required=["normalized_shape"]),
+    "GroupNorm": LayerSpec(required=["num_groups", "num_channels"], optional=["affine"]),
+    "Identity": LayerSpec(),
+    "Upsample": LayerSpec(required=["scale_factor"], optional=["mode"]),
     "ReLU": LayerSpec(),
     "LeakyReLU": LayerSpec(optional=["negative_slope"]),
     "GELU": LayerSpec(),
@@ -117,7 +164,31 @@ LAYER_SPECS: dict[str, LayerSpec] = {
     "TransformerEncoderLayer": LayerSpec(
         required=["d_model", "nhead"], optional=["dim_feedforward", "dropout"]
     ),
+    # Composite Sequential/Residual/Concat (R4.6): these take 2+ `inputs`
+    # (enforced in validate_structure, not here — LayerSpec only shapes
+    # `params`) instead of exactly one, and have no `nn.*` constructor of
+    # their own — codegen renders them as a plain tensor expression in
+    # forward() rather than a self.<id> = nn.<Type>(...) line.
+    "Add": LayerSpec(),
+    # `dim` is the axis to concatenate along in *batchless* shape-space
+    # (e.g. 0 for channel-concat on a (C, H, W) feature map) — codegen
+    # adds 1 for the real batched tensor, the same convention Flatten's
+    # start_dim already uses.
+    "Concat": LayerSpec(required=["dim"]),
+    # TransformerDecoderLayer (R4.6) is deliberately NOT in this set: its
+    # real forward signature is `forward(tgt, memory, ...)` — a second
+    # "memory" input from an *encoder*, playing a different role than tgt
+    # (cross-attention, not a same-shape combine). `Add`/`Concat` above
+    # solve the merge-two-branches case (residual/concat blocks) but don't
+    # help here: this needs a real two-role multi-input node type, not a
+    # generic combine op, which is a separate, not-yet-built piece. Five of
+    # the six missing Appendix A layers landed, plus composite merge blocks;
+    # this is what's left for the opaque/general-DAG follow-up.
 }
+
+# Layer types that merge 2+ branches back together instead of taking exactly
+# one input — see validate_structure and the comment on LAYER_SPECS["Add"].
+MERGE_LAYER_TYPES = {"Add", "Concat"}
 
 # These layer types are always rendered batch-first (our tensor convention
 # throughout the platform, which PyTorch does not default to) — forced at

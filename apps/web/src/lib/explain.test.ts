@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  METHOD_LABEL,
   attentionOpacity,
   barPercent,
   methodsFor,
@@ -103,5 +104,23 @@ describe("stripDataUriPrefix", () => {
   it("returns the raw base64 payload", () => {
     expect(stripDataUriPrefix("data:image/png;base64,QUJD")).toBe("QUJD");
     expect(stripDataUriPrefix("QUJD")).toBe("QUJD");
+  });
+});
+
+describe("Grad-CAM++ (R5.8)", () => {
+  it("is offered for images, next to plain Grad-CAM", () => {
+    // Mirrors IMAGE_METHODS in studio_api/explain/worker.py: offering a
+    // method the worker rejects would surface as a 422 on click.
+    expect(methodsFor("image")).toContain("grad_cam_pp");
+  });
+
+  it("is not offered for tabular or text models", () => {
+    expect(methodsFor("tabular")).not.toContain("grad_cam_pp");
+    expect(methodsFor("text")).not.toContain("grad_cam_pp");
+  });
+
+  it("has a label distinct from Grad-CAM's", () => {
+    expect(METHOD_LABEL.grad_cam_pp).toBe("Grad-CAM++");
+    expect(METHOD_LABEL.grad_cam_pp).not.toBe(METHOD_LABEL.grad_cam);
   });
 });

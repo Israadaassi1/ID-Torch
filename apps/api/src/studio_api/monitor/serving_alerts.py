@@ -18,7 +18,7 @@ from studio_api.email import send_email
 from studio_api.events.service import emit
 from studio_api.jobs.runtime import JobContext, job_handler
 from studio_api.models import Alert, AlertSeverity, Deployment, Project, User
-from studio_api.monitor.service import live_metrics
+from studio_api.monitor.service import live_metrics, rollup_metrics
 
 DEFAULT_P95_LATENCY_MS = 2000.0
 DEFAULT_ERROR_RATE = 0.05  # 5%
@@ -30,6 +30,17 @@ MIN_REQUESTS_FOR_ALERT = 10
 # as still open — re-raising every hour on an unresolved problem would just
 # spam the inbox the badge and email already cover.
 SUPPRESS_REPEAT_WITHIN = timedelta(hours=6)
+
+# R6.3: the anomaly rule's historical baseline — a full day, ending exactly
+# where the current hour begins, so the two windows never overlap (a real
+# spike can't inflate its own baseline).
+BASELINE_WINDOW_MINUTES = 24 * 60
+MIN_REQUESTS_FOR_BASELINE = 30
+ANOMALY_MULTIPLIER = 3.0
+# A floor under the baseline before comparing ratios — without it, a
+# deployment whose normal p95 is 2ms "spiking" to 8ms (4x, but trivial in
+# absolute terms) would alert on noise.
+ANOMALY_MIN_BASELINE_MS = 50.0
 
 
 @dataclass
@@ -75,6 +86,42 @@ def evaluate_error_rate_rule(
     )
 
 
+def evaluate_latency_anomaly_rule(
+    current_p95_ms: float,
+    current_requests: int,
+    baseline_p95_ms: float,
+    baseline_requests: int,
+) -> AlertRule | None:
+    """R6.3: a relative-regression rule, genuinely distinct from the fixed-
+    threshold rule above — it flags a p95 that's spiked sharply relative to
+    THIS deployment's own recent history, even while still well under the
+    absolute 2000ms threshold. The two techniques catch different failure
+    shapes: an endpoint whose normal p95 is 20ms spiking to 400ms is a real
+    20x regression the fixed rule would never see coming."""
+    if current_requests < MIN_REQUESTS_FOR_ALERT or baseline_requests < MIN_REQUESTS_FOR_BASELINE:
+        return None
+    # The floor only gates *whether* this fires (protects a near-zero
+    # baseline from a trivial-in-absolute-terms "spike"); the ratio shown
+    # below is against the real baseline, so the sentence stays arithmetically
+    # honest rather than silently comparing against a clamped number.
+    floor = max(baseline_p95_ms, ANOMALY_MIN_BASELINE_MS)
+    if current_p95_ms <= floor * ANOMALY_MULTIPLIER:
+        return None
+    ratio = current_p95_ms / max(baseline_p95_ms, 1e-6)
+    return AlertRule(
+        kind="Latency anomaly",
+        title=f"Latency anomaly: p95 {current_p95_ms:.0f}ms vs its own baseline",
+        body_md=(
+            f"p95 latency over the last hour was {current_p95_ms:.0f}ms — "
+            f"{ratio:.1f}x this deployment's own {baseline_p95_ms:.0f}ms baseline from the "
+            f"preceding day (across {current_requests} requests now vs {baseline_requests} "
+            "in the baseline window), well under the fixed threshold but a real regression "
+            "relative to its own normal."
+        ),
+        severity=AlertSeverity.warning,
+    )
+
+
 @job_handler("analysis.serving_alert_check")
 async def serving_alert_check(ctx: JobContext) -> None:
     from studio_api.datasets.ingest import _sessions
@@ -97,10 +144,20 @@ async def _check_serving_alerts(
             return
         project_id = deployment.project_id
         metrics = await live_metrics(session, deployment_id)
+        now = datetime.now(UTC)
+        baseline = await rollup_metrics(
+            session,
+            deployment_id,
+            window_minutes=BASELINE_WINDOW_MINUTES,
+            window_end=now - timedelta(minutes=60),
+        )
 
     rules = [
         evaluate_latency_rule(metrics["p95_ms"], metrics["requests_window"]),
         evaluate_error_rate_rule(metrics["errors_window"], metrics["requests_window"]),
+        evaluate_latency_anomaly_rule(
+            metrics["p95_ms"], metrics["requests_window"], baseline.p95_ms, baseline.requests
+        ),
     ]
     for rule in rules:
         if rule is None:

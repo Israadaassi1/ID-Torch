@@ -42,8 +42,9 @@ class GeneratedFile(BaseModel):
 class GeneratedProject(BaseModel):
     summary: str = Field(description="1-2 sentences on what was generated and why")
     files: list[GeneratedFile] = Field(
-        description="dataset.py, train.py, evaluate.py, config.yaml, README.md, and at least "
-        "one test file under tests/ — never model.py, which is supplied separately"
+        description="dataset.py, train.py, evaluate.py, config.yaml, requirements.txt, "
+        "Dockerfile, README.md, and at least one test file under tests/ — never model.py, "
+        "which is supplied separately"
     )
 
 
@@ -57,25 +58,44 @@ SYSTEM_PROMPT = """You are an expert PyTorch engineer generating a complete, run
 project inside PyTorch Studio AI (FR-6.1-6.4).
 
 You are given the model's IR/shape report (model.py already exists and is fixed — do not \
-regenerate it), the real dataset schema, and the target hardware. Generate the SURROUNDING \
-project, grounded strictly in what's provided:
+regenerate it), the real dataset schema (dataset_schema.kind says which modality — tabular, \
+image_folder, jsonl, or plain_text), and the target hardware. This is a portable, standalone \
+project the user downloads and runs on their own machine: it has no access to this platform's \
+storage, so dataset.py must read from a local path (a DATA_PATH constant or a --data CLI arg) \
+— never a platform URL or bucket key.
 
-- dataset.py: a torch Dataset/DataLoader factory reading the described CSV schema exactly \
-(the real column names and dtypes given — never invent columns).
+Generate the SURROUNDING project, grounded strictly in what's provided:
+
+- dataset.py: a torch Dataset/DataLoader factory, built for the real modality in \
+dataset_schema.kind:
+  - "tabular": reads exactly the CSV columns in dataset_schema.columns (their real name and \
+dtype) — never invent a column.
+  - "image_folder": reads a local folder-per-class directory tree — dataset_schema.classes \
+gives the real, ordered class names (never invent one); torchvision.datasets.ImageFolder or an \
+equivalent, with resize/normalize transforms matching the model's declared input_shape.
+  - "jsonl" (dataset_schema.fields lists the real fields) or "plain_text" \
+(dataset_schema.non_empty_lines) — read exactly what's given, never invent a field or a label \
+that isn't there.
 - train.py: a standalone script (importable model from model.py, dataset from dataset.py) \
 with a validation loop, metric computation, structured logging, checkpointing (best + last), \
 early stopping, seed control, and AMP when the hardware reports a GPU — matching config.yaml.
 - evaluate.py: loads a checkpoint and reports metrics on a held-out split.
 - config.yaml: hyperparameters consistent with train.py's argument names.
-- README.md: what the project is, how to run it, and what it expects.
+- requirements.txt: every third-party package the generated code actually imports, pinned to \
+a real, reasonably current version (torch itself is assumed pre-installed — do not pin it).
+- Dockerfile: a minimal image (a slim official Python base) that installs requirements.txt and \
+defaults to running train.py — the deployment template FR-6.1 requires, so the project runs \
+identically outside this platform.
+- README.md: what the project is, how to run it (locally and via Docker), and what it expects \
+— including where to put the data, matching dataset.py's DATA_PATH/--data convention.
 - tests/test_project.py: at least one real pytest test that imports dataset.py/model.py and \
 asserts a concrete behavior (e.g. a forward pass produces the expected output shape). It MUST \
 be correct and MUST pass against the code you write — do not write a test you haven't verified \
 against your own generated code.
 
 Rules: idiomatic modern PyTorch (>=2.4), fully typed where practical, ruff-clean (no unused \
-imports, no bare excepts), no invented dataset columns or metrics. Never include model.py in \
-your output."""
+imports, no bare excepts), no invented dataset columns/classes/fields or metrics. Never include \
+model.py in your output."""
 
 
 def _hardware_line(hardware: dict[str, Any]) -> str:

@@ -27,9 +27,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # --- Runtime -----------------------------------------------------------------
 FROM base AS runtime
-# libgomp1 is required by torch; curl is used by the healthcheck.
+# libgomp1 is required by torch; curl is used by the healthcheck;
+# postgresql-client provides pg_dump/pg_restore for the worker's daily
+# backup task (R1.4, studio_api/backups) — this image also runs the worker.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgomp1 curl \
+    && apt-get install -y --no-install-recommends libgomp1 curl postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=deps /app/apps/api/.venv /app/apps/api/.venv

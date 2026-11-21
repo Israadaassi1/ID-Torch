@@ -14,6 +14,7 @@ concurrency:
 permissions:
   contents: read
   packages: write
+  security-events: write  # Trivy SARIF upload to the Security tab
 
 jobs:
   build-push:
@@ -58,6 +59,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@v6
         with:
           # Repo root — studio-ir (api) and the pnpm workspace (web) need it.
@@ -71,3 +73,24 @@ jobs:
           # Cache the heavy torch/CUDA layers between runs.
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+      # Report-only (R1.7): surfaces CVEs in the Security tab without
+      # blocking the push. A torch/CUDA base image routinely carries
+      # unfixed-upstream HIGH findings no one here can act on today —
+      # failing the build on those would block every release, not just the
+      # ones this project can actually do something about. Revisit turning
+      # this blocking once there's a triage/allowlist process for findings
+      # that are genuinely fixable.
+      - name: Scan the pushed image for vulnerabilities
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}@${{ steps.build.outputs.digest }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          exit-code: "0"
+      - name: Upload scan results
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-${{ matrix.image }}

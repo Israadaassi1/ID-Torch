@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api import quotas
 from studio_api.agent import llm_client
 from studio_api.events.service import publish
 from studio_api.jobs.runtime import JobContext, job_handler
@@ -417,8 +418,12 @@ async def diagnose_run(ctx: JobContext) -> None:
             run = await session.get(Run, run_id)
             assert run is not None
             code_refs = await _load_code_refs(session, run, error_class)
+            project_id = run.project_id
+            quota_ok = await quotas.ai_quota_ok(session, project_id)
 
-        if not llm_client.is_configured():
+        # Quota-exhausted degrades the same as "not configured" — the
+        # rule-based classification above always has an anchor on its own.
+        if not llm_client.is_configured() or not quota_ok:
             if existing is None:
                 async with sessions() as session:
                     run = await session.get(Run, run_id)

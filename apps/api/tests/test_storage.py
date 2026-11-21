@@ -83,6 +83,37 @@ async def test_presign_pins_content_type() -> None:
         assert r.status_code == 403
 
 
+async def test_list_uploaded_parts_reflects_real_multipart_progress() -> None:
+    """Resumable uploads (FR-3.1): a resumed client asks S3 what it already
+    has via list_parts, rather than trusting its own possibly-lost memory."""
+    key = f"tests/{uuid.uuid4().hex}/multipart.bin"
+    upload_id = storage.create_multipart_upload("runs", key, "application/octet-stream")
+    try:
+        assert await storage.list_uploaded_parts("runs", key, upload_id) == []
+
+        part1_url = storage.presign_upload_part("runs", key, upload_id, 1)
+        part2_url = storage.presign_upload_part("runs", key, upload_id, 2)
+        async with httpx.AsyncClient() as http:
+            # S3/MinIO requires every part but the last to be >= 5 MiB.
+            r1 = await http.put(part1_url, content=b"a" * (5 * 1024 * 1024))
+            assert r1.status_code == 200, r1.text
+            etag1 = r1.headers["etag"]
+            r2 = await http.put(part2_url, content=b"b" * 1024)
+            assert r2.status_code == 200, r2.text
+            etag2 = r2.headers["etag"]
+
+        parts = await storage.list_uploaded_parts("runs", key, upload_id)
+        assert sorted(parts) == sorted([(1, etag1), (2, etag2)])
+
+        await storage.complete_multipart_upload("runs", key, upload_id, parts)
+        stat = await storage.stat_object("runs", key)
+        assert stat is not None
+        assert stat.size_bytes == 5 * 1024 * 1024 + 1024
+    finally:
+        await storage.abort_multipart_upload("runs", key, upload_id)
+        await storage.delete_object("runs", key)
+
+
 async def test_delete_prefix_removes_all_and_guards_empty() -> None:
     prefix = f"tests/{uuid.uuid4().hex}/"
     async with httpx.AsyncClient() as http:

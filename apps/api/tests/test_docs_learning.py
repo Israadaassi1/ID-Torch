@@ -126,6 +126,115 @@ async def test_document_history_lists_every_version_newest_first(
         assert r.json() == []
 
 
+CUSTOM_MODEL = """
+import torch
+from torch import nn
+
+class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(4, 2)
+
+    def forward(self, x):
+        return self.fc(x)
+"""
+
+
+async def test_model_edit_refreshes_an_existing_architecture_diagram(
+    client: httpx.AsyncClient,
+) -> None:
+    """R6.5: event-triggered regeneration. architecture_diagram is never
+    the LLM (deterministic, free), so once a user has one, editing the
+    model it's drawn from keeps it in sync automatically — no second
+    /documents/generate call needed."""
+    async with client:
+        user = await make_user(client, "diagram-writer")
+        pid = await make_project(client, user)
+
+        r = await client.post(
+            f"/api/v1/projects/{pid}/models",
+            json={
+                "name": "m", "task": "tabular_classification", "template": "tabular_mlp",
+                "template_params": {"num_features": 4, "num_outputs": 2},
+            },
+            headers=user["headers"],
+        )
+        assert r.status_code == 201, r.text
+        model_id = r.json()["ml_model_id"]
+
+        r = await client.post(
+            f"/api/v1/projects/{pid}/documents/generate",
+            json={"kind": "architecture_diagram"},
+            headers=user["headers"],
+        )
+        assert r.status_code == 201, r.text
+        assert r.json()["version"] == 1
+
+        good_ir = {
+            "name": "Tiny",
+            "input_shape": [4],
+            "nodes": [
+                {
+                    "id": "fc1", "type": "Linear",
+                    "params": {"in_features": 4, "out_features": 8}, "inputs": [],
+                },
+                {"id": "act", "type": "ReLU", "inputs": ["fc1"]},
+                {
+                    "id": "fc2", "type": "Linear",
+                    "params": {"in_features": 8, "out_features": 2}, "inputs": ["act"],
+                },
+            ],
+            "output": "fc2",
+        }
+        r = await client.put(
+            f"/api/v1/models/{model_id}/ir", json={"ir": good_ir}, headers=user["headers"]
+        )
+        assert r.status_code == 200, r.text
+
+        r = await client.get(
+            f"/api/v1/projects/{pid}/documents/architecture_diagram/history",
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+        versions = [d["version"] for d in r.json()]
+        assert versions == [2, 1]  # auto-refreshed once, newest first
+
+        newest_id = next(d["id"] for d in r.json() if d["version"] == 2)
+        r = await client.get(f"/api/v1/documents/{newest_id}", headers=user["headers"])
+        assert "ReLU" in r.json()["content_md"]  # reflects the edit, not a stale copy
+
+
+async def test_model_edit_does_not_create_an_architecture_diagram_from_scratch(
+    client: httpx.AsyncClient,
+) -> None:
+    """The opposite case: if nobody ever asked for an architecture diagram,
+    an unrelated model edit must not silently create one."""
+    async with client:
+        user = await make_user(client, "no-diagram")
+        pid = await make_project(client, user)
+        r = await client.post(
+            f"/api/v1/projects/{pid}/models",
+            json={"name": "m", "task": "tabular_classification", "template": "tabular_mlp"},
+            headers=user["headers"],
+        )
+        assert r.status_code == 201, r.text
+        model_id = r.json()["ml_model_id"]
+
+        r = await client.put(
+            f"/api/v1/models/{model_id}/code",
+            json={"files": [{"path": "model.py", "content": CUSTOM_MODEL}]},
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+
+        r = await client.get(
+            f"/api/v1/projects/{pid}/documents/architecture_diagram/history",
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+        assert r.json() == []
+
+
 async def test_document_access_scoped_to_members(client: httpx.AsyncClient) -> None:
     async with client:
         owner = await make_user(client, "owner")

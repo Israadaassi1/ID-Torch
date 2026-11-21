@@ -772,24 +772,14 @@ async def get_dataset_samples(
 async def get_hardware_profile(
     session: AsyncSession, project_id: uuid.UUID, actor: uuid.UUID, args: dict[str, Any]
 ) -> dict[str, Any]:
-    import os
-
-    import torch
-
+    from studio_api.hardware import detect_hardware
     from studio_api.jobs.celery_app import QUEUES
 
-    cuda_available = torch.cuda.is_available()
-    device_count = torch.cuda.device_count() if cuda_available else 0
-    devices = [torch.cuda.get_device_name(i) for i in range(device_count)]
-    profile = {
-        "cpu_count": os.cpu_count() or 1,
-        "cuda_available": cuda_available,
-        "gpu_count": device_count,
-        "gpu_names": devices,
-        "queues": list(QUEUES),
-    }
+    profile = {**detect_hardware(), "queues": list(QUEUES)}
     summary = (
-        f"{device_count} GPU(s) ({', '.join(devices)})" if cuda_available else "CPU only"
+        f"{profile['gpu_count']} GPU(s) ({', '.join(profile['gpu_names'])})"
+        if profile["cuda_available"]
+        else "CPU only"
     )
     return {"summary": summary, **profile}
 
@@ -1031,9 +1021,10 @@ async def write_code_tool(
 @tool(
     "generate_code",
     "Generate a full training project (dataset.py, train.py, evaluate.py, config.yaml, "
-    "README.md, tests) around a model's existing architecture, conditioned on the real "
-    "dataset and hardware. Runs lint + its own tests in a sandbox before being accepted — "
-    "if that gate fails, nothing is saved and the failure is reported back.",
+    "requirements.txt, Dockerfile, README.md, tests) around a model's existing architecture, "
+    "conditioned on the real dataset (tabular, image, or text) and hardware. Runs lint + its "
+    "own tests in a sandbox before being accepted — if that gate fails, nothing is saved and "
+    "the failure is reported back.",
     _obj(
         {
             "model_id": {"type": "string"},
@@ -1047,83 +1038,31 @@ async def write_code_tool(
 async def generate_code_tool(
     session: AsyncSession, project_id: uuid.UUID, actor: uuid.UUID, args: dict[str, Any]
 ) -> dict[str, Any]:
-    from studio_api.agent import llm_client
-    from studio_api.mlmodels.codegen import generate_project, lint_and_test
-    from studio_api.mlmodels.service import load_snapshot, save_code
-    from studio_api.models import (
-        Dataset,
-        DatasetVersion,
-        MlModel,
-        Modality,
-        ModelVersion,
-        VersionAuthor,
-        VersionStatus,
-    )
+    from studio_api.errors import ApiError
+    from studio_api.mlmodels.service import generate_project_version
+    from studio_api.models import MlModel
 
     model = await session.get(MlModel, uuid.UUID(str(args["model_id"])))
     if model is None or model.project_id != project_id:
         return {"summary": "model not found", "error": True}
-    version = await session.scalar(
-        select(ModelVersion)
-        .where(ModelVersion.ml_model_id == model.id)
-        .order_by(ModelVersion.version.desc())
-        .limit(1)
-    )
-    if version is None:
-        return {"summary": "model has no versions yet", "error": True}
 
-    dataset_version = await session.get(
-        DatasetVersion, uuid.UUID(str(args["dataset_version_id"]))
-    )
-    if dataset_version is None or dataset_version.status != VersionStatus.ready:
-        return {"summary": "dataset version missing or not ready", "error": True}
-    dataset = await session.get(Dataset, dataset_version.dataset_id)
-    if dataset is None or dataset.project_id != project_id:
-        return {"summary": "dataset version not found", "error": True}
-    if dataset.modality != Modality.tabular:
-        label = dataset.modality.value if dataset.modality is not None else "unknown"
-        return {
-            "summary": f"generate_code only supports tabular datasets today (got {label})",
-            "error": True,
-        }
+    try:
+        new_version, generation_summary, files = await generate_project_version(
+            session,
+            model,
+            project_id,
+            actor,
+            uuid.UUID(str(args["dataset_version_id"])),
+            str(args["instruction"]),
+        )
+    except ApiError as exc:
+        return {"summary": exc.message, "error": True, **exc.details}
 
-    files = await load_snapshot(version.code_snapshot_key)
-    model_code = files.get("model.py")
-    if model_code is None:
-        return {"summary": "model version has no model.py to build a project around", "error": True}
-
-    hardware = await get_hardware_profile(session, project_id, actor, {})
-    generated, usage = await generate_project(
-        model_name=model.name,
-        ir=version.ir,
-        shape_report=version.shape_report,
-        dataset_schema=dataset_version.schema_info or {},
-        num_samples=dataset_version.num_samples,
-        hardware=hardware,
-        instruction=str(args["instruction"]),
-    )
-    await llm_client.record_usage(session, usage, "codegen", project_id=project_id)
-
-    generated_files = {f.path: f.content for f in generated.files}
-    gate = await lint_and_test(model_code, generated_files)
-    if not gate.passed:
-        return {
-            "summary": "generated project failed the lint/test sandbox gate — nothing saved",
-            "error": True,
-            "lint_output": gate.lint_output,
-            "test_output": gate.test_output,
-        }
-
-    new_version = await save_code(
-        session, model, project_id, actor,
-        {"model.py": model_code, **generated_files},
-        author=VersionAuthor.agent,
-    )
     return {
         "summary": f"generated and verified a project for {model.name!r} "
-        f"(v{new_version.version}): {generated.summary}",
+        f"(v{new_version.version}): {generation_summary}",
         "refs": {"model_id": str(model.id), "model_version_id": str(new_version.id)},
-        "files": sorted(generated_files),
+        "files": [p for p in files if p != "model.py"],
     }
 
 
@@ -1186,7 +1125,7 @@ async def create_hpo_study_tool(
     "run_explanation",
     "Run an explainability analysis on a registered model version: "
     "permutation_importance or shap for tabular models (feature importance / "
-    "global+local SHAP contributions); grad_cam / saliency / activation_maps "
+    "global+local SHAP contributions); grad_cam / grad_cam_pp / saliency / activation_maps "
     "for image models (heatmap of which pixels drove the prediction, or what "
     "each conv layer's filters fire on, per sample); attention for "
     "text/transformer models (per-token attention weights, per sample); or "
@@ -1198,7 +1137,7 @@ async def create_hpo_study_tool(
             "method": {
                 "type": "string",
                 "enum": [
-                    "permutation_importance", "shap", "grad_cam", "saliency",
+                    "permutation_importance", "shap", "grad_cam", "grad_cam_pp", "saliency",
                     "activation_maps", "attention", "embedding_projection",
                 ],
             },

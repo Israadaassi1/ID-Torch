@@ -14,7 +14,8 @@ import { StageMenu } from "@/components/stage-menu";
 import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { API_URL } from "@/lib/auth-store";
-import type { Stage } from "@/lib/registry";
+import { downloadAuthenticatedFile } from "@/lib/file-download";
+import { compareVersions, type ComparableVersion, type Stage } from "@/lib/registry";
 import { studioSocket } from "@/lib/ws";
 
 const STAGE_TONE: Record<string, Tone> = {
@@ -209,6 +210,7 @@ function RegistryModelCard({
   const queryClient = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const [announce, setAnnounce] = useState("");
+  const [compareIds, setCompareIds] = useState<Set<string>>(new Set());
 
   const versions = useQuery({
     queryKey: ["registry-versions", model.id],
@@ -351,19 +353,76 @@ function RegistryModelCard({
             onDeploy={() => deploy.mutate(v.id)}
             onRequestPromotion={() => requestPromotion.mutate(v.id)}
             onRejectPromotion={() => rejectPromotion.mutate(v.id)}
+            compareChecked={compareIds.has(v.id)}
+            onToggleCompare={() =>
+              setCompareIds((prev) => {
+                const next = new Set(prev);
+                if (next.has(v.id)) next.delete(v.id);
+                else next.add(v.id);
+                return next;
+              })
+            }
           />
         ))}
       </ul>
+      {compareIds.size >= 2 && versions.data && (
+        <VersionComparisonTable
+          versions={versions.data.filter((v) => compareIds.has(v.id))}
+          onClear={() => setCompareIds(new Set())}
+        />
+      )}
     </Card>
   );
 }
 
-type Version = {
-  id: string;
-  version: number;
-  stage: string;
+/** R3.6: side-by-side comparison of the versions checked above — metrics,
+ * architecture summary and checkpoint size, entirely from data the version
+ * list already fetched (lib/registry.ts's `compareVersions`). */
+function VersionComparisonTable({
+  versions,
+  onClear,
+}: {
+  versions: ComparableVersion[];
+  onClear: () => void;
+}) {
+  const ordered = [...versions].sort((a, b) => a.version - b.version);
+  const rows = compareVersions(ordered);
+  return (
+    <div className="mt-3 overflow-x-auto rounded-lg border border-white/8 p-3">
+      <div className="mb-2 flex items-center justify-between">
+        <h4 className="text-xs font-medium text-fg-secondary">
+          Comparing {ordered.map((v) => `v${v.version}`).join(", ")}
+        </h4>
+        <button className="text-xs text-fg-muted hover:text-fg-secondary" onClick={onClear}>
+          Clear
+        </button>
+      </div>
+      <table className="w-full text-xs">
+        <tbody>
+          {rows.map((row) => (
+            <tr key={row.label} className="border-t border-white/8 first:border-t-0">
+              <th className="py-1.5 pr-3 text-left font-medium text-fg-muted">{row.label}</th>
+              {row.values.map((value, i) => (
+                <td key={i} className="py-1.5 pr-3 font-mono text-fg">
+                  {value ?? "—"}
+                  {row.deltas && row.deltas[i] !== null && i > 0 && (
+                    <span className={row.deltas[i]! >= 0 ? "ml-1 text-success" : "ml-1 text-danger"}>
+                      ({row.deltas[i]! >= 0 ? "+" : ""}
+                      {row.deltas[i]!.toFixed(4)})
+                    </span>
+                  )}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+type Version = ComparableVersion & {
   run_id: string | null;
-  metrics: { value?: number } | null;
   promotion_requested_by: string | null;
 };
 
@@ -376,6 +435,8 @@ function VersionRow({
   onDeploy,
   onRequestPromotion,
   onRejectPromotion,
+  compareChecked,
+  onToggleCompare,
 }: {
   projectId: string;
   version: Version;
@@ -385,14 +446,33 @@ function VersionRow({
   onDeploy: () => void;
   onRequestPromotion: () => void;
   onRejectPromotion: () => void;
+  compareChecked: boolean;
+  onToggleCompare: () => void;
 }) {
   const [explainOpen, setExplainOpen] = useState(false);
   const [discussOpen, setDiscussOpen] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  const downloadCheckpoint = useMutation({
+    mutationFn: () =>
+      downloadAuthenticatedFile(
+        `/registry-versions/${version.id}/download`,
+        `model_v${version.version}.pt`,
+      ),
+    onError: (e) => setDownloadError(e instanceof Error ? e.message : errorMessage(e)),
+  });
 
   return (
     <li className="rounded-lg bg-elevated px-3 py-2">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={compareChecked}
+            onChange={onToggleCompare}
+            aria-label={`Select v${version.version} to compare`}
+            className="size-3.5 accent-primary"
+          />
           <span className="font-mono text-xs text-fg">v{version.version}</span>
           <Badge tone={STAGE_TONE[version.stage] ?? "default"}>{version.stage}</Badge>
           {version.metrics?.value != null && (
@@ -455,14 +535,17 @@ function VersionRow({
           >
             Deploy
           </button>
-          <a
-            className="rounded px-2 py-0.5 text-xs text-fg-secondary hover:bg-white/5"
-            href={`${API_URL}/api/v1/registry-versions/${version.id}/download`}
+          <button
+            className="rounded px-2 py-0.5 text-xs text-fg-secondary hover:bg-white/5 disabled:opacity-40"
+            title="Download checkpoint"
+            disabled={downloadCheckpoint.isPending}
+            onClick={() => downloadCheckpoint.mutate()}
           >
             ↓
-          </a>
+          </button>
         </div>
       </div>
+      <ErrorText>{downloadError}</ErrorText>
       {explainOpen && <ExplainPanel versionId={version.id} runId={version.run_id} />}
       {discussOpen && (
         <CommentsThread
@@ -515,6 +598,7 @@ function DeploymentCard({
     active_build_id: string | null;
     previous_build_id: string | null;
     rate_limit_per_minute: number | null;
+    sampling_rate: number;
   };
 }) {
   const queryClient = useQueryClient();
@@ -547,6 +631,12 @@ function DeploymentCard({
       setAnnounce(`${deployment.slug} stopped.`);
       void queryClient.invalidateQueries({ queryKey: ["deployments"] });
     },
+  });
+
+  const downloadBundle = useMutation({
+    mutationFn: () =>
+      downloadAuthenticatedFile(`/deployments/${deployment.id}/bundle`, `${deployment.slug}-self-host.zip`),
+    onSuccess: () => setAnnounce(`Downloaded ${deployment.slug}'s self-host bundle.`),
   });
 
   const mintKey = useMutation({
@@ -628,10 +718,35 @@ function DeploymentCard({
               >
                 Drift
               </button>
+              <button
+                className="rounded px-2 py-0.5 text-xs text-fg-secondary hover:bg-white/5 disabled:opacity-40"
+                title="Download a self-contained Dockerfile + server + weights bundle"
+                disabled={downloadBundle.isPending}
+                onClick={() => downloadBundle.mutate()}
+              >
+                {downloadBundle.isPending ? "Zipping…" : "Download bundle"}
+              </button>
+              <a
+                className="rounded px-2 py-0.5 text-xs text-fg-secondary hover:bg-white/5"
+                href={`${API_URL}/api/v1/endpoints/${deployment.slug}/openapi.json`}
+                target="_blank"
+                rel="noreferrer"
+                title="This endpoint's own OpenAPI document — for Swagger UI or client codegen"
+              >
+                API docs
+              </a>
             </>
           )}
         </div>
+        {downloadBundle.error && (
+          <ErrorText>
+            {downloadBundle.error instanceof Error
+              ? downloadBundle.error.message
+              : errorMessage(downloadBundle.error)}
+          </ErrorText>
+        )}
         <FailedBuildBanner deploymentId={deployment.id} activeBuildId={deployment.active_build_id} />
+        <ExportDetails deploymentId={deployment.id} activeBuildId={deployment.active_build_id} />
         {metrics.data && <MetricsRow metrics={metrics.data as Record<string, number>} />}
         {key && (
           <p className="mt-2 break-all rounded bg-elevated px-2 py-1 font-mono text-[11px] text-warning">
@@ -645,9 +760,18 @@ function DeploymentCard({
           current={deployment.rate_limit_per_minute}
           onAnnounce={setAnnounce}
         />
+        <SamplingRateControl
+          deploymentId={deployment.id}
+          slug={deployment.slug}
+          current={deployment.sampling_rate}
+          onAnnounce={setAnnounce}
+        />
         <KeysList deploymentId={deployment.id} onAnnounce={setAnnounce} />
         {tryOut && <TryEndpoint slug={deployment.slug} apiKey={key} />}
         {driftOpen && <DriftPanel deploymentId={deployment.id} />}
+        {deployment.status === "healthy" && (
+          <FeatureStatsToggle deploymentId={deployment.id} />
+        )}
       </Card>
     </motion.div>
   );
@@ -721,6 +845,138 @@ function RateLimitControl({
   );
 }
 
+function SamplingRateControl({
+  deploymentId,
+  slug,
+  current,
+  onAnnounce,
+}: {
+  deploymentId: string;
+  slug: string;
+  current: number;
+  onAnnounce: (message: string) => void;
+}) {
+  const queryClient = useQueryClient();
+  // Percent in the UI (easier to type than 0-1), fraction over the wire.
+  const [draft, setDraft] = useState(Math.round(current * 100).toString());
+
+  const setRate = useMutation({
+    mutationFn: async (rate: number) => {
+      const { error } = await api.PATCH("/api/v1/deployments/{deployment_id}/sampling-rate", {
+        params: { path: { deployment_id: deploymentId } },
+        body: { sampling_rate: rate },
+      });
+      if (error) throw error;
+    },
+    onSuccess: (_data, rate) => {
+      onAnnounce(
+        rate >= 1
+          ? `${slug} now logs every prediction.`
+          : `${slug} now logs about ${Math.round(rate * 100)}% of successful predictions (errors always logged).`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["deployments"] });
+    },
+  });
+
+  return (
+    <div className="mt-2 flex items-center gap-2 text-xs text-fg-secondary">
+      <span title="What fraction of successful predictions get logged for monitoring. Errors are always logged.">
+        Sampling
+      </span>
+      <input
+        type="number"
+        min={0}
+        max={100}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        className="w-16 rounded border border-white/10 bg-elevated px-2 py-0.5 text-xs text-fg"
+      />
+      <span className="text-fg-muted">%</span>
+      <button
+        className="rounded px-2 py-0.5 text-primary hover:bg-white/5 disabled:opacity-40"
+        disabled={setRate.isPending}
+        onClick={() => {
+          const pct = Math.min(100, Math.max(0, Number(draft) || 0));
+          setDraft(pct.toString());
+          setRate.mutate(pct / 100);
+        }}
+      >
+        Set
+      </button>
+    </div>
+  );
+}
+
+function FeatureStatsToggle({ deploymentId }: { deploymentId: string }) {
+  const [open, setOpen] = useState(false);
+  const stats = useQuery({
+    queryKey: ["feature-statistics", deploymentId],
+    enabled: open,
+    queryFn: async () => {
+      const { data, error } = await api.GET(
+        "/api/v1/deployments/{deployment_id}/feature-statistics",
+        { params: { path: { deployment_id: deploymentId } } },
+      );
+      if (error) throw error;
+      return data as {
+        feature_index: number;
+        count: number;
+        mean: number;
+        min: number;
+        max: number;
+        std: number;
+      }[];
+    },
+  });
+
+  return (
+    <div className="mt-2">
+      <button
+        className={`rounded px-2 py-0.5 text-xs hover:bg-white/5 ${
+          open ? "text-accent" : "text-fg-secondary"
+        }`}
+        onClick={() => setOpen((v) => !v)}
+      >
+        Feature statistics
+      </button>
+      {open && (
+        <div className="mt-1 overflow-x-auto">
+          {!stats.data || stats.data.length === 0 ? (
+            <p className="text-[11px] text-fg-muted">
+              No successful predictions in the last hour yet.
+            </p>
+          ) : (
+            <table className="w-full text-left text-[11px] text-fg-secondary">
+              <thead className="text-fg-muted">
+                <tr>
+                  <th className="pr-3">Feature</th>
+                  <th className="pr-3">Count</th>
+                  <th className="pr-3">Mean</th>
+                  <th className="pr-3">Min</th>
+                  <th className="pr-3">Max</th>
+                  <th>Std</th>
+                </tr>
+              </thead>
+              <tbody>
+                {stats.data.map((s) => (
+                  <tr key={s.feature_index}>
+                    <td className="pr-3 font-mono text-fg">{s.feature_index}</td>
+                    <td className="pr-3">{s.count}</td>
+                    <td className="pr-3">{s.mean}</td>
+                    <td className="pr-3">{s.min}</td>
+                    <td className="pr-3">{s.max}</td>
+                    <td>{s.std}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function FailedBuildBanner({
   deploymentId,
   activeBuildId,
@@ -749,6 +1005,93 @@ function FailedBuildBanner({
     <p className="mt-2 rounded bg-danger/10 px-2 py-1 text-xs text-danger">
       Last redeploy failed — still serving the previous version. {latest.error}
     </p>
+  );
+}
+
+/** R3.3 export UI: the parity report build.py has always computed
+ * (torchscript_parity_max_abs, onnx_parity_max_abs, onnx_included,
+ * output_shape) but never rendered, plus direct downloads for the raw
+ * exported files — the self-host bundle (FR-13.6) already covers "give me
+ * everything zipped", this is "give me just the TorchScript/ONNX file". */
+function ExportDetails({
+  deploymentId,
+  activeBuildId,
+}: {
+  deploymentId: string;
+  activeBuildId: string | null;
+}) {
+  const builds = useQuery({
+    queryKey: ["deployment-builds", deploymentId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/deployments/{deployment_id}/builds", {
+        params: { path: { deployment_id: deploymentId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  const build = builds.data?.find((b) => b.id === activeBuildId) ?? builds.data?.find((b) => b.status === "ready");
+
+  const downloadTorchscript = useMutation({
+    mutationFn: () =>
+      downloadAuthenticatedFile(
+        `/deployments/${deploymentId}/builds/${build?.id}/torchscript`,
+        "model.ts",
+      ),
+  });
+  const downloadOnnx = useMutation({
+    mutationFn: () =>
+      downloadAuthenticatedFile(`/deployments/${deploymentId}/builds/${build?.id}/onnx`, "model.onnx"),
+  });
+
+  if (!build) return null;
+  const report = (build.smoke_report ?? {}) as Record<string, unknown>;
+  const tsParity = typeof report.torchscript_parity_max_abs === "number" ? report.torchscript_parity_max_abs : null;
+  const onnxParity = typeof report.onnx_parity_max_abs === "number" ? report.onnx_parity_max_abs : null;
+
+  return (
+    <details className="mt-2 text-xs text-fg-secondary">
+      <summary className="cursor-pointer select-none text-fg-muted">Export details</summary>
+      <dl className="mt-1.5 flex flex-col gap-1 pl-3">
+        {tsParity !== null && (
+          <div>
+            <dt className="inline text-fg-muted">TorchScript parity: </dt>
+            <dd className="inline font-mono">{tsParity.toExponential(2)}</dd>
+          </div>
+        )}
+        <div>
+          <dt className="inline text-fg-muted">ONNX: </dt>
+          <dd className="inline">
+            {build.has_onnx
+              ? `included${onnxParity !== null ? ` (parity ${onnxParity.toExponential(2)})` : ""}`
+              : onnxParity !== null
+                ? "excluded — failed parity verification"
+                : "not exported for this model"}
+          </dd>
+        </div>
+        <div className="flex gap-3 pt-1">
+          {build.has_torchscript && (
+            <button
+              className="text-accent hover:underline disabled:opacity-40"
+              disabled={downloadTorchscript.isPending}
+              onClick={() => downloadTorchscript.mutate()}
+            >
+              Download model.ts
+            </button>
+          )}
+          {build.has_onnx && (
+            <button
+              className="text-accent hover:underline disabled:opacity-40"
+              disabled={downloadOnnx.isPending}
+              onClick={() => downloadOnnx.mutate()}
+            >
+              Download model.onnx
+            </button>
+          )}
+        </div>
+      </dl>
+    </details>
   );
 }
 
@@ -823,8 +1166,12 @@ function MetricsRow({ metrics }: { metrics: Record<string, number> }) {
   return (
     <div className="mt-2 flex flex-wrap gap-3 text-[11px] text-fg-muted">
       <span>{metrics.total_predictions} preds</span>
+      <span title="Requests in the last hour, per minute">
+        {metrics.requests_per_minute ?? 0}/min
+      </span>
       <span>p50 {metrics.p50_ms}ms</span>
       <span>p95 {metrics.p95_ms}ms</span>
+      <span>p99 {metrics.p99_ms}ms</span>
       {(metrics.errors_window ?? 0) > 0 && (
         <span className="text-danger">{metrics.errors_window} err</span>
       )}

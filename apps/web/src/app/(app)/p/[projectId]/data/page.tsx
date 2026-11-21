@@ -7,14 +7,17 @@ import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
 import { Discussion } from "@/components/discussion";
+import { LineChart, SERIES_COLORS } from "@/components/line-chart";
 import { datasetVersionMessage, LiveRegion } from "@/components/live-region";
 import { SplitsCard } from "@/components/splits-card";
+import { stratifyAvailability } from "@/lib/splits";
+import { useSvgPngExport } from "@/lib/use-chart-export";
 import { SummaryFacts } from "@/components/summary-facts";
 import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
 import { API_URL, useAuth } from "@/lib/auth-store";
 import { columnStats, formatStat, type ColumnStats } from "@/lib/dataset-summary";
-import { uploadDatasetFile } from "@/lib/upload";
+import { uploadDatasetFile, uploadDatasetFolder } from "@/lib/upload";
 import { studioSocket } from "@/lib/ws";
 
 type Severity = "info" | "warning" | "critical";
@@ -31,6 +34,11 @@ const STATUS_TONE: Record<string, Tone> = {
   ready: "success",
   failed: "danger",
 };
+
+// Mirrors studio_api.datasets.fetch.SUPPORTED_TORCHVISION_DATASETS — kept
+// in sync by hand since this is a fixed, rarely-changing allowlist, not
+// something worth a dedicated endpoint just to avoid the duplication.
+const TORCHVISION_DATASETS = ["MNIST", "FashionMNIST", "KMNIST", "CIFAR10", "CIFAR100"];
 
 export default function DataStudioPage() {
   const { projectId } = useParams<{ projectId: string }>();
@@ -111,12 +119,13 @@ function DatasetList({
   const queryClient = useQueryClient();
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [source, setSource] = useState<"upload" | "url" | "torchvision">("upload");
 
   const create = useMutation({
-    mutationFn: async (name: string) => {
+    mutationFn: async (body: { name: string; source: "upload" | "url" | "torchvision"; source_ref: string | null }) => {
       const { data, error } = await api.POST("/api/v1/projects/{project_id}/datasets", {
         params: { path: { project_id: projectId } },
-        body: { name, source: "upload" },
+        body,
       });
       if (error) throw error;
       return data;
@@ -124,6 +133,7 @@ function DatasetList({
     onSuccess: (data) => {
       setCreating(false);
       setError(null);
+      setSource("upload");
       void queryClient.invalidateQueries({ queryKey: ["datasets", projectId] });
       onSelect(data.id);
     },
@@ -140,12 +150,55 @@ function DatasetList({
       </div>
       {creating && (
         <form
+          className="flex flex-col gap-1.5"
           onSubmit={(e) => {
             e.preventDefault();
-            create.mutate(String(new FormData(e.currentTarget).get("name")));
+            const form = new FormData(e.currentTarget);
+            create.mutate({
+              name: String(form.get("name")),
+              source,
+              source_ref: source === "upload" ? null : String(form.get("source_ref") || ""),
+            });
           }}
         >
           <Input name="name" placeholder="Dataset name" required autoFocus />
+          <select
+            className="rounded-md border border-white/10 bg-elevated px-2 py-1.5 text-xs text-fg-secondary"
+            value={source}
+            onChange={(e) => setSource(e.target.value as typeof source)}
+          >
+            <option value="upload">Upload a file</option>
+            <option value="url">From a URL</option>
+            <option value="torchvision">Torchvision built-in</option>
+          </select>
+          {source === "url" && (
+            <Input
+              name="source_ref"
+              placeholder="https://example.com/data.csv"
+              type="url"
+              required
+            />
+          )}
+          {source === "torchvision" && (
+            <select
+              name="source_ref"
+              required
+              defaultValue=""
+              className="rounded-md border border-white/10 bg-elevated px-2 py-1.5 text-xs text-fg-secondary"
+            >
+              <option value="" disabled>
+                Choose a dataset…
+              </option>
+              {TORCHVISION_DATASETS.map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                </option>
+              ))}
+            </select>
+          )}
+          <Button type="submit" disabled={create.isPending}>
+            {create.isPending ? "Creating…" : "Create"}
+          </Button>
           <ErrorText>{error}</ErrorText>
         </form>
       )}
@@ -177,7 +230,7 @@ function DatasetDetail({
   onSelectVersion,
 }: {
   projectId: string;
-  dataset: { id: string; name: string; modality: string | null };
+  dataset: { id: string; name: string; modality: string | null; source: string; source_ref: string | null };
   selectedVersion: string | null;
   onSelectVersion: (id: string) => void;
 }) {
@@ -198,8 +251,17 @@ function DatasetDetail({
   return (
     <div className="flex flex-col gap-6">
       <div className="flex items-center justify-between">
-        <h2 className="text-lg font-semibold text-fg">{dataset.name}</h2>
-        <UploadButton datasetId={dataset.id} />
+        <div className="flex items-center gap-2">
+          <h2 className="text-lg font-semibold text-fg">{dataset.name}</h2>
+          {dataset.source !== "upload" && (
+            <span title={dataset.source_ref ?? undefined}>
+              <Badge>
+                {dataset.source === "url" ? "from URL" : `torchvision: ${dataset.source_ref}`}
+              </Badge>
+            </span>
+          )}
+        </div>
+        {dataset.source === "upload" && <UploadButton datasetId={dataset.id} />}
       </div>
 
       {versions.data && versions.data.length > 0 && (
@@ -237,16 +299,17 @@ function DatasetDetail({
 function UploadButton({ datasetId }: { datasetId: string }) {
   const queryClient = useQueryClient();
   const inputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const [progress, setProgress] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [announce, setAnnounce] = useState("");
 
-  async function onFile(file: File) {
+  async function run(label: string, upload: (onProgress: (f: number) => void) => Promise<string>) {
     setError(null);
     setProgress(0);
-    setAnnounce(`Uploading ${file.name}…`);
+    setAnnounce(`Uploading ${label}…`);
     try {
-      await uploadDatasetFile(datasetId, file, setProgress);
+      await upload(setProgress);
       setAnnounce("Upload complete. Analyzing the file…");
       void queryClient.invalidateQueries({ queryKey: ["versions", datasetId] });
     } catch (err) {
@@ -272,7 +335,12 @@ function UploadButton({ datasetId }: { datasetId: string }) {
           <span className="text-xs text-fg-muted">{Math.round(progress * 100)}%</span>
         </div>
       ) : (
-        <Button onClick={() => inputRef.current?.click()}>Upload file</Button>
+        <>
+          <Button onClick={() => inputRef.current?.click()}>Upload file</Button>
+          <Button variant="ghost" onClick={() => folderInputRef.current?.click()}>
+            Upload folder
+          </Button>
+        </>
       )}
       <input
         ref={inputRef}
@@ -281,7 +349,31 @@ function UploadButton({ datasetId }: { datasetId: string }) {
         accept=".csv,.json,.jsonl,.zip,.txt,.md,.wav,.mp3,.flac,.mp4,.png,.jpg,.jpeg,.webp"
         onChange={(e) => {
           const file = e.target.files?.[0];
-          if (file) void onFile(file);
+          if (file) void run(file.name, (onProgress) => uploadDatasetFile(datasetId, file, onProgress));
+          e.target.value = "";
+        }}
+      />
+      {/* webkitdirectory isn't in the DOM lib types yet — set it imperatively. */}
+      <input
+        ref={(el) => {
+          folderInputRef.current = el;
+          if (el) {
+            el.setAttribute("webkitdirectory", "");
+            el.setAttribute("directory", "");
+          }
+        }}
+        type="file"
+        hidden
+        multiple
+        onChange={(e) => {
+          const files = e.target.files;
+          if (files && files.length > 0) {
+            const first = files[0] as File & { webkitRelativePath?: string };
+            const root = first.webkitRelativePath?.split("/")[0] || "folder";
+            void run(`${root}/ (${files.length} files)`, (onProgress) =>
+              uploadDatasetFolder(datasetId, files, root, onProgress),
+            );
+          }
           e.target.value = "";
         }}
       />
@@ -384,6 +476,7 @@ function VersionDetail({
         versionId={version.id}
         numSamples={version.num_samples}
         splits={version.splits}
+        stratify={stratifyAvailability(analysis.data?.summary, version.schema_info)}
         onCreated={onSelectVersion}
       />
 
@@ -416,6 +509,17 @@ type ChartPayload = {
   values?: number[];
   bin_edges?: number[];
   counts?: number[];
+  matrix?: number[][];
+  classes?: { label: string; samples: { name: string; thumbnail_png: string }[] }[];
+  x_label?: string;
+  timestamps?: string[];
+  series?: { label: string; values: (number | null)[] }[];
+  points_total?: number;
+  columns?: string[];
+  explained_variance?: number[];
+  points?: { x: number; y: number; label: string | null }[];
+  rows_total?: number;
+  rows_used?: number;
 };
 
 function ChartsSection({
@@ -449,13 +553,44 @@ function ChartsSection({
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       {charts.data.map((chart) => (
-        <Card key={chart.key} className="p-4">
+        <Card
+          key={chart.key}
+          className={`p-4 ${
+            ["heatmap", "gallery", "timeseries", "projection"].includes(chart.type)
+              ? "lg:col-span-2"
+              : ""
+          }`}
+        >
           <h3 className="mb-3 text-sm font-medium text-fg-secondary">{chart.title}</h3>
           {chart.type === "bar" && chart.labels && chart.values && (
             <BarList labels={chart.labels} values={chart.values} />
           )}
           {chart.type === "histogram" && chart.counts && chart.bin_edges && (
             <Histogram counts={chart.counts} edges={chart.bin_edges} />
+          )}
+          {chart.type === "heatmap" && chart.labels && chart.matrix && (
+            <Heatmap labels={chart.labels} matrix={chart.matrix} />
+          )}
+          {chart.type === "gallery" && chart.classes && (
+            <ImageGallery classes={chart.classes} />
+          )}
+          {chart.type === "timeseries" && chart.timestamps && chart.series && (
+            <TimeSeries
+              timestamps={chart.timestamps}
+              series={chart.series}
+              xLabel={chart.x_label ?? "time"}
+              title={chart.title}
+              pointsTotal={chart.points_total}
+            />
+          )}
+          {chart.type === "projection" && chart.points && (
+            <FeatureProjection
+              points={chart.points}
+              explainedVariance={chart.explained_variance ?? []}
+              columns={chart.columns ?? []}
+              rowsTotal={chart.rows_total}
+              rowsUsed={chart.rows_used}
+            />
           )}
         </Card>
       ))}
@@ -503,6 +638,245 @@ function Histogram({ counts, edges }: { counts: number[]; edges: number[] }) {
         <span>{fmt(edges[0])}</span>
         <span>{fmt(edges[edges.length - 1])}</span>
       </div>
+    </div>
+  );
+}
+
+/** R4.5: a pairwise correlation matrix. Color is a redundant cue, not the
+ * only one — every cell also shows its numeric value, so this stays
+ * readable without relying on color at all (NFR-5). Positive correlation
+ * tints toward primary, negative toward danger; strength sets opacity. */
+/** A dataset numeric column plotted against its own time axis. Reuses the
+ *  shared LineChart (and with it the PNG export, spoken summary and
+ *  data-table fallback) by mapping timestamps to epoch milliseconds for
+ *  positioning, passing a date formatter so the accessible fallback reads as
+ *  dates rather than epoch integers. */
+function TimeSeries({
+  timestamps,
+  series,
+  xLabel,
+  title,
+  pointsTotal,
+}: {
+  timestamps: string[];
+  series: { label: string; values: (number | null)[] }[];
+  xLabel: string;
+  title: string;
+  pointsTotal?: number;
+}) {
+  const xs = timestamps.map((t) => new Date(t).getTime());
+  const chartSeries = series.map((s) => ({
+    label: s.label,
+    // A null is a gap, not a zero: drop the point rather than invent one.
+    points: s.values
+      .map((v, i) => [xs[i], v] as [number, number | null])
+      .filter((pt): pt is [number, number] => pt[1] !== null && Number.isFinite(pt[0])),
+  }));
+  const formatStamp = (x: number) => new Date(x).toISOString().slice(0, 16).replace("T", " ");
+  return (
+    <div>
+      <LineChart series={chartSeries} title={title} xLabel={xLabel} xFormat={formatStamp} />
+      {pointsTotal !== undefined && pointsTotal > timestamps.length && (
+        <p className="mt-1 text-xs text-fg-muted">
+          Showing {timestamps.length} of {pointsTotal} rows, evenly sampled across the full
+          time span.
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** 2-D PCA of the dataset own feature space. Deliberately distinct from the
+ *  Explain page embedding projection, which projects a trained model
+ *  activations: the title says which one this is, and the explained-variance
+ *  figures say how much of the data the picture accounts for. */
+function FeatureProjection({
+  points,
+  explainedVariance,
+  columns,
+  rowsTotal,
+  rowsUsed,
+}: {
+  points: { x: number; y: number; label: string | null }[];
+  explainedVariance: number[];
+  columns: string[];
+  rowsTotal?: number;
+  rowsUsed?: number;
+}) {
+  const labels = [...new Set(points.map((pt) => pt.label).filter((l): l is string => l !== null))];
+  const xs = points.map((pt) => pt.x);
+  const ys = points.map((pt) => pt.y);
+  const xMin = Math.min(...xs);
+  const xMax = Math.max(...xs);
+  const yMin = Math.min(...ys);
+  const yMax = Math.max(...ys);
+  const xSpan = xMax - xMin || 1;
+  const ySpan = yMax - yMin || 1;
+  const width = 560;
+  const height = 280;
+  const pad = 12;
+  const toX = (x: number) => pad + ((x - xMin) / xSpan) * (width - 2 * pad);
+  const toY = (y: number) => height - pad - ((y - yMin) / ySpan) * (height - 2 * pad);
+  const variance = explainedVariance.map((v) => `${(v * 100).toFixed(1)}%`);
+  // R4.5's last remaining piece: the scatter is SVG like the line charts, so
+  // it exports through the same helper. The image gallery is the one chart
+  // type this cannot apply to, being raster already.
+  const { svgRef, exportError, exportPng } = useSvgPngExport(
+    "feature projection",
+    width,
+    height,
+  );
+
+  return (
+    <div>
+      <svg
+        ref={svgRef}
+        viewBox={`0 0 ${width} ${height}`}
+        className="w-full"
+        role="img"
+        aria-label={`PCA projection of ${columns.length} numeric columns, ${points.length} points`}
+      >
+        {points.map((pt, i) => {
+          const index = pt.label === null ? -1 : labels.indexOf(pt.label);
+          const fill =
+            index < 0 ? "var(--color-fg-muted)" : SERIES_COLORS[index % SERIES_COLORS.length];
+          // Shape varies with the class as well as colour, so the classes stay
+          // distinguishable without relying on colour alone (NFR-5).
+          const shape = index < 0 ? 0 : index % 3;
+          const cx = toX(pt.x);
+          const cy = toY(pt.y);
+          if (shape === 1) {
+            return (
+              <rect key={i} x={cx - 2.5} y={cy - 2.5} width={5} height={5} fill={fill} opacity={0.75} />
+            );
+          }
+          if (shape === 2) {
+            return (
+              <polygon
+                key={i}
+                points={`${cx},${cy - 3} ${cx + 3},${cy + 3} ${cx - 3},${cy + 3}`}
+                fill={fill}
+                opacity={0.75}
+              />
+            );
+          }
+          return <circle key={i} cx={cx} cy={cy} r={2.5} fill={fill} opacity={0.75} />;
+        })}
+      </svg>
+      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-fg-secondary">
+        {labels.map((label, i) => (
+          <span key={label} className="flex items-center gap-1.5">
+            <span
+              className="inline-block size-2"
+              style={{
+                background: SERIES_COLORS[i % SERIES_COLORS.length],
+                borderRadius: i % 3 === 0 ? "9999px" : undefined,
+                clipPath: i % 3 === 2 ? "polygon(50% 0, 100% 100%, 0 100%)" : undefined,
+              }}
+            />
+            {label} <span className="text-fg-muted">({SHAPE_NAMES[i % 3]})</span>
+          </span>
+        ))}
+        <button
+          type="button"
+          onClick={() => void exportPng()}
+          className="ml-auto text-[10px] text-fg-muted hover:text-fg-secondary"
+        >
+          Download PNG
+        </button>
+      </div>
+      <ErrorText>{exportError}</ErrorText>
+      {variance.length === 2 && (
+        <p className="mt-1 text-xs text-fg-muted">
+          Component 1 explains {variance[0]} of the variance, component 2 {variance[1]}, from{" "}
+          {columns.length} numeric column{columns.length === 1 ? "" : "s"}
+          {rowsUsed !== undefined && rowsTotal !== undefined && rowsUsed < rowsTotal
+            ? `, over the ${rowsUsed} of ${rowsTotal} rows with no missing values`
+            : ""}
+          .
+        </p>
+      )}
+    </div>
+  );
+}
+
+const SHAPE_NAMES = ["circle", "square", "triangle"];
+
+function ImageGallery({
+  classes,
+}: {
+  classes: { label: string; samples: { name: string; thumbnail_png: string }[] }[];
+}) {
+  return (
+    <div className="flex flex-col gap-4">
+      {classes.map((entry) => (
+        <div key={entry.label} className="flex flex-col gap-2">
+          <h4 className="font-mono text-xs text-fg-muted">
+            {entry.label}{" "}
+            <span className="text-fg-muted/70">
+              ({entry.samples.length} shown)
+            </span>
+          </h4>
+          <ul className="flex flex-wrap gap-2">
+            {entry.samples.map((sample) => (
+              <li key={sample.name}>
+                {/* Thumbnails are inlined data: URIs from the stored chart,
+                    so next/image would have nothing to optimize. */}
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={sample.thumbnail_png}
+                  alt={`Sample from class ${entry.label}: ${sample.name}`}
+                  title={sample.name}
+                  className="size-16 rounded border border-white/10 object-contain bg-white/5"
+                />
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Heatmap({ labels, matrix }: { labels: string[]; matrix: number[][] }) {
+  const cellColor = (value: number) => {
+    const intensity = Math.min(1, Math.abs(value));
+    const tone = value >= 0 ? "var(--color-primary)" : "var(--color-danger)";
+    return { backgroundColor: tone, opacity: 0.15 + intensity * 0.6 };
+  };
+  return (
+    <div className="overflow-x-auto">
+      <table className="border-collapse text-xs">
+        <thead>
+          <tr>
+            <th className="p-1" />
+            {labels.map((label) => (
+              <th key={label} className="p-1 font-mono text-[10px] text-fg-muted" title={label}>
+                {label.length > 6 ? `${label.slice(0, 5)}…` : label}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {matrix.map((row, i) => (
+            <tr key={labels[i]}>
+              <th className="pr-2 text-right font-mono text-[10px] text-fg-muted" title={labels[i]}>
+                {labels[i].length > 8 ? `${labels[i].slice(0, 7)}…` : labels[i]}
+              </th>
+              {row.map((value, j) => (
+                <td
+                  key={labels[j]}
+                  title={`${labels[i]} × ${labels[j]}: ${value.toFixed(2)}`}
+                  className="size-10 border border-white/5 text-center font-mono text-[10px] text-fg"
+                  style={cellColor(value)}
+                >
+                  {value.toFixed(2)}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }

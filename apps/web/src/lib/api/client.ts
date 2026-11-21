@@ -20,7 +20,9 @@ api.use({
   },
 });
 
-export type ApiError = { error: { code: string; message: string } };
+export type ApiError = {
+  error: { code: string; message: string; details?: Record<string, unknown> };
+};
 
 export function errorMessage(err: unknown): string {
   if (err && typeof err === "object" && "error" in err) {
@@ -28,4 +30,14 @@ export function errorMessage(err: unknown): string {
     return e.error.message ?? e.error.code;
   }
   return "Something went wrong.";
+}
+
+/** The structured extra fields an ApiError may carry (e.g. a sandbox
+ * gate's lint_output/test_output) — null when there aren't any. */
+export function errorDetails(err: unknown): Record<string, unknown> | null {
+  if (err && typeof err === "object" && "error" in err) {
+    const details = (err as ApiError).error.details;
+    return details && Object.keys(details).length > 0 ? details : null;
+  }
+  return null;
 }

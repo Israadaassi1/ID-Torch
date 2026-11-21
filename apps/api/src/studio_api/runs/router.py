@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api import quotas
 from studio_api.auth.deps import CurrentUser
 from studio_api.db import get_session
 from studio_api.errors import ApiError
@@ -159,6 +160,7 @@ async def create_run(body: CreateRunRequest, ctx: ProjectEditor) -> RunResponse:
     if dataset is None or dataset.project_id != ctx.project.id:
         raise ApiError("resource.not_found", "Dataset version not found.", 404)
 
+    await quotas.check_training_quota(ctx.session, ctx.project.id)
     run = Run(
         project_id=ctx.project.id,
         ml_model_id=model.id,
@@ -226,6 +228,7 @@ async def reproduce_run(run_id: uuid.UUID, user: CurrentUser, session: Session) 
     and seed (FR-8.5). Model versions are immutable, so pinning the same
     version_id reproduces the exact code snapshot."""
     source = await _resolve_run(session, run_id, user.id, Role.editor)
+    await quotas.check_training_quota(session, source.project_id)
     run = Run(
         project_id=source.project_id,
         ml_model_id=source.ml_model_id,
@@ -288,6 +291,7 @@ async def apply_fix(
             "validation.failed", "This fix has no applyable configuration change.", 422
         )
 
+    await quotas.check_training_quota(session, source.project_id)
     run = Run(
         project_id=source.project_id,
         ml_model_id=source.ml_model_id,

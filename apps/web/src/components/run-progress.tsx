@@ -1,7 +1,12 @@
 "use client";
 
 import { Card } from "@/components/ui";
-import { formatDuration, type BestEpoch, type RunProgress } from "@/lib/training-progress";
+import {
+  formatDuration,
+  type BestEpoch,
+  type RunProgress,
+  type SysGauges,
+} from "@/lib/training-progress";
 
 const BAR_TONE: Record<string, string> = {
   succeeded: "bg-success",
@@ -17,10 +22,12 @@ export function RunProgressCard({
   progress,
   best,
   status,
+  sys,
 }: {
   progress: RunProgress;
   best: BestEpoch | null;
   status: string;
+  sys?: SysGauges;
 }) {
   // Nothing to show for a run that hasn't produced an epoch and has no plan.
   if (progress.done === 0 && progress.total === null) return null;
@@ -70,6 +77,28 @@ export function RunProgressCard({
           )}
         </p>
       )}
+
+      {sys && (sys.lr !== null || sys.gradNorm !== null || sys.throughput !== null || sys.gpuMemoryMb !== null) && (
+        <dl className="mt-3 flex flex-wrap gap-x-5 gap-y-1 border-t border-white/8 pt-3 text-xs">
+          {sys.lr !== null && <SysGauge label="LR" value={sys.lr.toExponential(2)} />}
+          {sys.gradNorm !== null && <SysGauge label="Grad norm" value={sys.gradNorm.toFixed(4)} />}
+          {sys.throughput !== null && (
+            <SysGauge label="Throughput" value={`${sys.throughput.toFixed(1)}/s`} />
+          )}
+          {sys.gpuMemoryMb !== null && (
+            <SysGauge label="GPU mem" value={`${sys.gpuMemoryMb.toFixed(0)} MB`} />
+          )}
+        </dl>
+      )}
     </Card>
+  );
+}
+
+function SysGauge({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-baseline gap-1.5">
+      <dt className="text-fg-muted">{label}</dt>
+      <dd className="font-mono text-fg-secondary">{value}</dd>
+    </div>
   );
 }

@@ -34,6 +34,33 @@ dependencies = [
     "pytest>=8.2",
     "shap>=0.46",
     "captum>=0.7",
+    # Runtime deps, not dev tooling: deploy/build_script.py exports ONNX and
+    # verifies its parity before shipping it (R3.3) — `onnx` writes the
+    # protobuf file (torch.onnx.export's legacy exporter needs it even
+    # though nothing in this codebase imports it by name) and `onnxruntime`
+    # loads it back for the parity check. Previously neither was declared,
+    # so neither was ever installed anywhere this lockfile governs and no
+    # build's ONNX parity was ever actually checked.
+    "onnx>=1.17",
+    "onnxruntime>=1.20",
+    # R4.1: torchvision built-in datasets (MNIST/CIFAR/...) as a dataset
+    # source, alongside URL and upload.
+    "torchvision>=0.22",
+    # R8.2 observability. Unconditional imports in observability.py, not
+    # optional ones: both sinks stay dormant until their setting is filled in,
+    # but the code must fail loudly at import if the library is missing rather
+    # than silently never reporting — which is how an undeclared `onnx` left
+    # ONNX export unexercised everywhere (see the note above).
+    "sentry-sdk>=2.40",
+    "opentelemetry-sdk>=1.45",
+    # OTLP over HTTP only. The grpc exporter is a second, heavier transport for
+    # the same protocol and nothing here needs it.
+    "opentelemetry-exporter-otlp-proto-http>=1.45",
+    # The instrumentation packages version separately from the SDK (0.x b
+    # releases); the bound has to name a prerelease or resolvers exclude them.
+    "opentelemetry-instrumentation-celery>=0.66b2",
+    "opentelemetry-instrumentation-fastapi>=0.66b2",
+    "opentelemetry-instrumentation-sqlalchemy>=0.66b2",
 ]
 
 [tool.uv.sources]
@@ -41,6 +68,7 @@ studio-ir = { path = "../../packages/ir", editable = true }
 # CPU-only torch: this platform trains/tests on CPU and the CPU tier image
 # (studio-worker-cpu) has no GPU. Avoids ~2 GB of CUDA wheels.
 torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
@@ -81,7 +109,10 @@ packages = ["studio_api"]
 
 [[tool.mypy.overrides]]
 # Celery ships no type stubs; keep its blast radius to the two files that use it.
-module = ["celery", "celery.*", "sklearn.*", "optuna.*", "shap", "shap.*", "captum", "captum.*"]
+module = [
+    "celery", "celery.*", "sklearn.*", "optuna.*", "shap", "shap.*", "captum", "captum.*",
+    "torchvision", "torchvision.*",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

@@ -52,3 +52,80 @@ export function stageActions(version: StageVersion, siblings: readonly StageVers
 export function productionVersion<T extends StageVersion>(versions: readonly T[]): T | undefined {
   return versions.find((v) => v.stage === "production");
 }
+
+/** R3.6: side-by-side version comparison, built entirely from fields the
+ * registry already returns (`signature` — an architecture summary set at
+ * registration time, studio_api/registry/service.py's `_infer_signature` —
+ * and `metrics`, the registered run's headline metric) — no new endpoint. */
+export type ComparableVersion = {
+  id: string;
+  version: number;
+  stage: string;
+  created_at: string;
+  size_bytes: number | null;
+  // The generated API type for both fields is a plain string-keyed record
+  // (FastAPI/Pydantic erase dict[str, Any] to that), so values are read
+  // defensively below rather than trusted at the type level.
+  signature: Record<string, unknown> | null;
+  metrics: Record<string, unknown> | null;
+};
+
+export type ComparisonRow = {
+  label: string;
+  /** One cell per compared version, same order as the input list. */
+  values: (string | number | null)[];
+  /** Only set for metric rows: each value's difference from the first
+   * version's value, so a reader doesn't have to do the subtraction. */
+  deltas?: (number | null)[];
+};
+
+function formatShape(shape: unknown): string | null {
+  return Array.isArray(shape) ? `[${shape.join(", ")}]` : null;
+}
+
+function numberOrNull(value: unknown): number | null {
+  return typeof value === "number" ? value : null;
+}
+
+function stringOrUndefined(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+export function compareVersions(versions: readonly ComparableVersion[]): ComparisonRow[] {
+  if (versions.length < 2) return [];
+
+  const rows: ComparisonRow[] = [
+    { label: "Version", values: versions.map((v) => `v${v.version}`) },
+    { label: "Stage", values: versions.map((v) => v.stage) },
+    { label: "Registered", values: versions.map((v) => v.created_at) },
+    {
+      label: "Parameters",
+      values: versions.map((v) => numberOrNull(v.signature?.total_params)),
+    },
+    {
+      label: "Input shape",
+      values: versions.map((v) => formatShape(v.signature?.input_shape)),
+    },
+    {
+      label: "Output shape",
+      values: versions.map((v) => formatShape(v.signature?.output_shape)),
+    },
+    { label: "Checkpoint size", values: versions.map((v) => v.size_bytes) },
+  ];
+
+  // One row per distinct headline metric name seen across the selected
+  // versions — usually one (every version of the same model tends to
+  // optimize the same metric), but never assumed.
+  const metricNameOf = (v: ComparableVersion) => stringOrUndefined(v.metrics?.name);
+  const metricNames = [...new Set(versions.map(metricNameOf).filter((n): n is string => !!n))];
+  for (const name of metricNames) {
+    const values = versions.map((v) =>
+      metricNameOf(v) === name ? numberOrNull(v.metrics?.value) : null,
+    );
+    const base = values.find((v): v is number => v !== null) ?? null;
+    const deltas = values.map((v) => (v === null || base === null ? null : v - base));
+    rows.push({ label: name, values, deltas });
+  }
+
+  return rows;
+}

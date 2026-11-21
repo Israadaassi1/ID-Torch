@@ -1,16 +1,23 @@
 "use client";
 
-import Editor from "@monaco-editor/react";
+import Editor, { type OnMount } from "@monaco-editor/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { zipSync } from "fflate";
 import { useParams, useSearchParams } from "next/navigation";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 
 import { commentsQueryKey, CommentsThread, fetchComments } from "@/components/comments";
+import { AiCodeEdit } from "@/components/ai-code-edit";
 import { LayerExplainer } from "@/components/layer-explainer";
 import { LiveRegion } from "@/components/live-region";
 import { ModelBuilder } from "@/components/model-builder";
 import { Badge, Button, Card, ErrorText, Input } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api/client";
+import { api, errorDetails, errorMessage } from "@/lib/api/client";
+import {
+  layerTypeAtLine,
+  modelCodeDiagnostics,
+  type CodeDiagnostic,
+} from "@/lib/code-diagnostics";
 import { irFromJson, type ModelIr } from "@/lib/ir";
 import { resolveSelection, type Pick } from "@/lib/selection";
 import { studioSocket } from "@/lib/ws";
@@ -247,7 +254,7 @@ function ModelDetail({
   task: string;
 }) {
   const queryClient = useQueryClient();
-  const [tab, setTab] = useState<"code" | "structure" | "builder">("code");
+  const [tab, setTab] = useState<"code" | "structure" | "builder" | "project">("code");
   const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
 
   const versions = useQuery({
@@ -293,7 +300,7 @@ function ModelDetail({
           ))}
         </div>
         <div className="flex gap-1 rounded-lg border border-white/10 p-0.5">
-          {(["code", "structure", "builder"] as const).map((t) => (
+          {(["code", "structure", "builder", "project"] as const).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
@@ -328,6 +335,16 @@ function ModelDetail({
           name={name}
           ir={irFromJson(active.ir)}
           onSaved={() => {
+            void queryClient.invalidateQueries({ queryKey: ["model-versions", modelId] });
+            setSelectedVersion(null); // jump to the newest version
+          }}
+        />
+      )}
+      {active && tab === "project" && (
+        <ProjectTab
+          projectId={projectId}
+          modelId={modelId}
+          onGenerated={() => {
             void queryClient.invalidateQueries({ queryKey: ["model-versions", modelId] });
             setSelectedVersion(null); // jump to the newest version
           }}
@@ -399,6 +416,55 @@ function CodeTab({
   const source = buffer ?? files.data?.["model.py"] ?? "";
   const dirty = buffer !== null && buffer !== files.data?.["model.py"];
 
+  // Monaco's own handles. Kept in refs because markers are pushed onto the
+  // model imperatively; `editorReady` is the state that actually re-runs the
+  // effect, since mutating a ref never would.
+  const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
+  const monacoRef = useRef<Parameters<OnMount>[1] | null>(null);
+  const [editorReady, setEditorReady] = useState(false);
+
+  // Recomputed as the buffer changes, so a shape error appears while typing
+  // rather than only after a rejected save. `saveError` folds the server's own
+  // whole-file complaints in; they have no position and land on line 1.
+  const diagnostics = useMemo(
+    () => modelCodeDiagnostics(source, { saveError: error }),
+    [source, error],
+  );
+
+  // The layer declared on the cursor's own line, if any — what the inline
+  // "Explain" action acts on. Cheap enough to recompute per keystroke: it is
+  // the same single-pass extraction the diagnostics already run.
+  const cursorLayerType = useMemo(
+    () => layerTypeAtLine(source, cursorLine),
+    [source, cursorLine],
+  );
+  const [explainingLayer, setExplainingLayer] = useState<string | null>(null);
+  // The selected line range, for the AI edit panel. Null when the selection is
+  // empty (a bare caret), since "edit these lines" needs lines.
+  const [selection, setSelection] = useState<{ startLine: number; endLine: number } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    if (!editor || !monaco) return;
+    const model = editor.getModel();
+    if (!model) return;
+    const severities = {
+      error: monaco.MarkerSeverity.Error,
+      warning: monaco.MarkerSeverity.Warning,
+      info: monaco.MarkerSeverity.Info,
+    };
+    // One owner string: Monaco replaces this owner's markers wholesale on each
+    // call, so stale squiggles can't accumulate as the user edits.
+    monaco.editor.setModelMarkers(
+      model,
+      "studio-ir",
+      diagnostics.map((d) => ({ ...d, severity: severities[d.severity] })),
+    );
+  }, [diagnostics, editorReady]);
+
   return (
     <Card className="overflow-hidden">
       <div className="flex items-center justify-between border-b border-white/8 px-4 py-2">
@@ -419,9 +485,19 @@ function CodeTab({
         theme="vs-dark"
         value={source}
         onChange={(value) => setBuffer(value ?? "")}
-        onMount={(editor) => {
+        onMount={(editor, monaco) => {
+          editorRef.current = editor;
+          monacoRef.current = monaco;
+          setEditorReady(true);
           setCursorLine(editor.getPosition()?.lineNumber ?? 1);
           editor.onDidChangeCursorPosition((e) => setCursorLine(e.position.lineNumber));
+          editor.onDidChangeCursorSelection((e) => {
+            const { startLineNumber, endLineNumber, startColumn, endColumn } = e.selection;
+            const empty = startLineNumber === endLineNumber && startColumn === endColumn;
+            setSelection(
+              empty ? null : { startLine: startLineNumber, endLine: endLineNumber },
+            );
+          });
         }}
         options={{
           minimap: { enabled: false },
@@ -431,6 +507,31 @@ function CodeTab({
         }}
       />
 
+      {explainingLayer !== null && (
+        <div className="border-t border-white/8 px-4 py-2">
+          <LayerExplainer layerType={explainingLayer} />
+        </div>
+      )}
+
+      <ProblemsList
+        diagnostics={diagnostics}
+        onGoToLine={(line) => {
+          const editor = editorRef.current;
+          if (!editor) return;
+          editor.revealLineInCenter(line);
+          editor.setPosition({ lineNumber: line, column: 1 });
+          editor.focus();
+        }}
+      />
+
+      <AiCodeEdit
+        modelId={modelId}
+        path="model.py"
+        source={source}
+        selection={selection}
+        onApply={setBuffer}
+      />
+
       <div className="flex flex-wrap items-center gap-2 border-t border-white/8 px-4 py-2">
         <button
           className="rounded px-2 py-0.5 text-xs text-primary hover:bg-white/5"
@@ -438,6 +539,25 @@ function CodeTab({
         >
           Comment on line {cursorLine}
         </button>
+        {/* An inline AI action over the cursor's layer (R4.9). A plain button
+            rather than a Monaco code action: the lightbulb affordance is
+            mouse-first and awkward to reach by keyboard, while this sits in the
+            same bar as "Comment on line N" — the idiom this editor already
+            uses — and is tabbable for free. Only shown when the cursor is
+            actually on a layer, so it never offers an explanation of nothing. */}
+        {cursorLayerType !== null && (
+          <button
+            className="rounded px-2 py-0.5 text-xs text-accent hover:bg-white/5"
+            onClick={() =>
+              setExplainingLayer((current) =>
+                current === cursorLayerType ? null : cursorLayerType,
+              )
+            }
+            aria-expanded={explainingLayer === cursorLayerType}
+          >
+            {explainingLayer === cursorLayerType ? "Hide" : "Explain"} {cursorLayerType}
+          </button>
+        )}
         {commentedLines.map((line) => (
           <button
             key={line}
@@ -500,6 +620,196 @@ function BuilderTab({
   );
 }
 
+type SandboxFailure = { lint_output?: unknown; test_output?: unknown };
+
+function ProjectTab({
+  projectId,
+  modelId,
+  onGenerated,
+}: {
+  projectId: string;
+  modelId: string;
+  onGenerated: () => void;
+}) {
+  const [datasetVersionId, setDatasetVersionId] = useState("");
+  const [instruction, setInstruction] = useState(
+    "Generate a complete training project around this model.",
+  );
+  const [result, setResult] = useState<{ summary: string; files: string[]; versionId: string } | null>(
+    null,
+  );
+  const [sandboxFailure, setSandboxFailure] = useState<SandboxFailure | null>(null);
+  const [announce, setAnnounce] = useState("");
+  const [downloading, setDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  const datasets = useQuery({
+    queryKey: ["datasets", projectId],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/projects/{project_id}/datasets", {
+        params: { path: { project_id: projectId } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  // One flat picker across every dataset's ready versions, labeled by name.
+  const versionOptions = useQuery({
+    queryKey: ["dataset-version-options", projectId, datasets.data?.map((d) => d.id).join(",")],
+    enabled: !!datasets.data,
+    queryFn: async () => {
+      const lists = await Promise.all(
+        (datasets.data ?? []).map(async (d) => {
+          const { data, error } = await api.GET("/api/v1/datasets/{dataset_id}/versions", {
+            params: { path: { dataset_id: d.id } },
+          });
+          if (error) throw error;
+          return (data ?? [])
+            .filter((v) => v.status === "ready")
+            .map((v) => ({ id: v.id, label: `${d.name} v${v.version}` }));
+        }),
+      );
+      return lists.flat();
+    },
+  });
+
+  const generate = useMutation({
+    mutationFn: async () => {
+      const { data, error } = await api.POST("/api/v1/models/{model_id}/generate-project", {
+        params: { path: { model_id: modelId } },
+        body: { dataset_version_id: datasetVersionId, instruction },
+      });
+      if (error) throw error;
+      return data;
+    },
+    onSuccess: (data) => {
+      setSandboxFailure(null);
+      setResult({ summary: data.summary, files: data.files, versionId: data.version.id });
+      setAnnounce(`Generated v${data.version.version} with ${data.files.length} files.`);
+      onGenerated();
+    },
+    onError: (err) => {
+      setResult(null);
+      const details = errorDetails(err) as SandboxFailure | null;
+      setSandboxFailure(details?.lint_output || details?.test_output ? details : null);
+      setAnnounce("");
+    },
+  });
+
+  async function downloadZip() {
+    if (!result) return;
+    setDownloading(true);
+    setDownloadError(null);
+    try {
+      const { data, error } = await api.GET("/api/v1/model-versions/{version_id}/files", {
+        params: { path: { version_id: result.versionId } },
+      });
+      if (error) throw error;
+      const entries: Record<string, Uint8Array> = {};
+      for (const [path, content] of Object.entries(data.files)) {
+        entries[path] = new TextEncoder().encode(content);
+      }
+      const blob = new Blob([zipSync(entries, { level: 6 })], { type: "application/zip" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "project.zip";
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setDownloadError(err instanceof Error ? err.message : errorMessage(err));
+    } finally {
+      setDownloading(false);
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      <LiveRegion message={announce} />
+      <Card className="flex flex-col gap-3 p-4">
+        <p className="text-sm text-fg-secondary">
+          Generate a complete, downloadable training project around this model: dataset loading,
+          a standalone train/evaluate script, config, a deployment template (Dockerfile +
+          requirements.txt), and a test — conditioned on a real dataset version and this
+          platform&apos;s detected hardware.
+        </p>
+        <label className="flex flex-col gap-1 text-xs text-fg-muted">
+          Dataset version
+          <select
+            value={datasetVersionId}
+            onChange={(e) => setDatasetVersionId(e.target.value)}
+            className="rounded-lg border border-white/10 bg-elevated px-3 py-2 text-sm text-fg"
+          >
+            <option value="">Select a ready dataset version…</option>
+            {versionOptions.data?.map((v) => (
+              <option key={v.id} value={v.id}>
+                {v.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex flex-col gap-1 text-xs text-fg-muted">
+          Instructions
+          <textarea
+            value={instruction}
+            onChange={(e) => setInstruction(e.target.value)}
+            rows={3}
+            className="rounded-lg border border-white/10 bg-elevated px-3 py-2 text-sm text-fg"
+          />
+        </label>
+        <div className="flex items-center gap-3">
+          <Button
+            onClick={() => generate.mutate()}
+            disabled={!datasetVersionId || generate.isPending}
+          >
+            {generate.isPending ? "Generating…" : "Generate project"}
+          </Button>
+          <ErrorText>{generate.isError ? errorMessage(generate.error) : null}</ErrorText>
+        </div>
+      </Card>
+
+      {sandboxFailure && (
+        <Card className="flex flex-col gap-2 border-danger/40 bg-danger/5 p-3 text-xs">
+          <p className="text-danger">
+            The generated project failed its lint/test sandbox gate — nothing was saved. Try
+            again, or adjust the instructions.
+          </p>
+          {typeof sandboxFailure.lint_output === "string" && sandboxFailure.lint_output && (
+            <pre className="overflow-x-auto whitespace-pre-wrap text-fg-secondary">
+              {sandboxFailure.lint_output}
+            </pre>
+          )}
+          {typeof sandboxFailure.test_output === "string" && sandboxFailure.test_output && (
+            <pre className="overflow-x-auto whitespace-pre-wrap text-fg-secondary">
+              {sandboxFailure.test_output}
+            </pre>
+          )}
+        </Card>
+      )}
+
+      {result && (
+        <Card className="flex flex-col gap-2 p-3">
+          <p className="text-sm text-fg">{result.summary}</p>
+          <ul className="flex flex-wrap gap-2 text-xs text-fg-secondary">
+            {result.files.map((f) => (
+              <li key={f} className="rounded border border-white/10 px-2 py-0.5 font-mono">
+                {f}
+              </li>
+            ))}
+          </ul>
+          <div className="flex items-center gap-3">
+            <Button onClick={downloadZip} disabled={downloading}>
+              {downloading ? "Zipping…" : "Download .zip"}
+            </Button>
+            <ErrorText>{downloadError}</ErrorText>
+          </div>
+        </Card>
+      )}
+    </div>
+  );
+}
+
 function StructureTab({ report }: { report: ShapeReport | null }) {
   const [selectedLayer, setSelectedLayer] = useState<string | null>(null);
   if (!report) {
@@ -557,6 +867,56 @@ function StructureTab({ report }: { report: ShapeReport | null }) {
         </div>
         {selectedLayer && <LayerExplainer layerType={selectedLayer} />}
       </div>
+    </div>
+  );
+}
+
+
+const PROBLEM_TONE: Record<CodeDiagnostic["severity"], string> = {
+  error: "text-danger",
+  warning: "text-warning",
+  info: "text-fg-secondary",
+};
+
+/** The editor's problems, as text.
+ *
+ *  Not decoration: a Monaco squiggle is painted into the editor's own surface
+ *  and is not reachable by a screen reader or by keyboard, so without this list
+ *  the diagnostics would exist only for sighted mouse users (NFR-5). Each row
+ *  names its line and moves the caret there, which is also the quickest way to
+ *  act on one. Severity is carried by a word, not only by colour. */
+function ProblemsList({
+  diagnostics,
+  onGoToLine,
+}: {
+  diagnostics: CodeDiagnostic[];
+  onGoToLine: (line: number) => void;
+}) {
+  if (diagnostics.length === 0) return null;
+  // Errors first: the ones that will actually fail a save.
+  const order = { error: 0, warning: 1, info: 2 };
+  const sorted = [...diagnostics].sort(
+    (a, b) => order[a.severity] - order[b.severity] || a.startLineNumber - b.startLineNumber,
+  );
+  return (
+    <div className="border-t border-white/8 px-4 py-2">
+      <h4 className="mb-1 text-xs font-medium text-fg-secondary">
+        {diagnostics.length} problem{diagnostics.length === 1 ? "" : "s"}
+      </h4>
+      <ul className="flex flex-col gap-1">
+        {sorted.map((d, i) => (
+          <li key={`${d.severity}-${d.startLineNumber}-${i}`} className="text-xs">
+            <button
+              className="flex w-full items-start gap-2 rounded px-1 py-0.5 text-left hover:bg-white/5"
+              onClick={() => onGoToLine(d.startLineNumber)}
+            >
+              <span className={`font-medium ${PROBLEM_TONE[d.severity]}`}>{d.severity}</span>
+              <span className="font-mono text-fg-muted">L{d.startLineNumber}</span>
+              <span className="text-fg-secondary">{d.message}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

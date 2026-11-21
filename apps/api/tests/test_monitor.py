@@ -80,6 +80,125 @@ async def test_predictions_are_logged_and_metrics_computed(
         assert metrics["p95_ms"] >= 0
 
 
+async def test_requests_per_minute_is_a_rate_not_a_raw_count(
+    client: httpx.AsyncClient,
+) -> None:
+    """R6.4: comparable across windows of different lengths, unlike the
+    existing raw requests_window count."""
+    async with client:
+        user = await make_user(client, "monitor-rate")
+        pid = await make_project(client, user)
+        deployment_id, slug, key = await _deployed_endpoint(client, user, pid)
+
+        for _ in range(3):
+            r = await client.post(
+                f"/api/v1/endpoints/{slug}/predict",
+                json={"inputs": [1.0, 1.0]},
+                headers={"x-endpoint-key": key},
+            )
+            assert r.status_code == 200, r.text
+
+        r = await client.get(
+            f"/api/v1/deployments/{deployment_id}/metrics", headers=user["headers"]
+        )
+        metrics = r.json()
+        assert metrics["requests_window"] == 3
+        assert metrics["requests_per_minute"] == round(3 / 60, 2)  # default window: 60 min
+
+
+async def test_feature_statistics_reflects_real_traffic(
+    client: httpx.AsyncClient,
+) -> None:
+    """R6.4, FR-14.2: per-feature stats from the endpoint's real recent
+    inputs, distinct from drift's "vs. the training baseline" question."""
+    async with client:
+        user = await make_user(client, "monitor-features")
+        pid = await make_project(client, user)
+        deployment_id, slug, key = await _deployed_endpoint(client, user, pid)
+
+        for inputs in ([0.0, 10.0], [2.0, 20.0], [4.0, 30.0]):
+            r = await client.post(
+                f"/api/v1/endpoints/{slug}/predict",
+                json={"inputs": inputs},
+                headers={"x-endpoint-key": key},
+            )
+            assert r.status_code == 200, r.text
+
+        r = await client.get(
+            f"/api/v1/deployments/{deployment_id}/feature-statistics",
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+        stats = r.json()
+        assert len(stats) == 2
+        assert stats[0]["feature_index"] == 0
+        assert stats[0]["count"] == 3
+        assert stats[0]["mean"] == 2.0  # (0+2+4)/3
+        assert stats[0]["min"] == 0.0
+        assert stats[0]["max"] == 4.0
+        assert stats[1]["mean"] == 20.0  # (10+20+30)/3
+
+
+async def test_sampling_rate_zero_skips_successes_but_always_logs_errors(
+    client: httpx.AsyncClient,
+) -> None:
+    """R6.4: sampling thins out routine successful traffic to save
+    storage/query cost, but must never hide a real error."""
+    async with client:
+        user = await make_user(client, "monitor-sampling")
+        pid = await make_project(client, user)
+        deployment_id, slug, key = await _deployed_endpoint(client, user, pid)
+
+        r = await client.patch(
+            f"/api/v1/deployments/{deployment_id}/sampling-rate",
+            json={"sampling_rate": 0.0},
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["sampling_rate"] == 0.0
+
+        for _ in range(4):
+            r = await client.post(
+                f"/api/v1/endpoints/{slug}/predict",
+                json={"inputs": [1.0, 1.0]},
+                headers={"x-endpoint-key": key},
+            )
+            assert r.status_code == 200, r.text
+
+        # The model expects 2 features; 4 fails inside the forward pass —
+        # the same real-error trigger test_high_error_rate_raises_a_serving_alert uses.
+        await client.post(
+            f"/api/v1/endpoints/{slug}/predict",
+            json={"inputs": [0.0, 0.0, 0.0, 0.0]},
+            headers={"x-endpoint-key": key},
+        )
+
+        r = await client.get(
+            f"/api/v1/deployments/{deployment_id}/metrics", headers=user["headers"]
+        )
+        metrics = r.json()
+        assert metrics["total_predictions"] == 1  # only the error; 4 successes sampled out
+        assert metrics["errors_window"] == 1
+
+
+async def test_set_sampling_rate_requires_editor(client: httpx.AsyncClient) -> None:
+    async with client:
+        from helpers import add_member
+
+        owner = await make_user(client, "sampling-owner")
+        viewer = await make_user(client, "sampling-viewer")
+        pid = await make_project(client, owner)
+        await add_member(client, pid, owner, viewer, "viewer")
+        deployment_id, _slug, _key = await _deployed_endpoint(client, owner, pid)
+
+        r = await client.patch(
+            f"/api/v1/deployments/{deployment_id}/sampling-rate",
+            json={"sampling_rate": 0.5},
+            headers=viewer["headers"],
+        )
+        assert r.status_code == 403
+
+
 async def test_drift_detected_and_alert_raised(
     client: httpx.AsyncClient, db_session: Any
 ) -> None:
@@ -207,6 +326,72 @@ async def test_a_repeat_check_does_not_duplicate_an_unresolved_alert(
 
         r = await client.get(f"/api/v1/projects/{pid}/alerts", headers=user["headers"])
         assert len(r.json()) == 1  # not two — the second check saw a still-open alert
+
+
+async def test_latency_anomaly_fires_even_though_far_under_the_fixed_threshold(
+    client: httpx.AsyncClient, db_session: Any,
+) -> None:
+    """R6.3: a real 20x relative regression against the deployment's own
+    recent baseline — only the anomaly rule can catch this, since 400ms is
+    nowhere near the fixed 2000ms threshold. latency_ms/created_at aren't
+    settable through the real endpoint (actual inference is near-instant
+    and timestamps are server-generated), so the two windows are built with
+    direct DB writes — the same kind of setup the HPO promote-gate test
+    already uses for a state no API call can reach."""
+    import uuid as uuid_mod
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import update
+
+    from studio_api.models import PredictionLog
+
+    async with client:
+        user = await make_user(client, "anomaly")
+        pid = await make_project(client, user)
+        deployment_id, slug, key = await _deployed_endpoint(client, user, pid)
+
+        for _ in range(40):
+            r = await client.post(
+                f"/api/v1/endpoints/{slug}/predict",
+                json={"inputs": [1.0, 1.0]},
+                headers={"x-endpoint-key": key},
+            )
+            assert r.status_code == 200, r.text
+
+        now = datetime.now(UTC)
+        baseline_time = now - timedelta(hours=2)  # inside the 24h baseline window
+        await db_session.execute(
+            update(PredictionLog)
+            .where(PredictionLog.deployment_id == uuid_mod.UUID(deployment_id))
+            .values(created_at=baseline_time, latency_ms=20.0)
+        )
+        await db_session.commit()
+
+        for _ in range(20):
+            r = await client.post(
+                f"/api/v1/endpoints/{slug}/predict",
+                json={"inputs": [1.0, 1.0]},
+                headers={"x-endpoint-key": key},
+            )
+            assert r.status_code == 200, r.text
+        await db_session.execute(
+            update(PredictionLog)
+            .where(
+                PredictionLog.deployment_id == uuid_mod.UUID(deployment_id),
+                PredictionLog.created_at > baseline_time,
+            )
+            .values(latency_ms=400.0)
+        )
+        await db_session.commit()
+
+        r = await client.post(
+            f"/api/v1/deployments/{deployment_id}/serving-alert-check", headers=user["headers"]
+        )
+        assert r.status_code == 202, r.text
+
+        r = await client.get(f"/api/v1/projects/{pid}/alerts", headers=user["headers"])
+        alerts = r.json()
+        assert any("Latency anomaly" in a["title"] for a in alerts), alerts
 
 
 async def test_healthy_traffic_raises_no_serving_alert(client: httpx.AsyncClient) -> None:

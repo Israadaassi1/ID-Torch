@@ -1,13 +1,14 @@
 """Scratch execution for the `run_sandbox` agent tool
 (docs/06-ai-agent-spec.md §5, docs/08-security.md §3).
 
-Dev-mode seam: a subprocess with a scratch workspace, a hard timeout, and
-credentials stripped from its environment — the same pattern used by
-training (studio_api.training.executor) and codegen (studio_api.mlmodels.
-codegen). Real network isolation and resource caps are a production/
-container control (gVisor, no-network) that this dev environment does not
-yet enforce — do not expose this tool beyond the current dev/test
-deployment until that lands (docs/08-security.md risk register, P11.1).
+A subprocess with a scratch workspace, a hard timeout, and credentials
+stripped from its environment — the same pattern used by training
+(studio_api.training.executor) and codegen (studio_api.mlmodels.codegen).
+Network isolation and resource caps come from `sandbox_runner.resolve_launch`
+when `STUDIO_SANDBOX_MODE=container` (R1.1); in the default "subprocess"
+mode neither is enforced, so do not expose this tool beyond the current
+dev/test deployment until an operator has actually switched that on
+(docs/08-security.md risk register, P11.1).
 """
 
 import asyncio
@@ -21,6 +22,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from studio_api.sandbox_env import child_env
+from studio_api.sandbox_runner import resolve_launch
 
 MAX_OUTPUT_CHARS = 4000
 TIMEOUT_SECONDS = 10
@@ -45,11 +47,12 @@ def _run(code: str, inputs: dict[str, Any]) -> SandboxRunResult:
         workspace = Path(tmp)
         (workspace / "inputs.json").write_text(json.dumps(inputs, default=str), encoding="utf-8")
         (workspace / "snippet.py").write_text(_PREAMBLE + code, encoding="utf-8")
+        launch = resolve_launch(workspace, [sys.executable, "snippet.py"])
         try:
             proc = subprocess.run(
-                [sys.executable, "snippet.py"],
-                cwd=str(workspace), capture_output=True, text=True,
-                timeout=TIMEOUT_SECONDS, env=child_env(),
+                launch.argv,
+                cwd=launch.cwd, capture_output=True, text=True,
+                timeout=TIMEOUT_SECONDS, env=child_env(launch.extra_env),
             )
         except subprocess.TimeoutExpired as exc:
             return SandboxRunResult(

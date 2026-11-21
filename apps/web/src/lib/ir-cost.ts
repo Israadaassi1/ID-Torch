@@ -29,14 +29,27 @@ export function nodeFlops(node: IrNode, inShape: readonly number[], outShape: re
       const bias = p.bias === false ? 0 : num(p.out_features, 0);
       return 2 * num(p.in_features, 0) * num(p.out_features, 0) + bias;
     }
+    case "Conv1d": {
+      const kernel = num(p.kernel_size, 1);
+      const macs = num(p.out_channels, 0) * num(p.in_channels, 0) * kernel * (outShape[1] ?? 1);
+      return 2 * macs + (p.bias === false ? 0 : outN);
+    }
     case "Conv2d": {
       const [kh, kw] = pair(p.kernel_size, 1);
       const macs = num(p.out_channels, 0) * num(p.in_channels, 0) * kh * kw * (outShape[1] ?? 1) * (outShape[2] ?? 1);
       return 2 * macs + (p.bias === false ? 0 : outN);
     }
+    case "ConvTranspose2d": {
+      // Same weight-usage count as a regular conv (in * out * kh * kw multiplies
+      // per output position), just scattered across inputs instead of gathered.
+      const [kh, kw] = pair(p.kernel_size, 1);
+      const macs = num(p.in_channels, 0) * num(p.out_channels, 0) * kh * kw * (outShape[1] ?? 1) * (outShape[2] ?? 1);
+      return 2 * macs + (p.bias === false ? 0 : outN);
+    }
     case "BatchNorm1d":
     case "BatchNorm2d":
     case "LayerNorm":
+    case "GroupNorm":
       return 2 * outN;
     case "ReLU":
     case "LeakyReLU":
@@ -58,6 +71,10 @@ export function nodeFlops(node: IrNode, inShape: readonly number[], outShape: re
     }
     case "AdaptiveAvgPool2d":
       return numel(inShape);
+    case "Upsample":
+      // Order-of-magnitude: one read per output element (exact for "nearest",
+      // an underestimate by a small constant factor for "bilinear").
+      return outN;
     case "LSTM":
     case "GRU": {
       const seq = inShape[0] ?? 1;
@@ -82,7 +99,8 @@ export function nodeFlops(node: IrNode, inShape: readonly number[], outShape: re
       const ff = num(p.dim_feedforward, 2048);
       return 8 * s * d * d + 4 * s * s * d + 4 * s * d * ff + 4 * s * d;
     }
-    // Flatten, Dropout (inference) and Embedding (a lookup) do no arithmetic.
+    // Flatten, Dropout (inference), Embedding (a lookup) and Identity do no
+    // arithmetic.
     default:
       return 0;
   }

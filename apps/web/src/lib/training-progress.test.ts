@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { bestEpoch, formatDuration, runProgress, type MergedSeries } from "./training-progress";
+import {
+  bestEpoch,
+  formatDuration,
+  runProgress,
+  sysGauges,
+  type MergedSeries,
+} from "./training-progress";
 
 const series = (obj: Record<string, [number, number][]>): MergedSeries =>
   new Map(Object.entries(obj).map(([k, pts]) => [k, new Map(pts)]));
@@ -115,5 +121,35 @@ describe("bestEpoch", () => {
   it("returns null when there is nothing to rank", () => {
     expect(bestEpoch(new Map())).toBeNull();
     expect(bestEpoch(series({ "train/loss": [[1, 1]] }))).toBeNull();
+  });
+});
+
+describe("sysGauges", () => {
+  it("reads the latest value of each system series", () => {
+    const m = series({
+      "sys/lr": [[1, 0.01], [2, 0.009], [3, 0.008]],
+      "sys/grad_norm": [[1, 1.2], [2, 0.9]],
+      "sys/throughput": [[1, 120], [2, 140]],
+    });
+    expect(sysGauges(m)).toEqual({
+      lr: 0.008,
+      gradNorm: 0.9,
+      throughput: 140,
+      gpuMemoryMb: null,
+    });
+  });
+
+  it("is all null for a run with no system telemetry yet", () => {
+    expect(sysGauges(new Map())).toEqual({
+      lr: null,
+      gradNorm: null,
+      throughput: null,
+      gpuMemoryMb: null,
+    });
+  });
+
+  it("picks the highest-numbered epoch, not insertion order", () => {
+    const m = series({ "sys/lr": [[3, 0.005], [1, 0.01], [2, 0.008]] });
+    expect(sysGauges(m).lr).toBe(0.005);
   });
 });

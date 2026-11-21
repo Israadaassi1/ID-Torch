@@ -117,7 +117,7 @@ async def update_project(
 async def update_project_settings(
     session: AsyncSession,
     project: Project,
-    updates: dict[str, bool],
+    updates: dict[str, bool | int | None],
     actor_id: uuid.UUID,
 ) -> Project:
     """R5.2: agent.orchestrator._auto_approve_enabled and registry/router.py's
