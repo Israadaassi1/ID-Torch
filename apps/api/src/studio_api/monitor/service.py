@@ -113,22 +113,22 @@ async def rollup_metrics(
     window_end: datetime | None = None,
 ) -> EndpointMetricRollup:
     """Aggregate prediction logs in [end - window_minutes, end) into a
-    serving-metrics rollup. `window_end` defaults to now (the original,
-    unbounded-at-the-top behavior); a caller passing an earlier `window_end`
+    serving-metrics rollup. With no `window_end` the window starts
+    window_minutes before now and has no upper bound: rows are stamped by the
+    database's clock, so capping at this host's now() would drop the newest
+    ones whenever that clock runs ahead. A caller passing a `window_end`
     gets a bounded historical window — e.g. R6.3's anomaly rule compares
     the current hour against a 24h baseline ending where the current hour
     begins, so the two windows never overlap."""
     end = window_end or datetime.now(UTC)
     window_start = end - timedelta(minutes=window_minutes)
-    rows = (
-        await session.execute(
-            select(PredictionLog.latency_ms, PredictionLog.is_error).where(
-                PredictionLog.deployment_id == deployment_id,
-                PredictionLog.created_at >= window_start,
-                PredictionLog.created_at < end,
-            )
-        )
-    ).all()
+    query = select(PredictionLog.latency_ms, PredictionLog.is_error).where(
+        PredictionLog.deployment_id == deployment_id,
+        PredictionLog.created_at >= window_start,
+    )
+    if window_end is not None:
+        query = query.where(PredictionLog.created_at < window_end)
+    rows = (await session.execute(query)).all()
     latencies = [r[0] for r in rows]
     errors = sum(1 for r in rows if r[1])
     rollup = EndpointMetricRollup(
