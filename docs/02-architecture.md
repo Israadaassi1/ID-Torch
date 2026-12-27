@@ -133,7 +133,7 @@ Registry version → `POST /deployments` → build worker: render server templat
 ## 4. Sandbox Execution (security-critical)
 
 All user/AI-generated Python executes only in sandbox containers:
-- Base image pinned (`studio-runtime:pytorch2.x-cudaY`), read-only rootfs except `/workspace` and `/outputs`.
+- Image set by `STUDIO_SANDBOX_IMAGE` (default `studio-api:dev`, the API/worker image), read-only rootfs except `/workspace` (the job's mounted directory) and `/tmp` (tmpfs).
 - **No network** by default (`--network none`); package installs happen at image-build time or via an allowlisted internal PyPI proxy in the build step, never during training.
 - Resource limits: CPU shares, RAM cap, GPU assignment via device requests, disk quota, wall-clock timeout.
 - Non-root UID, all capabilities dropped, seccomp default profile; gVisor (`runsc`) where available.

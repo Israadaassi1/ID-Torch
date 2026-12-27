@@ -68,6 +68,14 @@ jobs:
         run: uv run mypy
       - name: Pytest
         run: uv run pytest -q
+      - name: Container sandbox tests (real Docker)
+        # Skipped in the run above: they need an image with `python` in it,
+        # and the sandbox never pulls one itself.
+        env:
+          STUDIO_TEST_SANDBOX_IMAGE: python:3.12-slim
+        run: |
+          docker pull "$STUDIO_TEST_SANDBOX_IMAGE"
+          uv run pytest -q tests/test_sandbox_container.py
       - name: OpenAPI contract diff
         run: uv run python scripts/check_openapi_contract.py
       - name: Dependency vulnerability scan
