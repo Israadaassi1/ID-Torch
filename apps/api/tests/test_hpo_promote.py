@@ -1,6 +1,6 @@
 """Promoting an HPO study's best trial to a run (R5.6 slice). Pure — no DB."""
 
-from studio_api.hpo.promote import TRANSFERABLE_KEYS, promotable_config
+from studio_api.hpo.promote import TRANSFERABLE_KEYS, picked_worst_trial, promotable_config
 
 
 class TestPromotableConfig:
@@ -24,3 +24,11 @@ class TestPromotableConfig:
         fields = RunConfig.model_fields
         for key in TRANSFERABLE_KEYS:
             assert key in fields, f"{key!r} is listed as transferable but RunConfig lacks it"
+
+
+def test_only_legacy_minimize_studies_are_flagged_as_having_picked_the_worst() -> None:
+    # Before the fix a "minimize" study minimized validation *accuracy*.
+    assert picked_worst_trial({"metric": "val_accuracy", "direction": "minimize"})
+    assert not picked_worst_trial({"metric": "val_loss", "direction": "minimize"})
+    assert not picked_worst_trial({"metric": "val_accuracy", "direction": "maximize"})
+    assert not picked_worst_trial({})

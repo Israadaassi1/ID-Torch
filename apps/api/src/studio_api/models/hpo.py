@@ -56,6 +56,10 @@ class HpoStudy(TimestampMixin, Base):
     summary_md: Mapped[str | None] = mapped_column(Text)
     job_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"))
     label_column: Mapped[str] = mapped_column(String(120), default="label")
+    # The model each trial trains; NULL tunes the built-in stand-in network.
+    model_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("model_versions.id", ondelete="CASCADE")
+    )
 
 
 class HpoTrial(Base):
@@ -69,3 +73,4 @@ class HpoTrial(Base):
     params: Mapped[dict[str, Any]] = mapped_column(JSONB)
     value: Mapped[float | None] = mapped_column(Float)
     state: Mapped[TrialState] = mapped_column(trial_state_enum, default=TrialState.running)
+    reason: Mapped[str | None] = mapped_column(String(500))  # why a trial failed
