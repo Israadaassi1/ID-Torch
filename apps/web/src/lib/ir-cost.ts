@@ -146,6 +146,12 @@ export function estimateCost(ir: ModelIr, shapes: ShapeResult, opts: CostOptions
   for (const resolved of shapes.nodes) {
     const node = ir.nodes.find((n) => n.id === resolved.id);
     if (!node) break;
+    // An unknown shape stops the walk: it comes from an opaque Custom node
+    // (R4.6), whose own cost is unknowable, and continuing past it would
+    // produce totals that read as the model's while omitting that block.
+    // The server refuses outright; here the estimate stops and `complete`
+    // on the shape result is what tells the UI to say so.
+    if (resolved.output_shape === null) break;
     perNode.push({ id: node.id, type: node.type, flops: nodeFlops(node, inShape, resolved.output_shape) });
     activationValues += numel(resolved.output_shape);
     widest = Math.max(widest, numel(inShape) + numel(resolved.output_shape));

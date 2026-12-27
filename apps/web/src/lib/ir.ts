@@ -5,7 +5,11 @@
  * set in schema.py so the canvas can flag problems live. The server stays
  * authoritative — it re-validates on every save. */
 
-export type ParamValue = number | boolean | number[];
+/** `string` is here for the opaque Custom node's `class_name` (R4.6),
+ *  which the IR genuinely carries. No ParamKind renders a string editor
+ *  yet, so no param editor offers one — the same documented gap that
+ *  leaves Upsample's `mode` out of the editable params. */
+export type ParamValue = number | boolean | number[] | string;
 export type Params = Record<string, ParamValue>;
 
 export type IrNode = { id: string; type: string; params: Params; inputs: string[] };
@@ -121,17 +125,34 @@ export function layerDef(type: string): LayerDef | undefined {
 export type NodeShape = {
   id: string;
   type: string;
-  output_shape: number[];
-  param_count: number;
+  /** null means genuinely unknown, which happens from an opaque Custom node
+   *  onward (R4.6, FR-5.4) — not a failure, and not a placeholder shape. */
+  output_shape: number[] | null;
+  param_count: number | null;
 };
 
 export type ShapeResult = {
   nodes: NodeShape[];
   /** First failing node: its id and the same explanation the server gives. */
   error: { nodeId: string; message: string } | null;
+  /** The sum of the *known* parameter counts, which is why `complete` travels
+   *  with it: a total that omits an opaque block's weights must not be shown
+   *  as the model's parameter count. */
   total_params: number;
-  output_shape: number[];
+  output_shape: number[] | null;
+  complete: boolean;
 };
+
+/** The opaque custom-module node (R4.6, FR-5.4). Mirrors
+ *  studio_ir.schema.CUSTOM_LAYER_TYPE. Deliberately absent from LAYERS: the
+ *  builder can draw one that came from parsing a model's source, but has no
+ *  business offering to insert one, since it cannot supply an implementation. */
+export const CUSTOM_LAYER_TYPE = "Custom";
+
+export function customClassName(node: IrNode): string {
+  const name = node.params["class_name"];
+  return typeof name === "string" && name.length > 0 ? name : "custom module";
+}
 
 class ShapeError extends Error {}
 
@@ -349,12 +370,23 @@ function inferNode(node: IrNode, shape: number[]): { shape: number[]; params: nu
   }
 }
 
-/** Walk the chain, stopping at the first node whose shapes don't line up. */
+/** Walk the chain, stopping at the first node whose shapes don't line up.
+ *
+ *  An opaque Custom node is not such a stop: its output shape is unknown,
+ *  which is a different thing from invalid, and reporting it as a shape
+ *  error would tell the user their model is broken when it runs perfectly
+ *  well. Inference cannot resume afterwards either — the next node's input
+ *  is genuinely unknowable — so unknown-ness propagates to the end. */
 export function inferShapes(ir: ModelIr): ShapeResult {
-  let shape = [...ir.input_shape];
+  let shape: number[] | null = [...ir.input_shape];
   const nodes: NodeShape[] = [];
   let total = 0;
   for (const node of ir.nodes) {
+    if (node.type === CUSTOM_LAYER_TYPE || shape === null) {
+      shape = null;
+      nodes.push({ id: node.id, type: node.type, output_shape: null, param_count: null });
+      continue;
+    }
     try {
       const out = inferNode(node, shape);
       shape = out.shape;
@@ -362,10 +394,22 @@ export function inferShapes(ir: ModelIr): ShapeResult {
       nodes.push({ id: node.id, type: node.type, output_shape: shape, param_count: out.params });
     } catch (e) {
       if (!(e instanceof ShapeError)) throw e;
-      return { nodes, error: { nodeId: node.id, message: e.message }, total_params: total, output_shape: shape };
+      return {
+        nodes,
+        error: { nodeId: node.id, message: e.message },
+        total_params: total,
+        output_shape: shape,
+        complete: false,
+      };
     }
   }
-  return { nodes, error: null, total_params: total, output_shape: shape };
+  return {
+    nodes,
+    error: null,
+    total_params: total,
+    output_shape: shape,
+    complete: nodes.every((n) => n.output_shape !== null),
+  };
 }
 
 // ── Graph edits (v1 graphs are a sequential chain) ─────────────────────────
@@ -494,6 +538,15 @@ export function structureProblems(ir: ModelIr): string[] {
     problems.push("Input shape needs 1–4 positive whole numbers.");
   }
   if (ir.nodes.length === 0) problems.push("Add at least one layer.");
+  if (ir.nodes.some((n) => n.type === CUSTOM_LAYER_TYPE)) {
+    // Reported here so the builder disables saving with a reason, rather
+    // than letting the user arrange layers and then collect a 422: the
+    // server refuses to generate code it cannot write the body of.
+    problems.push(
+      "This model contains a custom module the IR cannot describe, so it cannot be " +
+        "saved from the builder. Edit the model's source directly.",
+    );
+  }
   const seen = new Set<string>();
   for (const n of ir.nodes) {
     if (!/^[a-z_][a-z0-9_]*$/.test(n.id) || PYTHON_KEYWORDS.has(n.id) || n.id.length > 64) {

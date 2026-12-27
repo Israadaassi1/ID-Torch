@@ -17,7 +17,12 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from studio_ir.schema import MERGE_LAYER_TYPES, LayerNode, ModelIR
+from studio_ir.schema import (
+    MERGE_LAYER_TYPES,
+    IrValidationError,
+    LayerNode,
+    ModelIR,
+)
 from studio_ir.shapes import Shape, ShapeReport, build_shape_report
 
 
@@ -173,6 +178,15 @@ def build_cost_report(
     without a round trip. Accepts an already-computed `shape_report` to
     avoid inferring shapes twice when the caller has one on hand."""
     report = shape_report if shape_report is not None else build_shape_report(ir)
+    if not report.complete:
+        # A cost estimate with holes in it is worse than none: the figures
+        # would read as the model's totals while silently omitting whatever
+        # the opaque block does. Callers surface this the same way they
+        # already handle a model with no IR at all.
+        raise IrValidationError(
+            "This model contains a custom module the IR cannot describe, so its "
+            "FLOP and memory cost cannot be estimated."
+        )
     batch = max(1, int(batch))
     copies = _OPTIMIZER_COPIES.get(optimizer, _OPTIMIZER_COPIES["adam"])
 
@@ -183,7 +197,8 @@ def build_cost_report(
     widest = 0
 
     for node, node_report in zip(ir.nodes, report.nodes, strict=True):
-        out_shape: Shape = tuple(node_report.output_shape)
+        # Non-None for every node: the guard above rejected an incomplete report.
+        out_shape: Shape = tuple(node_report.output_shape or ())
         if node.type in MERGE_LAYER_TYPES:
             in_shapes = [shapes_by_id[i] for i in node.inputs]
             flops = _merge_node_flops(node, in_shapes, out_shape)
