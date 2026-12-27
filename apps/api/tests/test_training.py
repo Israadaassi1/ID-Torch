@@ -491,7 +491,9 @@ async def test_pause_rejects_non_running_and_resume_rejects_non_paused(
         assert r.status_code == 409
 
 
-async def test_run_validation(client: httpx.AsyncClient) -> None:
+async def test_run_validation(client: httpx.AsyncClient, db_session: Any) -> None:
+    from studio_api.models import DatasetVersion, VersionStatus
+
     async with client:
         setup = await prepare(client)
         user = setup["user"]
@@ -501,6 +503,19 @@ async def test_run_validation(client: httpx.AsyncClient) -> None:
             json={
                 "model_version_id": setup["model_version_id"],
                 "dataset_version_id": str(uuid.uuid4()),
+            },
+            headers=user["headers"],
+        )
+        assert r.status_code == 404
+
+        version = await db_session.get(DatasetVersion, uuid.UUID(setup["dataset_version_id"]))
+        version.status = VersionStatus.processing
+        await db_session.commit()
+        r = await client.post(
+            f"/api/v1/projects/{setup['pid']}/runs",
+            json={
+                "model_version_id": setup["model_version_id"],
+                "dataset_version_id": setup["dataset_version_id"],
             },
             headers=user["headers"],
         )

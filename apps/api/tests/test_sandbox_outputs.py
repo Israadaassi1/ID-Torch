@@ -267,13 +267,17 @@ def export_build(monkeypatch: pytest.MonkeyPatch, uploads: list[str]) -> dict[st
         state["export"](workspace)
         return {"ok": True}, ""
 
+    async def not_cancelled() -> bool:
+        return False
+
+    ctx = SimpleNamespace(is_cancelled=not_cancelled)
     monkeypatch.setattr(build, "load_snapshot", snapshot)
     monkeypatch.setattr(build.storage, "download_to", nothing)
     monkeypatch.setattr(build, "_set_build", nothing)
     monkeypatch.setattr(build, "_fail_build", nothing)
     monkeypatch.setattr(build, "_ready_and_activate", nothing)
     monkeypatch.setattr(build, "_run_export", run_export)
-    state["run"] = lambda: build._build(None, Session, row.id)  # type: ignore[arg-type]
+    state["run"] = lambda: build._build(ctx, Session, row.id)  # type: ignore[arg-type]
     return state
 
 
