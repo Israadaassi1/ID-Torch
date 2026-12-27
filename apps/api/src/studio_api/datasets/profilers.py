@@ -7,9 +7,17 @@ They feed the UI severity chips and the AI dataset report (2.5).
 
 import hashlib
 import io
+import re
 import zipfile
+from collections import Counter
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager as ContextManager
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO, cast
+
+from studio_api.datasets import media
 
 Finding = dict[str, Any]
 
@@ -60,11 +68,17 @@ def correlation_matrix_chart(frame: Any, columns: list[str]) -> Chart | None:
     """Pairwise Pearson correlation across up to MAX_CORRELATION_COLUMNS
     numeric columns (R4.5) — a heatmap-shaped payload (ordered labels + a
     row-major matrix), the same raw numbers the leakage heuristic above
-    already computes per-column against the label, just for every pair."""
+    already computes per-column against the label, just for every pair.
+
+    A constant column's correlation is undefined: shown as 0.0 against other
+    columns, but 1.0 against itself."""
     if len(columns) < 2:
         return None
     corr = frame[columns].corr()
-    matrix = [[_safe_float(corr.loc[a, b]) or 0.0 for b in columns] for a in columns]
+    matrix = [
+        [1.0 if a == b else _safe_float(corr.loc[a, b]) or 0.0 for b in columns]
+        for a in columns
+    ]
     return {
         "key": "correlation_matrix",
         "type": "heatmap",
@@ -529,7 +543,51 @@ def _is_missing(value: Any) -> bool:
 # --- Images (zip archives, folder-per-class) --------------------------------
 
 
-def profile_image_zip(path: Path) -> tuple[dict[str, Any], list[Finding], list[Chart]]:
+def class_label(name: str) -> str:
+    """Folder-per-class convention shared with ingest.py's class_counts:
+    cats/img1.png -> "cats"; a file at the archive root -> "(root)"."""
+    parts = PurePosixPath(name.replace("\\", "/")).parts
+    return parts[-2] if len(parts) >= 2 else "(root)"
+
+
+Opener = Callable[[], ContextManager[BinaryIO]]
+
+
+@contextmanager
+def _media_entries(path: Path, extensions: set[str]) -> Iterator[Iterator[tuple[str, Opener]]]:
+    """The files a profiler should look at, as (name, opener) pairs.
+
+    A `.zip` yields each member whose extension is in `extensions`; anything
+    else is a single-file dataset (R4.2) and yields just itself. The opener
+    re-opens the entry on demand so a profiler can make two passes (header
+    probe, then content hash) without holding a whole video in memory.
+    """
+    if path.suffix.lower() != ".zip":
+        yield iter([(path.name, lambda: path.open("rb"))])
+        return
+    with zipfile.ZipFile(path) as zf:
+
+        def members() -> Iterator[tuple[str, Opener]]:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                if PurePosixPath(info.filename).suffix.lower() not in extensions:
+                    continue
+                # ZipExtFile is a binary stream; zipfile types it as IO[bytes].
+                yield info.filename, cast(Opener, partial(zf.open, info))
+
+        yield members()
+
+
+def _stream_md5(stream: BinaryIO) -> str:
+    digest = hashlib.md5()
+    for chunk in iter(partial(stream.read, 1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def profile_images(path: Path) -> tuple[dict[str, Any], list[Finding], list[Chart]]:
+    """Profile an image-folder zip, or a single image file."""
     from PIL import Image
 
     findings: list[Finding] = []
@@ -541,19 +599,15 @@ def profile_image_zip(path: Path) -> tuple[dict[str, Any], list[Finding], list[C
     gallery: GallerySamples = {}
     profiled = 0
 
-    with zipfile.ZipFile(path) as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            entry = PurePosixPath(info.filename.replace("\\", "/"))
-            if entry.suffix.lower() not in IMAGE_EXTENSIONS:
-                continue
+    with _media_entries(path, IMAGE_EXTENSIONS) as entries:
+        for name, opener in entries:
             if profiled >= MAX_PROFILED_IMAGES:
                 break
             profiled += 1
-            data = zf.read(info)
+            with opener() as fh:
+                data = fh.read()
             digest = hashlib.md5(data).hexdigest()
-            hashes.setdefault(digest, []).append(info.filename)
+            hashes.setdefault(digest, []).append(name)
             try:
                 with Image.open(io.BytesIO(data)) as img:
                     width, height = img.size
@@ -561,18 +615,16 @@ def profile_image_zip(path: Path) -> tuple[dict[str, Any], list[Finding], list[C
                     img.verify()
                 widths.append(width)
                 heights.append(height)
-                # Folder-per-class convention, same as ingest.py's own
-                # class_counts derivation: cats/img1.png -> class "cats".
-                label = entry.parts[-2] if len(entry.parts) >= 2 else "(root)"
+                label = class_label(name)
                 bucket = gallery.get(label)
                 if bucket is None and len(gallery) < MAX_GALLERY_CLASSES:
                     bucket = gallery.setdefault(label, [])
                 if bucket is not None and len(bucket) < MAX_GALLERY_SAMPLES_PER_CLASS:
                     thumbnail = thumbnail_data_uri(data)
                     if thumbnail is not None:
-                        bucket.append({"name": info.filename, "thumbnail_png": thumbnail})
+                        bucket.append({"name": name, "thumbnail_png": thumbnail})
             except Exception:  # noqa: BLE001 — any decode failure = corrupted
-                corrupted.append(info.filename)
+                corrupted.append(name)
 
     if corrupted:
         findings.append(
@@ -584,16 +636,8 @@ def profile_image_zip(path: Path) -> tuple[dict[str, Any], list[Finding], list[C
             )
         )
 
-    duplicate_groups = [files for files in hashes.values() if len(files) > 1]
-    if duplicate_groups:
-        total_dupes = sum(len(g) - 1 for g in duplicate_groups)
-        findings.append(
-            finding(
-                "duplicates", "warning",
-                f"{total_dupes} images are byte-identical copies of others.",
-                groups=duplicate_groups[:10],
-            )
-        )
+    duplicate_groups = _duplicate_groups(hashes)
+    findings.extend(_duplicate_findings(duplicate_groups, "images"))
 
     summary = {
         "profiled_images": profiled,
@@ -617,7 +661,7 @@ def profile_image_zip(path: Path) -> tuple[dict[str, Any], list[Finding], list[C
     return summary, findings, charts
 
 
-def image_class_findings(class_counts: dict[str, int]) -> list[Finding]:
+def image_class_findings(class_counts: dict[str, int], noun: str = "images") -> list[Finding]:
     values = [v for v in class_counts.values() if v > 0]
     if len(values) >= 2 and min(values) > 0:
         ratio = max(values) / min(values)
@@ -625,7 +669,7 @@ def image_class_findings(class_counts: dict[str, int]) -> list[Finding]:
             return [
                 finding(
                     "class_imbalance", "warning",
-                    f"Largest class has {ratio:.0f}x more images than the smallest — "
+                    f"Largest class has {ratio:.0f}x more {noun} than the smallest — "
                     "consider augmentation or resampling.",
                     ratio=ratio, class_counts=class_counts,
                 )
@@ -633,7 +677,7 @@ def image_class_findings(class_counts: dict[str, int]) -> list[Finding]:
     return []
 
 
-def _dist(values: list[int]) -> dict[str, float | None]:
+def _dist(values: Sequence[float]) -> dict[str, float | None]:
     if not values:
         return {"min": None, "max": None, "mean": None}
     return {
@@ -643,14 +687,369 @@ def _dist(values: list[int]) -> dict[str, float | None]:
     }
 
 
+def _duplicate_groups(hashes: dict[str, list[str]]) -> list[list[str]]:
+    return [files for files in hashes.values() if len(files) > 1]
+
+
+def _duplicate_findings(groups: list[list[str]], noun: str) -> list[Finding]:
+    if not groups:
+        return []
+    total = sum(len(g) - 1 for g in groups)
+    message = (
+        f"1 {_SINGULAR.get(noun, noun)} is a byte-identical copy of another."
+        if total == 1
+        else f"{total} {noun} are byte-identical copies of others."
+    )
+    return [finding("duplicates", "warning", message, groups=groups[:10])]
+
+
+_SINGULAR = {"images": "image", "audio files": "audio file", "videos": "video"}
+
+
+# --- Audio and video (R4.2) -------------------------------------------------
+#
+# Statistics come from container headers (`media.py`), never from decoding,
+# so these cost a few hundred bytes of I/O per file plus one streaming hash
+# for duplicate detection. A file whose format the probes don't cover is
+# reported as unprobed and still counts toward the dataset.
+
+MAX_PROFILED_MEDIA = 5_000
+# max/min clip length at or above which batching needs padding or cropping
+DURATION_SPREAD_RATIO = 10.0
+MAX_RESOLUTION_BARS = 10
+
+
+def _counted(values: Sequence[object]) -> dict[str, int]:
+    return {str(k): v for k, v in Counter(values).most_common()}
+
+
+def _probe_entries(
+    path: Path, extensions: set[str], probe: Callable[[BinaryIO], Any]
+) -> tuple[list[tuple[str, Any]], list[str], dict[str, list[str]]]:
+    """(name, info) for every probed file, the unprobed names, and content
+    hashes. An entry that raises — a zip member failing its CRC, say — is
+    unprobed too: the profile reports it rather than failing the ingest."""
+    probed: list[tuple[str, Any]] = []
+    unprobed: list[str] = []
+    hashes: dict[str, list[str]] = {}
+    with _media_entries(path, extensions) as entries:
+        for name, opener in entries:
+            if len(probed) + len(unprobed) >= MAX_PROFILED_MEDIA:
+                break
+            try:
+                with opener() as fh:
+                    info = probe(fh)
+                with opener() as fh:
+                    hashes.setdefault(_stream_md5(fh), []).append(name)
+            except Exception:  # noqa: BLE001 — unreadable entry, reported below
+                info = None
+            if info is None:
+                unprobed.append(name)
+            else:
+                probed.append((name, info))
+    return probed, unprobed, hashes
+
+
+def _unprobed_finding(unprobed: list[str], total: int, noun: str) -> list[Finding]:
+    if not unprobed:
+        return []
+    formats = sorted({PurePosixPath(n).suffix.lower() or "(none)" for n in unprobed})
+    return [
+        finding(
+            "unprobed_media", "info",
+            f"{len(unprobed)} of {total} {noun} have a header this profiler can't read "
+            f"({', '.join(formats)}). They still count toward the dataset but add "
+            "no statistics — re-encode them if they should.",
+            files=unprobed[:20],
+        )
+    ]
+
+
+def _duration_findings(durations: list[float], noun: str) -> list[Finding]:
+    positive = [d for d in durations if d > 0]
+    if len(positive) < 2:
+        return []
+    shortest, longest = min(positive), max(positive)
+    if longest / shortest < DURATION_SPREAD_RATIO:
+        return []
+    return [
+        finding(
+            "duration_spread", "info",
+            f"{noun.capitalize()} range from {shortest:.2f} s to {longest:.2f} s — pad or "
+            "crop to a fixed length (or bucket by length) before batching.",
+            min_seconds=shortest, max_seconds=longest,
+        )
+    ]
+
+
+def _duration_chart(durations: list[float], title: str) -> list[Chart]:
+    import pandas as pd
+
+    chart = histogram_chart("hist_duration", title, pd.Series(durations, dtype="float64"))
+    return [chart] if chart is not None else []
+
+
+# --- Waveforms (R4.5) ---------------------------------------------------------
+#
+# The audio counterpart of the image gallery: a min/max envelope of a few
+# sampled clips per class, so silence, clipping, DC offset or a class folder of
+# the wrong recordings shows at a glance. PCM WAV only — it is the one format
+# the stdlib decodes. FLAC/MP3 would need a decoder dependency this project
+# has avoided on purpose (see media.py), so they get statistics, not pictures,
+# and the chart says how many clips it could not draw.
+
+MAX_WAVEFORM_CLASSES = 8
+MAX_WAVEFORM_CLIPS_PER_CLASS = 2
+WAVEFORM_BUCKETS = 120
+WAVEFORM_MAX_SECONDS = 30.0  # longer clips are drawn from their first 30 s
+
+
+def wav_envelope(stream: BinaryIO) -> dict[str, Any] | None:
+    """Per-bucket [min, max] of a PCM WAV, scaled to [-1, 1] of full scale
+    and taken across all channels; None for anything `wave` can't decode
+    (float or compressed WAV, a truncated header)."""
+    import wave
+
+    import numpy as np
+
+    try:
+        with wave.open(stream, "rb") as wav:
+            channels, width, rate = wav.getnchannels(), wav.getsampwidth(), wav.getframerate()
+            total = wav.getnframes()
+            wanted = min(total, int(rate * WAVEFORM_MAX_SECONDS))
+            raw = wav.readframes(wanted)
+    except (wave.Error, EOFError, ValueError, OSError):
+        return None
+    if channels < 1 or rate <= 0 or width not in (1, 2, 3, 4):
+        return None
+    usable = len(raw) - len(raw) % (width * channels)
+    raw = raw[:usable]
+    if not raw:
+        return None
+    if width == 1:  # 8-bit WAV is unsigned
+        samples = np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128.0
+    elif width == 3:  # 24-bit: sign-extend each little-endian triple
+        triples = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+        values = triples[:, 0] | (triples[:, 1] << 8) | (triples[:, 2] << 16)
+        samples = np.where(values >= 1 << 23, values - (1 << 24), values).astype(np.float64)
+    else:
+        samples = np.frombuffer(raw, dtype=f"<i{width}").astype(np.float64)
+    samples /= float(1 << (8 * width - 1))
+    frames = samples.reshape(-1, channels)
+    buckets = np.array_split(frames, min(WAVEFORM_BUCKETS, len(frames)))
+    peaks = [[round(float(b.min()), 4), round(float(b.max()), 4)] for b in buckets]
+    return {
+        "peaks": peaks,
+        "sample_rate": rate,
+        "duration_seconds": total / rate,
+        "truncated": wanted < total,
+    }
+
+
+def waveform_chart(path: Path, names: list[str], undrawable: int) -> Chart | None:
+    """Envelopes for `names` (already chosen per class), or None if none
+    could be drawn."""
+    wanted = set(names)
+    clips: list[dict[str, Any]] = []
+    with _media_entries(path, {".wav"}) as entries:
+        for name, opener in entries:
+            if name not in wanted:
+                continue
+            try:
+                with opener() as fh:
+                    envelope = wav_envelope(fh)
+            except Exception:  # noqa: BLE001 — a bad member just isn't drawn
+                envelope = None
+            if envelope is None:
+                undrawable += 1
+                continue
+            clips.append({"name": name, "label": class_label(name), **envelope})
+    if not clips:
+        return None
+    return {
+        "key": "waveforms",
+        "type": "waveform",
+        "title": "Waveforms (sampled clips)",
+        "clips": clips,
+        # sampled clips that aren't PCM WAV, or failed to decode
+        "undrawable": undrawable,
+    }
+
+
+def _waveform_sample(names: list[str]) -> list[str]:
+    picked: dict[str, list[str]] = {}
+    for name in names:
+        label = class_label(name)
+        bucket = picked.get(label)
+        if bucket is None:
+            if len(picked) >= MAX_WAVEFORM_CLASSES:
+                continue
+            bucket = picked.setdefault(label, [])
+        if len(bucket) < MAX_WAVEFORM_CLIPS_PER_CLASS:
+            bucket.append(name)
+    return [name for bucket in picked.values() for name in bucket]
+
+
+def profile_audio(path: Path) -> tuple[dict[str, Any], list[Finding], list[Chart]]:
+    """Profile an audio-folder zip or a single .wav/.mp3/.flac file."""
+    probed, unprobed, hashes = _probe_entries(path, media.AUDIO_EXTENSIONS, media.probe_audio)
+    infos: list[media.AudioInfo] = [info for _, info in probed]
+    total = len(probed) + len(unprobed)
+    durations = [i.duration_seconds for i in infos if i.duration_seconds is not None]
+    sample_rates = _counted([i.sample_rate for i in infos if i.sample_rate])
+    channels = _counted([i.channels for i in infos if i.channels])
+
+    findings = _unprobed_finding(unprobed, total, "audio files")
+    if len(sample_rates) > 1:
+        rates = ", ".join(f"{rate} Hz ×{n}" for rate, n in sample_rates.items())
+        findings.append(
+            finding(
+                "mixed_sample_rates", "warning",
+                f"Clips use {len(sample_rates)} sample rates ({rates}) — resample to one "
+                "rate before training, or the model sees each one at a different time scale.",
+                sample_rates=sample_rates,
+            )
+        )
+    if len(channels) > 1:
+        findings.append(
+            finding(
+                "mixed_channels", "info",
+                "Clips mix channel counts (" + ", ".join(
+                    f"{c} ch ×{n}" for c, n in channels.items()
+                ) + ") — downmix or duplicate channels so every input has one shape.",
+                channels=channels,
+            )
+        )
+    findings.extend(_duration_findings(durations, "clips"))
+    duplicate_groups = _duplicate_groups(hashes)
+    findings.extend(_duplicate_findings(duplicate_groups, "audio files"))
+
+    summary: dict[str, Any] = {
+        "profiled_audio": total,
+        "unprobed": len(unprobed),
+        "duplicate_groups": len(duplicate_groups),
+        "total_duration_seconds": float(sum(durations)) if durations else None,
+        "duration_seconds": _dist(durations),
+        # durations counted from frames rather than read from a sample count
+        "estimated_durations": sum(1 for i in infos if not i.duration_exact),
+        "sample_rates": sample_rates,
+        "channels": channels,
+        "codecs": _counted([i.codec for i in infos]),
+    }
+    charts = _duration_chart(durations, "Clip duration (s)")
+    if sample_rates:
+        charts.append(
+            bar_chart(
+                "sample_rates", "Sample rates (Hz)",
+                list(sample_rates), [float(v) for v in sample_rates.values()],
+            )
+        )
+    # Sample per class from probed clips, preferring PCM WAV (the drawable
+    # kind) so a mixed folder still gets pictures where it can.
+    sampled = _waveform_sample(
+        [n for n, i in probed if i.codec == "pcm"] + [n for n, i in probed if i.codec != "pcm"]
+    )
+    drawable = [n for n in sampled if PurePosixPath(n).suffix.lower() == ".wav"]
+    waveforms = waveform_chart(path, drawable, len(sampled) - len(drawable))
+    if waveforms is not None:
+        charts.append(waveforms)
+    return summary, findings, charts
+
+
+def profile_video(path: Path) -> tuple[dict[str, Any], list[Finding], list[Chart]]:
+    """Profile a video-folder zip or a single .mp4/.mov/.webm/.mkv file."""
+    probed, unprobed, hashes = _probe_entries(path, media.VIDEO_EXTENSIONS, media.probe_video)
+    infos: list[media.VideoInfo] = [info for _, info in probed]
+    total = len(probed) + len(unprobed)
+    durations = [i.duration_seconds for i in infos if i.duration_seconds is not None]
+    frame_rates = [i.frame_rate for i in infos if i.frame_rate]
+    resolutions = _counted([f"{i.width}x{i.height}" for i in infos if i.width and i.height])
+    # 29.97 and 30 are different rates; 29.970029 and 29.97 are not.
+    distinct_rates = _counted([round(r, 2) for r in frame_rates])
+
+    findings = _unprobed_finding(unprobed, total, "videos")
+    if len(distinct_rates) > 1:
+        findings.append(
+            finding(
+                "mixed_frame_rates", "warning",
+                f"Videos use {len(distinct_rates)} frame rates ("
+                + ", ".join(f"{r} fps ×{n}" for r, n in distinct_rates.items())
+                + ") — resample to one rate so a clip of N frames always spans the same time.",
+                frame_rates=distinct_rates,
+            )
+        )
+    if len(resolutions) > 1:
+        findings.append(
+            finding(
+                "mixed_resolutions", "info",
+                f"Videos come in {len(resolutions)} resolutions — resize to one before "
+                "batching.",
+                resolutions=dict(list(resolutions.items())[:MAX_RESOLUTION_BARS]),
+            )
+        )
+    findings.extend(_duration_findings(durations, "videos"))
+    duplicate_groups = _duplicate_groups(hashes)
+    findings.extend(_duplicate_findings(duplicate_groups, "videos"))
+
+    summary: dict[str, Any] = {
+        "profiled_videos": total,
+        "unprobed": len(unprobed),
+        "duplicate_groups": len(duplicate_groups),
+        "total_duration_seconds": float(sum(durations)) if durations else None,
+        "duration_seconds": _dist(durations),
+        "width": _dist([i.width for i in infos if i.width]),
+        "height": _dist([i.height for i in infos if i.height]),
+        "frame_rate": _dist(frame_rates),
+        "resolutions": resolutions,
+        "codecs": _counted([i.codec for i in infos if i.codec]),
+    }
+    charts = _duration_chart(durations, "Video duration (s)")
+    if resolutions:
+        top = list(resolutions.items())[:MAX_RESOLUTION_BARS]
+        charts.append(
+            bar_chart(
+                "resolutions", "Resolutions",
+                [k for k, _ in top], [float(v) for _, v in top],
+            )
+        )
+    return summary, findings, charts
+
+
 # --- Text -------------------------------------------------------------------
 
+MAX_TOP_TOKENS = 20
+# Must match train_script.py's TRAIN_TEXT `tokenize`; a test pins the two.
+_TRAINER_TOKEN = re.compile(r"[a-z0-9]+")
 
-def profile_text_lines(path: Path) -> tuple[dict[str, Any], list[Finding], list[Chart]]:
-    import pandas as pd
+
+def _text_records(path: Path, jsonl_field: str | None) -> list[str]:
+    """Non-empty lines; for JSONL, the named string field of each record
+    (falling back to the raw line), since profiling `{"text": ..., "label":
+    ...}` as raw JSON measured the punctuation, not the text."""
+    import json
 
     text = path.read_text(encoding="utf-8", errors="replace")
     lines = [line for line in text.splitlines() if line.strip()]
+    if jsonl_field is None:
+        return lines
+    out: list[str] = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            out.append(line)
+            continue
+        value = record.get(jsonl_field) if isinstance(record, dict) else None
+        out.append(value if isinstance(value, str) else line)
+    return out
+
+
+def profile_text_lines(
+    path: Path, jsonl_field: str | None = None
+) -> tuple[dict[str, Any], list[Finding], list[Chart]]:
+    import pandas as pd
+
+    lines = _text_records(path, jsonl_field)
     findings: list[Finding] = []
 
     lengths = [len(line) for line in lines]
@@ -665,10 +1064,22 @@ def profile_text_lines(path: Path) -> tuple[dict[str, Any], list[Finding], list[
             )
         )
 
+    # Token statistics (R4.2, FR-3.3), with exactly the tokenizer the
+    # platform's text trainer uses (train_script.py's `tokenize`), so tokens
+    # per line reads directly against a model's seq_len and the vocabulary
+    # size against its embedding's.
+    token_lists = [_TRAINER_TOKEN.findall(line.lower()) for line in lines]
+    token_counts = Counter(token for tokens in token_lists for token in tokens)
+    tokens_per_line = [len(tokens) for tokens in token_lists]
+
     summary = {
         "non_empty_lines": len(lines),
         "duplicate_lines": duplicates,
         "chars_per_line": _dist(lengths),
+        "tokenizer": "lowercase alphanumeric words",
+        "total_tokens": sum(tokens_per_line),
+        "vocabulary_size": len(token_counts),
+        "tokens_per_line": _dist(tokens_per_line),
     }
     charts: list[Chart] = []
     if lengths:
@@ -677,6 +1088,19 @@ def profile_text_lines(path: Path) -> tuple[dict[str, Any], list[Finding], list[
         )
         if chart is not None:
             charts.append(chart)
+        chart = histogram_chart(
+            "hist_tokens_per_line", "Tokens per line", pd.Series(tokens_per_line)
+        )
+        if chart is not None:
+            charts.append(chart)
+    if token_counts:
+        top = token_counts.most_common(MAX_TOP_TOKENS)
+        charts.append(
+            bar_chart(
+                "top_tokens", f"Most frequent tokens (top {len(top)})",
+                [t for t, _ in top], [float(n) for _, n in top],
+            )
+        )
     return summary, findings, charts
 
 

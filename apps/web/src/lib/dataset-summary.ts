@@ -65,13 +65,86 @@ export function summaryFacts(summary: Record<string, unknown> | null | undefined
         .join(", ");
       if (text) facts.push({ label: "Color modes", value: text });
     }
+  } else if (num(summary.profiled_audio) !== null) {
+    count("Clips profiled", summary.profiled_audio);
+    count("Unreadable headers", summary.unprobed, true);
+    count("Duplicate groups", summary.duplicate_groups, true);
+    pushDuration(facts, summary);
+    const rates = tally(summary.sample_rates, " Hz");
+    if (rates) facts.push({ label: "Sample rates", value: rates, warn: rates.includes(",") });
+    const channels = tally(summary.channels, " ch");
+    if (channels) facts.push({ label: "Channels", value: channels });
+    const codecs = tally(summary.codecs);
+    if (codecs) facts.push({ label: "Codecs", value: codecs });
+  } else if (num(summary.profiled_videos) !== null) {
+    count("Videos profiled", summary.profiled_videos);
+    count("Unreadable headers", summary.unprobed, true);
+    count("Duplicate groups", summary.duplicate_groups, true);
+    pushDuration(facts, summary);
+    const resolutions = tally(summary.resolutions);
+    if (resolutions) facts.push({ label: "Resolutions", value: resolutions });
+    const fps = range(summary.frame_rate);
+    if (fps) facts.push({ label: "Frame rate (fps)", value: fps });
+    const codecs = tally(summary.codecs);
+    if (codecs) facts.push({ label: "Codecs", value: codecs });
   } else if (num(summary.non_empty_lines) !== null) {
     count("Non-empty lines", summary.non_empty_lines);
     count("Duplicate lines", summary.duplicate_lines, true);
     const r = range(summary.chars_per_line);
     if (r) facts.push({ label: "Characters per line", value: r });
+    count("Tokens", summary.total_tokens);
+    count("Vocabulary size", summary.vocabulary_size);
+    const t = range(summary.tokens_per_line);
+    if (t) facts.push({ label: "Tokens per line", value: t });
   }
   return facts;
+}
+
+/** "16000 Hz ×120, 44100 Hz ×3" from a {value: count} object, most common
+ * first; null when there is nothing to show. Sorted here rather than trusting
+ * the backend's order, because JS enumerates integer-like keys ("16000")
+ * in ascending numeric order no matter how the JSON listed them. */
+function tally(raw: unknown, unit = ""): string | null {
+  if (!raw || typeof raw !== "object") return null;
+  const text = Object.entries(raw as Record<string, unknown>)
+    .filter((e): e is [string, number] => num(e[1]) !== null)
+    .sort((a, b) => b[1] - a[1])
+    .map(([value, n]) => `${value}${unit} ×${formatStat(n)}`)
+    .join(", ");
+  return text || null;
+}
+
+/** Seconds as "45.2 s", "3 min 05 s" or "2 h 03 min" — a dataset's total
+ * length is read in hours, a single clip's in seconds. */
+export function formatDuration(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
+    return "—";
+  }
+  // Round before picking the unit, so 59.97 can't print as "60 s".
+  const shown = Number(seconds.toFixed(seconds < 10 ? 2 : 1));
+  if (shown < 60) return `${formatStat(shown)} s`;
+  const whole = Math.round(seconds);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  if (whole < 3600) return `${Math.floor(whole / 60)} min ${pad(whole % 60)} s`;
+  return `${Math.floor(whole / 3600)} h ${pad(Math.floor((whole % 3600) / 60))} min`;
+}
+
+function pushDuration(facts: Fact[], summary: Record<string, unknown>) {
+  const total = num(summary.total_duration_seconds);
+  if (total !== null) facts.push({ label: "Total duration", value: formatDuration(total) });
+  const d = summary.duration_seconds;
+  if (d && typeof d === "object") {
+    const dist = d as Record<string, unknown>;
+    const [min, max, mean] = [num(dist.min), num(dist.max), num(dist.mean)];
+    if (min !== null && max !== null) {
+      const avg = mean === null ? "" : ` (avg ${formatDuration(mean)})`;
+      facts.push({ label: "Duration", value: `${formatDuration(min)}–${formatDuration(max)}${avg}` });
+    }
+  }
+  const estimated = num(summary.estimated_durations);
+  if (estimated !== null && estimated > 0) {
+    facts.push({ label: "Estimated durations", value: formatStat(estimated) });
+  }
 }
 
 /** Per-column mean/std/min/max for tabular datasets, keyed by column name. */

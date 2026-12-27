@@ -17,7 +17,8 @@ import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/u
 import { api, errorMessage } from "@/lib/api/client";
 import { API_URL, useAuth } from "@/lib/auth-store";
 import { columnStats, formatStat, type ColumnStats } from "@/lib/dataset-summary";
-import { uploadDatasetFile, uploadDatasetFolder } from "@/lib/upload";
+import { describeWaveform, waveformPath, type WaveformClip } from "@/lib/waveform";
+import { DATASET_FILE_ACCEPT, uploadDatasetFile, uploadDatasetFolder } from "@/lib/upload";
 import { studioSocket } from "@/lib/ws";
 
 type Severity = "info" | "warning" | "critical";
@@ -72,34 +73,36 @@ export default function DataStudioPage() {
     datasets.data?.find((d) => d.id === selectedDataset) ?? datasets.data?.[0] ?? null;
 
   return (
-    <div className="mx-auto flex max-w-6xl gap-6">
-      <aside className="w-64 shrink-0">
-        <DatasetList
-          projectId={projectId}
-          datasets={datasets.data ?? []}
-          activeId={activeDataset?.id ?? null}
-          onSelect={(id) => {
-            setSelectedDataset(id);
-            setSelectedVersion(null);
-          }}
-        />
-      </aside>
-      {/* A `div`, not `main`: the app shell (`layout.tsx`) already owns the
-          page's one `<main>` landmark. */}
-      <div className="min-w-0 flex-1">
-        {activeDataset ? (
-          <DatasetDetail
-            key={activeDataset.id}
+    <div className="@container">
+      <div className="mx-auto flex max-w-6xl flex-col gap-6 lg:@2xl:flex-row">
+        <aside className="lg:@2xl:w-64 lg:@2xl:shrink-0">
+          <DatasetList
             projectId={projectId}
-            dataset={activeDataset}
-            selectedVersion={selectedVersion}
-            onSelectVersion={setSelectedVersion}
+            datasets={datasets.data ?? []}
+            activeId={activeDataset?.id ?? null}
+            onSelect={(id) => {
+              setSelectedDataset(id);
+              setSelectedVersion(null);
+            }}
           />
-        ) : (
-          <Card className="p-10 text-center text-sm text-fg-secondary">
-            Create a dataset to get started — upload a CSV, an image archive, or text.
-          </Card>
-        )}
+        </aside>
+        {/* A `div`, not `main`: the app shell (`layout.tsx`) already owns the
+            page's one `<main>` landmark. */}
+        <div className="min-w-0 lg:@2xl:flex-1">
+          {activeDataset ? (
+            <DatasetDetail
+              key={activeDataset.id}
+              projectId={projectId}
+              dataset={activeDataset}
+              selectedVersion={selectedVersion}
+              onSelectVersion={setSelectedVersion}
+            />
+          ) : (
+            <Card className="p-10 text-center text-sm text-fg-secondary">
+              Create a dataset to get started — upload a CSV, an image archive, or text.
+            </Card>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -202,7 +205,7 @@ function DatasetList({
           <ErrorText>{error}</ErrorText>
         </form>
       )}
-      <ul className="flex flex-col gap-1">
+      <ul className="flex flex-col gap-1 max-h-48 overflow-y-auto lg:@2xl:max-h-none lg:@2xl:overflow-visible">
         {datasets.map((d) => (
           <li key={d.id}>
             <button
@@ -250,9 +253,9 @@ function DatasetDetail({
 
   return (
     <div className="flex flex-col gap-6">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <h2 className="text-lg font-semibold text-fg">{dataset.name}</h2>
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+          <h2 className="text-lg font-semibold text-fg min-w-0 break-words">{dataset.name}</h2>
           {dataset.source !== "upload" && (
             <span title={dataset.source_ref ?? undefined}>
               <Badge>
@@ -291,7 +294,9 @@ function DatasetDetail({
         </Card>
       )}
 
-      <Discussion projectId={projectId} targetType="dataset" targetId={dataset.id} />
+      <div className="overflow-x-auto break-words">
+        <Discussion projectId={projectId} targetType="dataset" targetId={dataset.id} />
+      </div>
     </div>
   );
 }
@@ -321,7 +326,7 @@ function UploadButton({ datasetId }: { datasetId: string }) {
   }
 
   return (
-    <div className="flex items-center gap-3">
+    <div className="flex items-center gap-3 flex-wrap">
       <LiveRegion message={announce} />
       <ErrorText>{error}</ErrorText>
       {progress !== null ? (
@@ -346,7 +351,7 @@ function UploadButton({ datasetId }: { datasetId: string }) {
         ref={inputRef}
         type="file"
         hidden
-        accept=".csv,.json,.jsonl,.zip,.txt,.md,.wav,.mp3,.flac,.mp4,.png,.jpg,.jpeg,.webp"
+        accept={DATASET_FILE_ACCEPT}
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (file) void run(file.name, (onProgress) => uploadDatasetFile(datasetId, file, onProgress));
@@ -415,7 +420,7 @@ function VersionDetail({
       <Card className="border-danger/30 p-5">
         <LiveRegion message={datasetVersionMessage(version.status)} />
         <p className="mb-1 text-sm font-medium text-danger">Ingest failed</p>
-        <p className="font-mono text-xs text-fg-secondary">{version.error}</p>
+        <p className="font-mono text-xs text-fg-secondary break-words">{version.error}</p>
       </Card>
     );
   }
@@ -459,7 +464,7 @@ function VersionDetail({
             {findings.map((f, i) => (
               <li key={i} className="flex items-start gap-2 text-sm">
                 <Badge tone={SEVERITY_TONE[f.severity] ?? "default"}>{f.kind}</Badge>
-                <span className="text-fg-secondary">{f.message}</span>
+                <span className="text-fg-secondary min-w-0 break-words">{f.message}</span>
               </li>
             ))}
           </ul>
@@ -490,7 +495,7 @@ function VersionDetail({
       {analysis.data?.report_md && (
         <Card className="p-5">
           <h3 className="mb-3 text-sm font-medium text-primary">AI analysis</h3>
-          <div className="markdown-body max-w-none">
+          <div className="markdown-body max-w-none overflow-x-auto break-words">
             <ReactMarkdown>{analysis.data.report_md}</ReactMarkdown>
           </div>
         </Card>
@@ -520,6 +525,8 @@ type ChartPayload = {
   points?: { x: number; y: number; label: string | null }[];
   rows_total?: number;
   rows_used?: number;
+  clips?: WaveformClip[];
+  undrawable?: number;
 };
 
 function ChartsSection({
@@ -556,7 +563,7 @@ function ChartsSection({
         <Card
           key={chart.key}
           className={`p-4 ${
-            ["heatmap", "gallery", "timeseries", "projection"].includes(chart.type)
+            ["heatmap", "gallery", "timeseries", "projection", "waveform"].includes(chart.type)
               ? "lg:col-span-2"
               : ""
           }`}
@@ -573,6 +580,9 @@ function ChartsSection({
           )}
           {chart.type === "gallery" && chart.classes && (
             <ImageGallery classes={chart.classes} />
+          )}
+          {chart.type === "waveform" && chart.clips && (
+            <Waveforms clips={chart.clips} undrawable={chart.undrawable ?? 0} />
           )}
           {chart.type === "timeseries" && chart.timestamps && chart.series && (
             <TimeSeries
@@ -675,7 +685,9 @@ function TimeSeries({
   const formatStamp = (x: number) => new Date(x).toISOString().slice(0, 16).replace("T", " ");
   return (
     <div>
-      <LineChart series={chartSeries} title={title} xLabel={xLabel} xFormat={formatStamp} />
+      <div className="overflow-x-auto">
+        <LineChart series={chartSeries} title={title} xLabel={xLabel} xFormat={formatStamp} />
+      </div>
       {pointsTotal !== undefined && pointsTotal > timestamps.length && (
         <p className="mt-1 text-xs text-fg-muted">
           Showing {timestamps.length} of {pointsTotal} rows, evenly sampled across the full
@@ -838,6 +850,62 @@ function ImageGallery({
   );
 }
 
+const WAVE_W = 240;
+const WAVE_H = 48;
+
+/** Sampled clips' envelopes grouped by class (R4.5) — the audio counterpart
+ * of ImageGallery. Each picture's description is both the SVG's accessible
+ * name and visible caption text, so nothing is conveyed by shape alone. */
+function Waveforms({ clips, undrawable }: { clips: WaveformClip[]; undrawable: number }) {
+  const byClass = new Map<string, WaveformClip[]>();
+  for (const clip of clips) byClass.set(clip.label, [...(byClass.get(clip.label) ?? []), clip]);
+  return (
+    <div className="flex flex-col gap-4">
+      {[...byClass.entries()].map(([label, group]) => (
+        <div key={label} className="flex flex-col gap-2">
+          <h4 className="font-mono text-xs text-fg-muted">
+            {label} <span className="text-fg-muted/70">({group.length} shown)</span>
+          </h4>
+          <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {group.map((clip) => {
+              const description = describeWaveform(clip);
+              return (
+                <li key={clip.name} className="flex flex-col gap-1">
+                  <svg
+                    viewBox={`0 0 ${WAVE_W} ${WAVE_H}`}
+                    preserveAspectRatio="none"
+                    role="img"
+                    aria-label={`Waveform of ${clip.name}: ${description}`}
+                    className="h-12 w-full rounded border border-white/10 bg-white/5 text-accent"
+                  >
+                    <line x1={0} x2={WAVE_W} y1={WAVE_H / 2} y2={WAVE_H / 2} className="stroke-white/15" strokeWidth={1} />
+                    <path
+                      d={waveformPath(clip.peaks, WAVE_W, WAVE_H)}
+                      stroke="currentColor"
+                      strokeWidth={Math.max(1, (WAVE_W / Math.max(clip.peaks.length, 1)) * 0.7)}
+                      fill="none"
+                    />
+                  </svg>
+                  <span className="truncate font-mono text-[11px] text-fg-muted" title={clip.name}>
+                    {clip.name}
+                  </span>
+                  <span className="text-xs text-fg-secondary">{description}</span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ))}
+      {undrawable > 0 && (
+        <p className="text-xs text-fg-muted">
+          {undrawable} sampled {undrawable === 1 ? "clip isn't" : "clips aren't"} drawn — waveforms are
+          shown for PCM WAV only; other formats still contribute the statistics above.
+        </p>
+      )}
+    </div>
+  );
+}
+
 function Heatmap({ labels, matrix }: { labels: string[]; matrix: number[][] }) {
   const cellColor = (value: number) => {
     const intensity = Math.min(1, Math.abs(value));
@@ -941,7 +1009,11 @@ function SchemaCard({
     );
   }
 
-  if (schema.kind === "image_folder" && schema.class_counts) {
+  // Folder-per-class archives of any media kind (R4.2): images, clips, videos.
+  if (
+    (schema.kind === "image_folder" || schema.kind === "audio_folder" || schema.kind === "video_folder") &&
+    schema.class_counts
+  ) {
     const counts = schema.class_counts as Record<string, number>;
     const max = Math.max(...Object.values(counts), 1);
     return (

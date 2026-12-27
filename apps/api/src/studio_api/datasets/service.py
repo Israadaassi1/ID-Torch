@@ -8,6 +8,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api import quotas
+from studio_api.datasets import media
+from studio_api.datasets.profilers import IMAGE_EXTENSIONS
 from studio_api.datasets.splits import (
     STRATEGIES,
     STRATEGY_HASH,
@@ -32,10 +34,12 @@ MAX_DATASET_BYTES = 10 * 1024**3  # 10 GB (FR-3.1)
 PART_SIZE = 16 * 1024**2  # 16 MiB parts
 UPLOAD_SESSION_TTL_HOURS = 24
 
+# Derived from the sets ingest dispatches on, so an upload this accepts is one
+# ingest can read. (They had drifted: .wav/.mp3/.flac/.mp4 and single images
+# were accepted here and then failed ingest as "Unsupported dataset file type".)
 ALLOWED_EXTENSIONS = {
     ".csv", ".json", ".jsonl", ".zip", ".txt", ".md",
-    ".wav", ".mp3", ".flac", ".mp4",
-    ".png", ".jpg", ".jpeg", ".webp",
+    *IMAGE_EXTENSIONS, *media.AUDIO_EXTENSIONS, *media.VIDEO_EXTENSIONS,
 }
 
 

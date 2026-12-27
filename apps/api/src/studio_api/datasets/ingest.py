@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.pool import NullPool
 
 from studio_api.agent import llm_client
-from studio_api.datasets import profilers
+from studio_api.datasets import media, profilers
 from studio_api.events.service import emit
 from studio_api.jobs.runtime import JobContext, job_handler
 from studio_api.jobs.service import enqueue_job
@@ -33,9 +33,18 @@ MAX_ZIP_ENTRIES = 50_000
 MAX_UNCOMPRESSED_BYTES = 20 * 1024**3
 MAX_COMPRESSION_RATIO = 200  # zip-bomb heuristic
 
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
-AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac"}
+IMAGE_EXTENSIONS = profilers.IMAGE_EXTENSIONS
+AUDIO_EXTENSIONS = media.AUDIO_EXTENSIONS
+VIDEO_EXTENSIONS = media.VIDEO_EXTENSIONS
 TEXT_EXTENSIONS = {".txt", ".md"}
+
+# Media kind of an archive member, by extension; the kind with the most
+# members decides a zip's modality (R4.2).
+_MEDIA_KINDS: dict[str, Modality] = {
+    **{ext: Modality.image for ext in IMAGE_EXTENSIONS},
+    **{ext: Modality.audio for ext in AUDIO_EXTENSIONS},
+    **{ext: Modality.video for ext in VIDEO_EXTENSIONS},
+}
 
 
 class IngestError(Exception):
@@ -174,16 +183,24 @@ def profile_file(
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     if modality == Modality.tabular:
         return profilers.profile_tabular(path)
-    if modality == Modality.image:
-        summary, findings, charts = profilers.profile_image_zip(path)
-        class_counts = schema_info.get("class_counts") or {}
-        findings.extend(profilers.image_class_findings(class_counts))
-        if class_counts:
-            charts.append(profilers.class_distribution_chart(class_counts))
-        return summary, findings, charts
     if modality == Modality.text:
-        return profilers.profile_text_lines(path)
-    return {}, [], []
+        fields = schema_info.get("fields") or []
+        jsonl_field = "text" if schema_info.get("kind") == "jsonl" and "text" in fields else None
+        return profilers.profile_text_lines(path, jsonl_field)
+    media_profilers = {
+        Modality.image: (profilers.profile_images, "images"),
+        Modality.audio: (profilers.profile_audio, "clips"),
+        Modality.video: (profilers.profile_video, "videos"),
+    }
+    if modality not in media_profilers:
+        return {}, [], []
+    profile, noun = media_profilers[modality]
+    summary, findings, charts = profile(path)
+    class_counts = schema_info.get("class_counts") or {}
+    findings.extend(profilers.image_class_findings(class_counts, noun))
+    if class_counts:
+        charts.append(profilers.class_distribution_chart(class_counts))
+    return summary, findings, charts
 
 
 # --- File analysis ----------------------------------------------------------
@@ -201,7 +218,38 @@ def analyze_file(path: Path) -> tuple[Modality, int, dict[str, Any]]:
         text = path.read_text(encoding="utf-8", errors="replace")
         lines = [ln for ln in text.splitlines() if ln.strip()]
         return Modality.text, len(lines), {"kind": "plain_text", "non_empty_lines": len(lines)}
+    if suffix in IMAGE_EXTENSIONS:
+        return _analyze_single_image(path)
+    if suffix in AUDIO_EXTENSIONS or suffix in VIDEO_EXTENSIONS:
+        # A single clip (R4.2). Its header is probed by the profiler, and a
+        # format the probe can't read is reported there rather than failing
+        # here — the file is still a valid one-sample dataset.
+        modality = _MEDIA_KINDS[suffix]
+        return modality, 1, {"kind": f"{modality.value}_file", "format": suffix[1:]}
     raise IngestError(f"Unsupported dataset file type: {suffix}")
+
+
+def _analyze_single_image(path: Path) -> tuple[Modality, int, dict[str, Any]]:
+    from PIL import Image
+
+    try:
+        with Image.open(path) as img:
+            width, height = img.size
+            mode, image_format = img.mode, img.format
+            img.verify()
+    except Exception as exc:  # noqa: BLE001 — surfaced to the user
+        raise IngestError(f"Could not decode image: {type(exc).__name__}: {exc}") from exc
+    return (
+        Modality.image,
+        1,
+        {
+            "kind": "image_file",
+            "format": (image_format or path.suffix[1:]).lower(),
+            "width": width,
+            "height": height,
+            "mode": mode,
+        },
+    )
 
 
 def _analyze_csv(path: Path) -> tuple[Modality, int, dict[str, Any]]:
@@ -275,28 +323,39 @@ def _analyze_zip(path: Path) -> tuple[Modality, int, dict[str, Any]]:
     with zf:
         validate_zip_safety(zf, path.stat().st_size)
 
-        class_counts: dict[str, int] = {}
-        image_count = 0
+        # Folder-per-class convention: cats/img1.png → class "cats", counted
+        # separately per media kind so the majority kind can be picked.
+        by_kind: dict[Modality, dict[str, int]] = {}
         other_files = 0
         for info in zf.infolist():
             if info.is_dir():
                 continue
             entry = PurePosixPath(info.filename.replace("\\", "/"))
-            if entry.suffix.lower() in IMAGE_EXTENSIONS:
-                image_count += 1
-                # Folder-per-class convention: cats/img1.png → class "cats".
-                label = entry.parts[-2] if len(entry.parts) >= 2 else "(root)"
-                class_counts[label] = class_counts.get(label, 0) + 1
+            kind = _MEDIA_KINDS.get(entry.suffix.lower())
+            if kind is not None:
+                counts = by_kind.setdefault(kind, {})
+                label = profilers.class_label(info.filename)
+                counts[label] = counts.get(label, 0) + 1
             elif not entry.name.startswith("."):
                 other_files += 1
 
-        if image_count == 0:
-            raise IngestError("Archive contains no supported image files.")
+        if not by_kind:
+            raise IngestError("Archive contains no supported image, audio, or video files.")
+        totals = {kind: sum(counts.values()) for kind, counts in by_kind.items()}
+        # A tie goes to image, then audio, then video (max keeps the first).
+        modality = max(
+            (Modality.image, Modality.audio, Modality.video),
+            key=lambda kind: totals.get(kind, 0),
+        )
+        class_counts = by_kind[modality]
+        # Media of a minority kind isn't trained on (the trainer extracts
+        # only the chosen kind), so it is reported alongside the rest.
+        other_files += sum(n for kind, n in totals.items() if kind != modality)
         return (
-            Modality.image,
-            image_count,
+            modality,
+            totals[modality],
             {
-                "kind": "image_folder",
+                "kind": f"{modality.value}_folder",
                 "classes": sorted(class_counts),
                 "class_counts": class_counts,
                 "other_files": other_files,

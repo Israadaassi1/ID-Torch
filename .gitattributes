@@ -3,3 +3,9 @@
 *.jpg binary
 *.ico binary
 *.woff2 binary
+*.wav binary
+*.flac binary
+*.mp3 binary
+*.mp4 binary
+*.webm binary
+*.mkv binary
