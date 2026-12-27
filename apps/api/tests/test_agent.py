@@ -403,3 +403,56 @@ async def test_learning_mode_selects_the_pedagogy_prompt_per_user(
 
     systems = [req["system"] for req in scripted_llm["requests"]]
     assert systems == [SYSTEM_PROMPT, system_prompt_for(True), SYSTEM_PROMPT]
+
+
+async def test_pending_plans_are_listed_from_the_server_for_every_member(
+    client: httpx.AsyncClient, scripted_llm: dict[str, Any]
+) -> None:
+    """A plan awaiting approval must be findable after a reload, in another
+    tab, and by a teammate — none of which sessionStorage could do."""
+    create = (
+        "create_model",
+        {"name": "m", "task": "tabular_classification", "template": "tabular_mlp"},
+    )
+    # Propose, reject (the model replies), then propose again: the realistic
+    # order — a conversation can't take a new message mid-tool-call.
+    scripted_llm["queue"] = [
+        tool_turn([create]), text_turn("Understood, not creating it."), tool_turn([create]),
+    ]
+    async with client:
+        owner = await make_user(client, "planowner")
+        teammate = await make_user(client, "planviewer")
+        outsider = await make_user(client, "planoutsider")
+        pid = await make_project(client, owner)
+        await add_member(client, pid, owner, teammate, "viewer")
+        conv = await start_conversation(client, owner["headers"], pid)
+
+        async def propose() -> str:
+            r = await client.post(
+                f"/api/v1/conversations/{conv}/messages",
+                json={"content": "make a model"},
+                headers=owner["headers"],
+            )
+            assert r.json()["status"] == "awaiting_approval", r.text
+            return str(r.json()["plan"]["id"])
+
+        first = await propose()
+        r = await client.post(f"/api/v1/plans/{first}/reject", headers=owner["headers"])
+        assert r.status_code == 200, r.text
+        second = await propose()
+
+        url = f"/api/v1/conversations/{conv}/plans"
+        r = await client.get(url, headers=owner["headers"])
+        assert [p["id"] for p in r.json()] == [second, first]  # newest first
+
+        r = await client.get(url, params={"status": "awaiting_approval"},
+                             headers=teammate["headers"])
+        assert r.status_code == 200, r.text
+        pending = r.json()
+        assert [p["id"] for p in pending] == [second]
+        assert pending[0]["steps"][0]["tool_name"] == "create_model"
+
+        r = await client.get(url, params={"status": "not_a_status"}, headers=owner["headers"])
+        assert r.status_code == 422
+        r = await client.get(url, headers=outsider["headers"])
+        assert r.status_code == 404

@@ -3763,6 +3763,58 @@
     }
    }
   },
+  "/api/v1/deployments/{deployment_id}/builds/{build_id}/mar": {
+   "get": {
+    "tags": [
+     "deployments"
+    ],
+    "summary": "Download Mar",
+    "description": "R3.3, FR-13.2: the TorchServe model archive for one build.\n\nPer-build rather than active-build-only, like the TorchScript and ONNX\nroutes above and unlike the self-host bundle: an operator registering a\nmodel with TorchServe may well want the archive for the build they\nalready validated, not whichever one happens to be serving now.",
+    "operationId": "download_mar_api_v1_deployments__deployment_id__builds__build_id__mar_get",
+    "parameters": [
+     {
+      "name": "deployment_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Deployment Id"
+      }
+     },
+     {
+      "name": "build_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Build Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/deployments/{deployment_id}/builds/{build_id}/onnx": {
    "get": {
     "tags": [
@@ -5641,6 +5693,70 @@
     }
    }
   },
+  "/api/v1/conversations/{conversation_id}/plans": {
+   "get": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "List Conversation Plans",
+    "description": "A conversation's plans, newest first, optionally by status.\n\n`?status=awaiting_approval` is how a client finds the plan waiting on\nit after a reload, in another tab, or one a teammate's turn produced \u2014\nthe web app used to remember the id in sessionStorage, which lost it\nwith the tab and never showed it to anyone else.",
+    "operationId": "list_conversation_plans_api_v1_conversations__conversation_id__plans_get",
+    "parameters": [
+     {
+      "name": "conversation_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Conversation Id"
+      }
+     },
+     {
+      "name": "status",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "$ref": "#/components/schemas/PlanStatus"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Status"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/PlanResponse"
+         },
+         "title": "Response List Conversation Plans Api V1 Conversations  Conversation Id  Plans Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/plans/{plan_id}": {
    "get": {
     "tags": [
@@ -6515,6 +6631,11 @@
      "has_onnx": {
       "type": "boolean",
       "title": "Has Onnx"
+     },
+     "has_mar": {
+      "type": "boolean",
+      "title": "Has Mar",
+      "default": false
      }
     },
     "type": "object",
@@ -8736,6 +8857,18 @@
        }
       ],
       "title": "Text"
+     },
+     "audio_base64": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 8000000
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Audio Base64"
      },
      "explain_method": {
       "anyOf": [
