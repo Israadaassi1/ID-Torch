@@ -117,81 +117,83 @@ export default function DocsPage() {
   });
 
   return (
-    <div className="mx-auto flex max-w-5xl gap-6">
-      <LiveRegion message={announce} />
-      <aside className="w-56 shrink-0">
-        <h1 className="mb-3 text-sm font-semibold text-fg">Documentation</h1>
-        <div className="mb-4 flex flex-col gap-1.5">
-          {KINDS.map((k) => (
-            <Button
-              key={k.kind}
-              variant="ghost"
-              className="justify-start"
-              onClick={() => generate.mutate(k.kind)}
-              disabled={generate.isPending}
-            >
-              ✦ {k.label}
-            </Button>
-          ))}
-        </div>
-        <ErrorText>{error}</ErrorText>
-        <ul className="flex flex-col gap-1">
-          {documents.data?.map((d) => (
-            <li key={d.id}>
-              <button
-                onClick={() => setSelected(d.id)}
-                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm transition-colors ${
-                  d.id === selected
-                    ? "bg-primary/15 text-primary"
-                    : "text-fg-secondary hover:bg-white/5 hover:text-fg"
-                }`}
+    <div className="@container">
+      <div className="mx-auto flex max-w-5xl flex-col gap-6 lg:@2xl:flex-row">
+        <LiveRegion message={announce} />
+        <aside className="lg:@2xl:w-56 lg:@2xl:shrink-0">
+          <h1 className="mb-3 text-sm font-semibold text-fg">Documentation</h1>
+          <div className="mb-4 flex gap-1.5 flex-row flex-wrap lg:@2xl:flex-col lg:@2xl:flex-nowrap">
+            {KINDS.map((k) => (
+              <Button
+                key={k.kind}
+                variant="ghost"
+                className="justify-start"
+                onClick={() => generate.mutate(k.kind)}
+                disabled={generate.isPending}
               >
-                <span className="truncate">{d.title}</span>
-                <Badge>v{d.version}</Badge>
-              </button>
-            </li>
-          ))}
-        </ul>
-      </aside>
-      {/* A `div`, not `main`: the app shell (`layout.tsx`) already owns the
-          page's one `<main>` landmark. */}
-      <div className="min-w-0 flex-1">
-        {selectedDoc.data ? (
-          <div className="flex flex-col gap-3">
-            {history.data && history.data.length > 1 && (
-              <div className="flex flex-wrap items-center gap-1.5 text-xs text-fg-muted">
-                <span>History:</span>
-                {history.data.map((v) => (
-                  <button
-                    key={v.id}
-                    onClick={() => setSelected(v.id)}
-                    className={`rounded-full border px-2 py-0.5 font-mono transition-colors ${
-                      v.id === selected
-                        ? "border-primary/50 bg-primary/10 text-primary"
-                        : "border-white/10 text-fg-secondary hover:bg-white/5"
-                    }`}
-                  >
-                    v{v.version}
-                  </button>
-                ))}
-              </div>
-            )}
-            <DocViewer
-              key={selectedDoc.data.id}
-              doc={selectedDoc.data}
-              previous={
-                previousDoc.data
-                  ? { version: previousDoc.data.version, content_md: previousDoc.data.content_md }
-                  : null
-              }
-            />
+                ✦ {k.label}
+              </Button>
+            ))}
           </div>
-        ) : (
-          <Card className="p-10 text-center text-sm text-fg-secondary">
-            Generate a document — the AI writes it from your project&apos;s real
-            datasets, models, and runs.
-          </Card>
-        )}
+          <ErrorText>{error}</ErrorText>
+          <ul className="flex flex-col gap-1 max-h-48 overflow-y-auto lg:@2xl:max-h-none lg:@2xl:overflow-visible">
+            {documents.data?.map((d) => (
+              <li key={d.id}>
+                <button
+                  onClick={() => setSelected(d.id)}
+                  className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                    d.id === selected
+                      ? "bg-primary/15 text-primary"
+                      : "text-fg-secondary hover:bg-white/5 hover:text-fg"
+                  }`}
+                >
+                  <span className="truncate">{d.title}</span>
+                  <Badge>v{d.version}</Badge>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </aside>
+        {/* A `div`, not `main`: the app shell (`layout.tsx`) already owns the
+            page's one `<main>` landmark. */}
+        <div className="min-w-0 lg:@2xl:flex-1 overflow-x-auto break-words">
+          {selectedDoc.data ? (
+            <div className="flex flex-col gap-3">
+              {history.data && history.data.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-xs text-fg-muted">
+                  <span>History:</span>
+                  {history.data.map((v) => (
+                    <button
+                      key={v.id}
+                      onClick={() => setSelected(v.id)}
+                      className={`rounded-full border px-2 py-0.5 font-mono transition-colors ${
+                        v.id === selected
+                          ? "border-primary/50 bg-primary/10 text-primary"
+                          : "border-white/10 text-fg-secondary hover:bg-white/5"
+                      }`}
+                    >
+                      v{v.version}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <DocViewer
+                key={selectedDoc.data.id}
+                doc={selectedDoc.data}
+                previous={
+                  previousDoc.data
+                    ? { version: previousDoc.data.version, content_md: previousDoc.data.content_md }
+                    : null
+                }
+              />
+            </div>
+          ) : (
+            <Card className="p-10 text-center text-sm text-fg-secondary">
+              Generate a document — the AI writes it from your project&apos;s real
+              datasets, models, and runs.
+            </Card>
+          )}
+        </div>
       </div>
     </div>
   );
