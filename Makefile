@@ -3,7 +3,7 @@
 
 COMPOSE := docker compose -f infra/compose.dev.yaml
 
-.PHONY: up down logs ps build test seed api-shell fmt
+.PHONY: up down clean logs ps build test api-shell
 
 up: ## Build (if needed) and start the full dev stack
 	$(COMPOSE) up --build -d
@@ -26,13 +26,10 @@ ps: ## Show service status
 build: ## Rebuild images without starting
 	$(COMPOSE) build
 
-# Run the API test suite inside the api image against the compose services.
-test: ## Run the backend test suite in a throwaway api container
-	$(COMPOSE) run --rm \
-		-e STUDIO_DATABASE_URL=postgresql+asyncpg://studio:studio@postgres:5432/studio \
-		-e STUDIO_REDIS_URL=redis://redis:6379/0 \
-		-e STUDIO_S3_ENDPOINT=http://minio:9000 \
-		api pytest -q
+# Run the API test suite in the `test` image (runtime + dev dependencies).
+# Env and the studio_test database are set up by the compose service / conftest.
+test: ## Run the backend test suite in a throwaway container
+	$(COMPOSE) --profile test run --rm --build test
 
 api-shell: ## Open a shell in a throwaway api container
 	$(COMPOSE) run --rm api /bin/sh
