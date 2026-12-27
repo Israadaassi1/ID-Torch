@@ -270,7 +270,13 @@ async def test_settings_default_off_and_are_readable_and_writable(
         pid = await make_project(client, owner)
 
         r = await client.get(f"/api/v1/projects/{pid}", headers=owner["headers"])
+        no_quotas = {  # NFR-7: unset means unlimited
+            "quota_ai_tokens_per_day": None,
+            "quota_storage_bytes": None,
+            "quota_training_minutes_per_day": None,
+        }
         assert r.json()["settings"] == {
+            **no_quotas,
             "auto_approve_agent": False,
             "require_prod_approval": False,
         }
@@ -282,6 +288,7 @@ async def test_settings_default_off_and_are_readable_and_writable(
         )
         assert r.status_code == 200
         assert r.json()["settings"] == {
+            **no_quotas,
             "auto_approve_agent": True,
             "require_prod_approval": False,
         }
@@ -293,6 +300,7 @@ async def test_settings_default_off_and_are_readable_and_writable(
             headers=owner["headers"],
         )
         assert r.json()["settings"] == {
+            **no_quotas,
             "auto_approve_agent": True,
             "require_prod_approval": True,
         }
@@ -328,7 +336,7 @@ async def test_settings_history_records_changes_newest_first(client: httpx.Async
         # Newest first.
         assert history[0]["changes"] == {"require_prod_approval": True}
         assert history[1]["changes"] == {"auto_approve_agent": True}
-        assert history[0]["changed_by_name"] == "owner"
+        assert history[0]["changed_by_name"] == "Owner"
 
 
 async def test_settings_history_requires_admin(client: httpx.AsyncClient) -> None:

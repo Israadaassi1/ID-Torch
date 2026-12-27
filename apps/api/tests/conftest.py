@@ -2,6 +2,7 @@ import asyncio
 import os
 import warnings
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 # Must be set before any studio_api import caches Settings.
 TEST_DB_NAME = "studio_test"
@@ -12,6 +13,48 @@ ADMIN_DSN = f"postgresql://studio:studio@{PG_HOST}:{PG_PORT}/postgres"
 os.environ["STUDIO_DATABASE_URL"] = TEST_DB_URL
 os.environ["STUDIO_CELERY_EAGER"] = "true"
 os.environ["STUDIO_RATE_LIMIT_ENABLED"] = "false"  # dedicated tests re-enable it
+# Tests never reach a real outside service or the developer's data, whatever the
+# shell or apps/api/.env says. Assigned, not setdefault: an environment variable
+# beats .env, and these beat the shell. A test that needs one of them sets it
+# with monkeypatch. STUDIO_DATABASE_URL is replaced above.
+os.environ.update(
+    {
+        "STUDIO_ANTHROPIC_API_KEY": "",
+        "STUDIO_SMTP_HOST": "",
+        "STUDIO_SMTP_USER": "",
+        "STUDIO_SMTP_PASSWORD": "",
+        "STUDIO_GITHUB_CLIENT_ID": "",
+        "STUDIO_GITHUB_CLIENT_SECRET": "",
+        "STUDIO_SENTRY_DSN": "",
+        "STUDIO_OTEL_EXPORTER_ENDPOINT": "",
+        "STUDIO_SANDBOX_MODE": "subprocess",  # container tests opt in themselves
+        # The dev MinIO credentials (compose and CI use the same ones).
+        "STUDIO_S3_ACCESS_KEY": "studio",
+        "STUDIO_S3_SECRET_KEY": "studio-secret",
+        "STUDIO_S3_PUBLIC_ENDPOINT": "",
+    }
+)
+
+
+def _test_redis_url(url: str) -> str:
+    """Keep a URL that names a db other than 0; otherwise use db 15 on that host."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("redis", "rediss"):
+        return "redis://localhost:6379/15"
+    query = dict(parse_qsl(parts.query))
+    db = query.pop("db", parts.path.strip("/"))  # redis-py lets ?db= beat the path
+    number = int(db) if db.isdecimal() and int(db) != 0 else 15
+    return urlunsplit(parts._replace(path=f"/{number}", query=urlencode(query)))
+
+
+def _test_s3_endpoint(url: str) -> str:
+    """Only a local MinIO (or the compose service); anything else is replaced."""
+    local = ("localhost", "127.0.0.1", "::1", "minio")
+    return url if urlsplit(url).hostname in local else "http://localhost:9000"
+
+
+os.environ["STUDIO_REDIS_URL"] = _test_redis_url(os.environ.get("STUDIO_REDIS_URL", ""))
+os.environ["STUDIO_S3_ENDPOINT"] = _test_s3_endpoint(os.environ.get("STUDIO_S3_ENDPOINT", ""))
 
 import asyncpg  # noqa: E402
 import httpx  # noqa: E402

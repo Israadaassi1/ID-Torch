@@ -146,7 +146,7 @@ async def test_storage_quota_allows_an_upload_within_budget(
         r = await upload_and_complete(
             client, user["headers"], dataset["id"], "d.csv", b"f1,f2,label\n0,0,a\n1,1,b\n"
         )
-        assert r.status_code == 201, r.text
+        assert r.status_code == 200, r.text  # upload completion answers 200
 
 
 async def test_training_quota_blocks_a_new_run_once_todays_minutes_meet_it(
