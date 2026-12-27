@@ -160,8 +160,12 @@ deployments (
   active_build_id FK NULL, previous_build_id FK NULL   -- blue/green + rollback (FR-13.5)
 )
 
-deployment_builds ( id, deployment_id FK, image_ref TEXT, build_log_key TEXT,
-                    status ENUM(queued,building,testing,ready,failed), smoke_report JSONB )
+deployment_builds ( id, deployment_id FK, registry_version_id FK,
+                    status ENUM(queued,building,testing,ready,failed),
+                    -- export artifacts, one object-storage key each:
+                    torchscript_key, onnx_key, bundle_key (self-host zip),
+                    mar_key (TorchServe archive),
+                    signature JSONB, smoke_report JSONB (parity, latency), error )
 
 endpoint_keys ( id, deployment_id FK, name, key_hash UNIQUE, revoked_at )
 

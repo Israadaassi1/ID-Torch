@@ -103,6 +103,8 @@ class DeploymentBuild(TimestampMixin, Base):
     torchscript_key: Mapped[str | None] = mapped_column(String(600))
     onnx_key: Mapped[str | None] = mapped_column(String(600))
     bundle_key: Mapped[str | None] = mapped_column(String(600))
+    # R3.3: the TorchServe model archive for this build.
+    mar_key: Mapped[str | None] = mapped_column(String(600))
     signature: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     smoke_report: Mapped[dict[str, Any] | None] = mapped_column(JSONB)  # parity, latency
     error: Mapped[str | None] = mapped_column(String(2000))

@@ -105,7 +105,7 @@ function AlertsSection({ projectId }: { projectId: string }) {
         {alerts.data.map((a) => (
           <Card key={a.id} className="border-warning/30 p-3">
             <div className="flex items-start justify-between gap-3">
-              <div>
+              <div className="min-w-0 break-words">
                 <p className="text-sm font-medium text-fg">{a.title}</p>
                 <p className="text-xs text-fg-secondary">{a.body_md}</p>
                 {a.ai_recommendation_md && (
@@ -316,10 +316,10 @@ function RegistryModelCard({
 
   return (
     <Card className="p-4">
-      <div className="mb-3 flex items-center justify-between">
-        <h3 className="font-medium text-fg">{model.name}</h3>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="min-w-0 break-words font-medium text-fg">{model.name}</h3>
         <select
-          className="rounded-md border border-white/10 bg-elevated px-2 py-1 text-xs text-fg-secondary"
+          className="max-w-full rounded-md border border-white/10 bg-elevated px-2 py-1 text-xs text-fg-secondary"
           defaultValue=""
           onChange={(e) => {
             if (e.target.value) register.mutate(e.target.value);
@@ -464,8 +464,8 @@ function VersionRow({
 
   return (
     <li className="rounded-lg bg-elevated px-3 py-2">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <input
             type="checkbox"
             checked={compareChecked}
@@ -488,7 +488,7 @@ function VersionRow({
             </span>
           )}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {version.promotion_requested_by ? (
             <button
               className="rounded px-2 py-0.5 text-xs text-danger hover:bg-white/5"
@@ -546,13 +546,19 @@ function VersionRow({
         </div>
       </div>
       <ErrorText>{downloadError}</ErrorText>
-      {explainOpen && <ExplainPanel versionId={version.id} runId={version.run_id} />}
+      {explainOpen && (
+        <div className="overflow-x-auto">
+          <ExplainPanel versionId={version.id} runId={version.run_id} />
+        </div>
+      )}
       {discussOpen && (
-        <CommentsThread
-          projectId={projectId}
-          targetType="registry_version"
-          targetId={version.id}
-        />
+        <div className="overflow-x-auto break-words">
+          <CommentsThread
+            projectId={projectId}
+            targetType="registry_version"
+            targetId={version.id}
+          />
+        </div>
       )}
     </li>
   );
@@ -672,8 +678,8 @@ function DeploymentCard({
     <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}>
       <Card className="p-4">
         <LiveRegion message={announce} />
-        <div className="mb-2 flex items-center justify-between">
-          <span className="font-mono text-xs text-fg">{deployment.slug}</span>
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <span className="min-w-0 break-all font-mono text-xs text-fg">{deployment.slug}</span>
           <Badge tone={DEPLOY_TONE[deployment.status] ?? "default"}>
             {deployment.status}
           </Badge>
@@ -768,7 +774,11 @@ function DeploymentCard({
         />
         <KeysList deploymentId={deployment.id} onAnnounce={setAnnounce} />
         {tryOut && <TryEndpoint slug={deployment.slug} apiKey={key} />}
-        {driftOpen && <DriftPanel deploymentId={deployment.id} />}
+        {driftOpen && (
+          <div className="overflow-x-auto break-words">
+            <DriftPanel deploymentId={deployment.id} />
+          </div>
+        )}
         {deployment.status === "healthy" && (
           <FeatureStatsToggle deploymentId={deployment.id} />
         )}
@@ -810,7 +820,7 @@ function RateLimitControl({
   });
 
   return (
-    <div className="mt-2 flex items-center gap-2 text-xs text-fg-secondary">
+    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-fg-secondary">
       <span>Rate limit</span>
       <input
         type="number"
@@ -879,7 +889,7 @@ function SamplingRateControl({
   });
 
   return (
-    <div className="mt-2 flex items-center gap-2 text-xs text-fg-secondary">
+    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-fg-secondary">
       <span title="What fraction of successful predictions get logged for monitoring. Errors are always logged.">
         Sampling
       </span>
@@ -1002,7 +1012,7 @@ function FailedBuildBanner({
   if (!latest || latest.status !== "failed" || latest.id === activeBuildId) return null;
 
   return (
-    <p className="mt-2 rounded bg-danger/10 px-2 py-1 text-xs text-danger">
+    <p className="mt-2 break-words rounded bg-danger/10 px-2 py-1 text-xs text-danger">
       Last redeploy failed — still serving the previous version. {latest.error}
     </p>
   );
@@ -1044,6 +1054,10 @@ function ExportDetails({
     mutationFn: () =>
       downloadAuthenticatedFile(`/deployments/${deploymentId}/builds/${build?.id}/onnx`, "model.onnx"),
   });
+  const downloadMar = useMutation({
+    mutationFn: () =>
+      downloadAuthenticatedFile(`/deployments/${deploymentId}/builds/${build?.id}/mar`, "model.mar"),
+  });
 
   if (!build) return null;
   const report = (build.smoke_report ?? {}) as Record<string, unknown>;
@@ -1070,7 +1084,7 @@ function ExportDetails({
                 : "not exported for this model"}
           </dd>
         </div>
-        <div className="flex gap-3 pt-1">
+        <div className="flex flex-wrap gap-3 pt-1">
           {build.has_torchscript && (
             <button
               className="text-accent hover:underline disabled:opacity-40"
@@ -1087,6 +1101,16 @@ function ExportDetails({
               onClick={() => downloadOnnx.mutate()}
             >
               Download model.onnx
+            </button>
+          )}
+          {build.has_mar && (
+            <button
+              className="text-accent hover:underline disabled:opacity-40"
+              disabled={downloadMar.isPending}
+              onClick={() => downloadMar.mutate()}
+              title="TorchServe model archive: register with torchserve --models model.mar"
+            >
+              Download model.mar
             </button>
           )}
         </div>
@@ -1142,7 +1166,7 @@ function KeysList({
           key={k.id}
           className="flex items-center justify-between rounded bg-elevated px-2 py-1 text-[11px]"
         >
-          <span className="text-fg-secondary">
+          <span className="min-w-0 break-words text-fg-secondary">
             {k.name}
             {k.revoked_at && <span className="ml-2 text-fg-muted">revoked</span>}
           </span>
