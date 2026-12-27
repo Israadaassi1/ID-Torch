@@ -33,11 +33,25 @@ async def _latest_key() -> str | None:
     return max(keys) if keys else None  # the timestamp format sorts lexicographically
 
 
-def _run_pg_restore(conn: PgConnInfo, dump_path: Path) -> None:
-    env = {"PGPASSWORD": conn.password}
-    if "PATH" in os.environ:
-        env["PATH"] = os.environ["PATH"]
-    subprocess.run(
+def _only_harmless_error(stderr: str) -> bool:
+    """True when the single failure is the v17-client/v16-server mismatch.
+
+    Debian's pg_restore 17 sends `SET transaction_timeout = 0`, which a 16
+    server rejects. All data is still restored, but pg_restore exits 1.
+    """
+    errors = [line for line in stderr.splitlines() if line.startswith("pg_restore: error:")]
+    return (
+        len(errors) == 1
+        and 'unrecognized configuration parameter "transaction_timeout"' in errors[0]
+        and stderr.rstrip().endswith("errors ignored on restore: 1")
+    )
+
+
+def _run_pg_restore(conn: PgConnInfo, dump_path: Path) -> bool:
+    # LC_ALL=C keeps the client messages in English so they can be matched. The
+    # rest is inherited: Windows needs SystemRoot to open sockets.
+    env = {**os.environ, "PGPASSWORD": conn.password, "LC_ALL": "C"}
+    result = subprocess.run(
         [
             "pg_restore",
             "-h", conn.host,
@@ -48,8 +62,20 @@ def _run_pg_restore(conn: PgConnInfo, dump_path: Path) -> None:
             "--if-exists",
             str(dump_path),
         ],
-        env=env, check=True, timeout=600,
+        env=env, timeout=600, capture_output=True, encoding="utf-8", errors="replace",
     )
+    if result.returncode == 0:
+        print(result.stderr, end="", file=sys.stderr)
+        return True
+    if result.returncode == 1 and _only_harmless_error(result.stderr):
+        print(
+            "Note: ignored one harmless error: the server does not know the "
+            "transaction_timeout setting sent by a newer pg_restore."
+        )
+        return True
+    print(result.stderr, end="", file=sys.stderr)
+    print(f"Restore FAILED: pg_restore exited {result.returncode}.", file=sys.stderr)
+    return False
 
 
 async def _main(args: argparse.Namespace) -> int:
@@ -68,7 +94,8 @@ async def _main(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         dump_path = Path(tmp) / "restore.dump"
         await storage.download_to("backups", key, str(dump_path))
-        await asyncio.to_thread(_run_pg_restore, conn, dump_path)
+        if not await asyncio.to_thread(_run_pg_restore, conn, dump_path):
+            return 1
     print("Restore complete.")
     return 0
 

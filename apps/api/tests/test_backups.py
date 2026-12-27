@@ -1,9 +1,13 @@
 """Daily DB backup logic (R1.4, NFR-3) — the parts testable without a real
 Postgres/pg_dump: URL parsing, key naming/parsing, and retention pruning
 (with the storage client mocked). `run_pg_dump`/`run_daily_backup`
-themselves need a real `pg_dump` binary and a live DB; not exercised here."""
+themselves need a real `pg_dump` binary and a live DB; not exercised here.
+Also covers how scripts/restore_db.py reads pg_restore's exit status."""
 
+import importlib.util
+import subprocess
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -97,3 +101,61 @@ async def test_prune_old_backups_ignores_unparseable_keys(
     monkeypatch.setattr(backups_service.storage, "delete_object", fake_delete_object)
 
     assert await prune_old_backups() == []
+
+
+_spec = importlib.util.spec_from_file_location(
+    "restore_db", Path(__file__).parents[1] / "scripts" / "restore_db.py"
+)
+assert _spec is not None and _spec.loader is not None
+restore_db = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(restore_db)
+
+_TIMEOUT_ERROR = (
+    "pg_restore: error: could not execute query: ERROR:  "
+    'unrecognized configuration parameter "transaction_timeout"\n'
+    "Command was: SET transaction_timeout = 0;\n"
+)
+_OTHER_ERROR = (
+    'pg_restore: error: could not execute query: ERROR:  relation "users" already exists\n'
+    "Command was: CREATE TABLE public.users ();\n"
+)
+
+
+def _restore(monkeypatch: pytest.MonkeyPatch, returncode: int, stderr: str) -> bool:
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert cmd[0] == "pg_restore"
+        return subprocess.CompletedProcess(cmd, returncode, "", stderr)
+
+    monkeypatch.setattr(restore_db.subprocess, "run", fake_run)
+    conn = PgConnInfo(host="h", port=5432, user="u", password="p", dbname="d")
+    return restore_db._run_pg_restore(conn, Path("x.dump"))
+
+
+def test_restore_tolerates_only_the_transaction_timeout_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stderr = _TIMEOUT_ERROR + "pg_restore: warning: errors ignored on restore: 1\n"
+    assert _restore(monkeypatch, 1, stderr) is True
+    assert "ignored one harmless error" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        _TIMEOUT_ERROR + _OTHER_ERROR + "pg_restore: warning: errors ignored on restore: 2\n",
+        _OTHER_ERROR + "pg_restore: warning: errors ignored on restore: 1\n",
+        _TIMEOUT_ERROR,  # no summary: pg_restore stopped early
+    ],
+)
+def test_restore_fails_loudly_on_any_other_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stderr: str
+) -> None:
+    assert _restore(monkeypatch, 1, stderr) is False
+    assert stderr in capsys.readouterr().err
+
+
+def test_restore_clean_run_succeeds_silently(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _restore(monkeypatch, 0, "") is True
+    assert capsys.readouterr().out == ""
