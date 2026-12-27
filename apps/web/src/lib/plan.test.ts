@@ -1,7 +1,6 @@
-// @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
-import { argsPreview, loadPendingPlan, parseToolArgs, savePendingPlan } from "./plan";
+import { argsPreview, parseToolArgs, planToShow } from "./plan";
 
 describe("parseToolArgs", () => {
   it("accepts a JSON object", () => {
@@ -37,30 +36,25 @@ describe("argsPreview", () => {
   });
 });
 
-describe("pending plan storage", () => {
-  afterEach(() => {
-    sessionStorage.clear();
-    vi.restoreAllMocks();
+describe("planToShow", () => {
+  const pending = ["newest", "older"];
+
+  it("shows the newest pending plan from the server", () => {
+    expect(planToShow(null, "c1", pending)).toBe("newest");
   });
 
-  it("round-trips per conversation and clears on null", () => {
-    savePendingPlan("c1", "p1");
-    savePendingPlan("c2", "p2");
-    expect(loadPendingPlan("c1")).toBe("p1");
-    expect(loadPendingPlan("c2")).toBe("p2");
-    savePendingPlan("c1", null);
-    expect(loadPendingPlan("c1")).toBeNull();
-    expect(loadPendingPlan("c2")).toBe("p2");
+  it("keeps this tab's plan for its conversation even once it is no longer pending", () => {
+    expect(planToShow({ conversationId: "c1", planId: "approved" }, "c1", [])).toBe("approved");
+    expect(planToShow({ conversationId: "c1", planId: "mine" }, "c1", pending)).toBe("mine");
   });
 
-  it("degrades quietly when storage throws", () => {
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-      throw new Error("blocked");
-    });
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new Error("blocked");
-    });
-    expect(loadPendingPlan("c1")).toBeNull();
-    expect(() => savePendingPlan("c1", "p1")).not.toThrow();
+  it("ignores this tab's plan in another conversation", () => {
+    expect(planToShow({ conversationId: "c2", planId: "mine" }, "c1", pending)).toBe("newest");
+  });
+
+  it("shows nothing without a conversation or a pending plan", () => {
+    expect(planToShow(null, null, pending)).toBeNull();
+    expect(planToShow(null, "c1", [])).toBeNull();
+    expect(planToShow(null, "c1", undefined)).toBeNull();
   });
 });

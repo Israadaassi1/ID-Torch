@@ -25,23 +25,18 @@ export function argsPreview(args: Record<string, unknown>, max = 80): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
-const KEY_PREFIX = "studio-pending-plan:";
-
-/** A plan waiting on approval must outlive a page reload — the server has no
- * "list pending plans" endpoint, so the id is remembered per conversation. */
-export function loadPendingPlan(conversationId: string): string | null {
-  try {
-    return sessionStorage.getItem(KEY_PREFIX + conversationId);
-  } catch {
-    return null;
-  }
-}
-
-export function savePendingPlan(conversationId: string, planId: string | null): void {
-  try {
-    if (planId === null) sessionStorage.removeItem(KEY_PREFIX + conversationId);
-    else sessionStorage.setItem(KEY_PREFIX + conversationId, planId);
-  } catch {
-    // Storage can be unavailable (private mode); the plan just won't survive a reload.
-  }
+/** The plan a conversation's card shows. This tab's own plan wins while it
+ * belongs to the open conversation — it must stay on screen after approval
+ * to show step results, when it is no longer pending. Otherwise the newest
+ * plan the server says is awaiting approval, which is what makes a plan
+ * survive a reload, another tab, or a teammate's turn (it used to live in
+ * sessionStorage, which lost it with the tab and showed it to no one else). */
+export function planToShow(
+  active: { conversationId: string; planId: string } | null,
+  conversationId: string | null,
+  pendingPlanIds: string[] | undefined,
+): string | null {
+  if (!conversationId) return null;
+  if (active && active.conversationId === conversationId) return active.planId;
+  return pendingPlanIds?.[0] ?? null;
 }

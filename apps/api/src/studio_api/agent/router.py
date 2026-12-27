@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -197,6 +197,28 @@ async def send_message(
 
 
 # --- Plans --------------------------------------------------------------------
+
+
+@router.get("/conversations/{conversation_id}/plans")
+async def list_conversation_plans(
+    conversation_id: uuid.UUID,
+    user: CurrentUser,
+    session: Session,
+    plan_status: Annotated[PlanStatus | None, Query(alias="status")] = None,
+) -> list[PlanResponse]:
+    """A conversation's plans, newest first, optionally by status.
+
+    `?status=awaiting_approval` is how a client finds the plan waiting on
+    it after a reload, in another tab, or one a teammate's turn produced —
+    the web app used to remember the id in sessionStorage, which lost it
+    with the tab and never showed it to anyone else.
+    """
+    await _resolve_conversation(session, conversation_id, user.id, Role.viewer)
+    query = select(Plan).where(Plan.conversation_id == conversation_id)
+    if plan_status is not None:
+        query = query.where(Plan.status == plan_status)
+    rows = await session.scalars(query.order_by(Plan.created_at.desc(), Plan.id.desc()))
+    return [await _plan_response(session, plan) for plan in rows.all()]
 
 
 @router.get("/plans/{plan_id}")
