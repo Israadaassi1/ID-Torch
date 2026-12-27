@@ -596,7 +596,7 @@ FOREIGN_BODY_IDS: list[tuple[str, dict[str, Any]]] = [
     ("/projects/{project}/runs/compare", {"run_ids": ["a:run", "b:run"]}),
     ("/models/{model}/generate-project", {"dataset_version_id": "b:dsv", "instruction": "x"}),
     ("/registry/{registry}/versions", {"run_id": "b:run"}),
-    ("/projects/{project}/deployments", {"registry_version_id": "b:rv"}),
+    ("/projects/{project}/deployments", {"registry_version_id": "b:rv", "name": "d"}),
     ("/deployments/{dep}/redeploy", {"registry_version_id": "b:rv"}),
     ("/projects/{project}/documents/generate", {"kind": "model_card", "target_id": "b:mv"}),
     ("/projects/{project}/comments", {"target_type": "run", "target_id": "b:run", "body_md": "x"}),

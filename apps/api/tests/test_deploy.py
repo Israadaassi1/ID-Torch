@@ -923,21 +923,28 @@ async def test_a_cancelled_build_never_activates(
     client: httpx.AsyncClient, db_session: Any, monkeypatch: pytest.MonkeyPatch, when: str
 ) -> None:
     from sqlalchemy import select, update
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
 
     from studio_api.deploy import build as build_job
     from studio_api.models import BuildStatus, DeploymentBuild, Job, JobStatus
+    from studio_api.settings import get_settings
 
     async with client:
         user, _pid, version, deployment = await _deployed(client, f"cancel{when}".replace("_", ""))
         real = getattr(build_job, when)
 
         async def cancel_then_continue(*args: Any) -> Any:
-            await db_session.execute(
-                update(Job)
-                .where(Job.kind == "build.deployment", Job.status == JobStatus.running)
-                .values(status=JobStatus.cancelled)
-            )
-            await db_session.commit()
+            # The job runs on its own event loop, where db_session can't be used.
+            engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
+            async with engine.begin() as connection:
+                cancelled = await connection.execute(
+                    update(Job)
+                    .where(Job.kind == "build.deployment", Job.status == JobStatus.running)
+                    .values(status=JobStatus.cancelled)
+                )
+            await engine.dispose()
+            assert cancelled.rowcount == 1
             return await real(*args)
 
         monkeypatch.setattr(build_job, when, cancel_then_continue)

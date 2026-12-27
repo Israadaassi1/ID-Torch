@@ -1,6 +1,7 @@
 """Models module tests (FR-5.4, FR-5.5, FR-5.6): templates, tri-modal edits,
 round-trip through the API, shape validation errors."""
 
+import uuid
 from typing import Any
 
 import httpx
@@ -425,9 +426,11 @@ async def test_generate_project_accepts_an_image_dataset(
         assert "cats" in captured_context["user_content"]
 
 
-async def test_generate_project_rejects_an_unready_dataset_version(
-    client: httpx.AsyncClient,
+async def test_generate_project_rejects_a_missing_or_unready_dataset_version(
+    client: httpx.AsyncClient, db_session: Any
 ) -> None:
+    from studio_api.models import DatasetVersion, VersionStatus
+
     async with client:
         user = await make_user(client, "rest_codegen_unready")
         pid = await make_project(client, user)
@@ -438,12 +441,20 @@ async def test_generate_project_rejects_an_unready_dataset_version(
         )
         model_id = r.json()["ml_model_id"]
 
-        r = await client.post(
-            f"/api/v1/models/{model_id}/generate-project",
-            json={
-                "dataset_version_id": "00000000-0000-0000-0000-000000000000",
-                "instruction": "x",
-            },
-            headers=user["headers"],
+        dataset = await create_dataset(client, user["headers"], pid, "pending")
+        version = DatasetVersion(
+            dataset_id=uuid.UUID(dataset["id"]),
+            version=1,
+            storage_prefix="x",
+            status=VersionStatus.processing,
         )
-        assert r.status_code == 409
+        db_session.add(version)
+        await db_session.commit()
+
+        for version_id, expected in ((uuid.uuid4(), 404), (version.id, 409)):
+            r = await client.post(
+                f"/api/v1/models/{model_id}/generate-project",
+                json={"dataset_version_id": str(version_id), "instruction": "x"},
+                headers=user["headers"],
+            )
+            assert r.status_code == expected, r.text
