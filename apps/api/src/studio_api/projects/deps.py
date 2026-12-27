@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,15 +40,7 @@ def require_project_role(
         project_id: uuid.UUID,
         user: CurrentUser,
         session: Annotated[AsyncSession, Depends(get_session)],
-        request: Request,
     ) -> ProjectCtx:
-        # FR-1.5: a project-scoped API key must not reach any OTHER
-        # project — 404, not 403, matching this function's own existence
-        # leak rule below for a project the caller isn't a member of.
-        scoped_project_id = getattr(request.state, "api_key_project_id", None)
-        if scoped_project_id is not None and scoped_project_id != project_id:
-            raise ApiError("resource.not_found", "Project not found.", 404)
-
         row = (
             await session.execute(
                 select(Project, ProjectMember.role)

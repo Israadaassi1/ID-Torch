@@ -14,7 +14,17 @@ from studio_api.auth.deps import CurrentUser
 from studio_api.db import get_session
 from studio_api.errors import ApiError
 from studio_api.events.service import emit
-from studio_api.models import ActorType, Comment, CommentTarget, Role, User
+from studio_api.models import (
+    ActorType,
+    Comment,
+    CommentTarget,
+    Dataset,
+    RegistryModel,
+    RegistryVersion,
+    Role,
+    Run,
+    User,
+)
 from studio_api.projects.deps import ProjectCtx, require_project_role
 
 router = APIRouter(tags=["collaboration"])
@@ -54,6 +64,7 @@ class ThreadSummaryResponse(BaseModel):
 
 @router.post("/projects/{project_id}/comments", status_code=status.HTTP_201_CREATED)
 async def create_comment(body: CreateCommentRequest, ctx: ProjectEditor) -> CommentResponse:
+    await _check_references(ctx.session, ctx.project.id, body)
     comment = Comment(
         project_id=ctx.project.id,
         author_id=ctx.user_id,
@@ -169,6 +180,35 @@ async def summarize_thread(
     return ThreadSummaryResponse(
         summary_md=result.summary_md, action_items=result.action_items
     )
+
+
+async def _check_references(
+    session: AsyncSession, project_id: uuid.UUID, body: CreateCommentRequest
+) -> None:
+    """The ids in the body must point inside this project. A code_file target
+    (the web app sends a model version id) is not checked."""
+    owner: uuid.UUID | None = None
+    if body.target_type == CommentTarget.run:
+        run = await session.get(Run, body.target_id)
+        owner = run.project_id if run else None
+    elif body.target_type == CommentTarget.dataset:
+        dataset = await session.get(Dataset, body.target_id)
+        owner = dataset.project_id if dataset else None
+    elif body.target_type == CommentTarget.registry_version:
+        version = await session.get(RegistryVersion, body.target_id)
+        model = await session.get(RegistryModel, version.registry_model_id) if version else None
+        owner = model.project_id if model else None
+    if body.target_type != CommentTarget.code_file and owner != project_id:
+        raise ApiError("resource.not_found", "Comment target not found.", 404)
+
+    if body.parent_id is not None:
+        parent = await session.get(Comment, body.parent_id)
+        if parent is None or (parent.project_id, parent.target_type, parent.target_id) != (
+            project_id,
+            body.target_type,
+            body.target_id,
+        ):
+            raise ApiError("resource.not_found", "Comment not found.", 404)
 
 
 async def _resolve_comment_access(

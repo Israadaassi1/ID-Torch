@@ -5,15 +5,36 @@ from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from helpers import add_member, make_project, make_user
 from studio_api.agent import llm_client
 from studio_api.agent.llm_client import LlmUsage
+from studio_api.models import MlModel, ModelVersion, Run
 
 USAGE = LlmUsage(
     model="claude-opus-4-8", input_tokens=80, output_tokens=30,
     cache_read_tokens=0, cache_write_tokens=0,
 )
+
+
+async def _run_row(session: AsyncSession, pid: str) -> str:
+    """A comment's target has to be a real run of the project."""
+    model = MlModel(project_id=uuid.UUID(pid), name="m")
+    session.add(model)
+    await session.flush()
+    version = ModelVersion(ml_model_id=model.id, version=1, code_snapshot_key="x/y.json")
+    session.add(version)
+    await session.flush()
+    run = Run(
+        project_id=model.project_id,
+        ml_model_id=model.id,
+        model_version_id=version.id,
+        name="r",
+    )
+    session.add(run)
+    await session.commit()
+    return str(run.id)
 
 
 async def _post_comment(
@@ -36,11 +57,13 @@ async def _post_comment(
     )
 
 
-async def test_threaded_comments_and_resolve(client: httpx.AsyncClient) -> None:
+async def test_threaded_comments_and_resolve(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
     async with client:
         owner = await make_user(client, "owner")
         pid = await make_project(client, owner)
-        target = str(uuid.uuid4())
+        target = await _run_row(db_session, pid)
 
         r = await _post_comment(client, owner["headers"], pid, target, "Why did loss spike?")
         assert r.status_code == 201, r.text
@@ -55,7 +78,9 @@ async def test_threaded_comments_and_resolve(client: httpx.AsyncClient) -> None:
         assert r.json()["parent_id"] == root["id"]
 
         # A comment on a different target must not appear when filtering.
-        await _post_comment(client, owner["headers"], pid, str(uuid.uuid4()), "elsewhere")
+        other = await _run_row(db_session, pid)
+        r = await _post_comment(client, owner["headers"], pid, other, "elsewhere")
+        assert r.status_code == 201, r.text
 
         r = await client.get(
             f"/api/v1/projects/{pid}/comments",
@@ -73,14 +98,14 @@ async def test_threaded_comments_and_resolve(client: httpx.AsyncClient) -> None:
         assert r.json()["resolved_at"] is not None
 
 
-async def test_comment_rbac(client: httpx.AsyncClient) -> None:
+async def test_comment_rbac(client: httpx.AsyncClient, db_session: AsyncSession) -> None:
     async with client:
         owner = await make_user(client, "owner")
         viewer = await make_user(client, "viewer")
         outsider = await make_user(client, "outsider")
         pid = await make_project(client, owner)
         await add_member(client, pid, owner, viewer, "viewer")
-        target = str(uuid.uuid4())
+        target = await _run_row(db_session, pid)
 
         # Outsider cannot even see existence.
         r = await _post_comment(client, outsider["headers"], pid, target, "hi")
@@ -112,7 +137,7 @@ async def test_comment_rbac(client: httpx.AsyncClient) -> None:
 
 
 async def test_summarize_thread_stubbed(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from studio_api.collab.router import ThreadSummaryResponse  # noqa: F401
 
@@ -134,7 +159,7 @@ async def test_summarize_thread_stubbed(
     async with client:
         owner = await make_user(client, "owner")
         pid = await make_project(client, owner)
-        target = str(uuid.uuid4())
+        target = await _run_row(db_session, pid)
         await _post_comment(client, owner["headers"], pid, target, "Why did loss spike?")
         await _post_comment(client, owner["headers"], pid, target, "High LR, I think.")
 
@@ -150,13 +175,13 @@ async def test_summarize_thread_stubbed(
 
 
 async def test_summarize_thread_degrades_without_key(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(llm_client, "is_configured", lambda: False)
     async with client:
         owner = await make_user(client, "owner")
         pid = await make_project(client, owner)
-        target = str(uuid.uuid4())
+        target = await _run_row(db_session, pid)
         await _post_comment(client, owner["headers"], pid, target, "single note")
 
         r = await client.post(

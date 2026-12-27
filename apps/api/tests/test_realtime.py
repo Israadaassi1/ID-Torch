@@ -179,3 +179,28 @@ def test_websocket_ticket_is_single_use_and_required() -> None:
                 raise AssertionError("expected disconnect")
             except WebSocketDisconnect as exc:
                 assert exc.code == 4401
+
+
+def test_websocket_ticket_from_an_api_key_keeps_its_project_limit() -> None:
+    app = create_app()
+    with TestClient(app) as tc:
+        user = _sync_user(tc, "keyed")
+
+        def post(url: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+            r = tc.post(url, json=body, headers=user["headers"])
+            assert r.status_code == 201, r.text
+            return dict(r.json())
+
+        a, b = (post("/api/v1/projects", {"name": n})["id"] for n in ("A", "B"))
+        channels = [f"project:{a}", f"project:{b}"]
+        channels += [
+            "conv:" + post(f"/api/v1/projects/{p}/conversations")["id"] for p in (a, b)
+        ]
+        key = post(f"/api/v1/projects/{a}/api-keys", {"name": "ws"})["key"]
+        ticket = tc.get("/api/v1/ws/ticket", headers={"authorization": f"Bearer {key}"}).json()
+
+        with tc.websocket_connect(f"/api/v1/ws?ticket={ticket['ticket']}") as ws:
+            ws.send_json({"op": "subscribe", "channels": channels})
+            ack = ws.receive_json()
+        assert ack["channels"] == [channels[0], channels[2]]
+        assert ack["denied"] == [channels[1], channels[3]]

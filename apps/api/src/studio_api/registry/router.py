@@ -73,14 +73,18 @@ class RegistryVersionResponse(BaseModel):
 
 
 async def _resolve_model(
-    session: AsyncSession, model_id: uuid.UUID, user_id: uuid.UUID, min_role: Role
+    session: AsyncSession,
+    model_id: uuid.UUID,
+    user_id: uuid.UUID,
+    min_role: Role,
+    not_found: str = "Registry model not found.",
 ) -> tuple[RegistryModel, Role]:
     model = await session.get(RegistryModel, model_id)
     if model is None or model.deleted_at is not None:
-        raise ApiError("resource.not_found", "Registry model not found.", 404)
+        raise ApiError("resource.not_found", not_found, 404)
     member = await session.get(ProjectMember, (model.project_id, user_id))
     if member is None:
-        raise ApiError("resource.not_found", "Registry model not found.", 404)
+        raise ApiError("resource.not_found", not_found, 404)
     role = Role(member.role)
     if ROLE_ORDER[role] < ROLE_ORDER[min_role]:
         raise ApiError(
@@ -95,7 +99,9 @@ async def _resolve_version(
     version = await session.get(RegistryVersion, version_id)
     if version is None:
         raise ApiError("resource.not_found", "Registry version not found.", 404)
-    model, role = await _resolve_model(session, version.registry_model_id, user_id, min_role)
+    model, role = await _resolve_model(
+        session, version.registry_model_id, user_id, min_role, "Registry version not found."
+    )
     return version, model, role
 
 
