@@ -125,6 +125,15 @@ async def test_custom_code_model_has_no_architecture_summary(
             headers=user["headers"],
         )
         assert r.status_code == 201, r.text
+        # A new model always starts from a template; only saving code the
+        # parser can't read produces a version without a shape report.
+        r = await client.put(
+            f"/api/v1/models/{r.json()['ml_model_id']}/code",
+            json={"files": [{"path": "model.py", "content": "def build():\n    return 1\n"}]},
+            headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["shape_report"] is None
 
         block = await build_context_block(db_session, uuid.UUID(pid))
         digest = _digest(block)
