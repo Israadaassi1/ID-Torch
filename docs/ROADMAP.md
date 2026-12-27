@@ -36,7 +36,7 @@ Rough calendar (1–2 devs): P0–P5 ≈ months 1–5 (the vertical slice), P6�
 | # | Work package | Details | Delivers |
 |---|---|---|---|
 | 0.1 | Monorepo scaffold | pnpm workspaces + uv projects, Turborepo, layout per [03-tech-stack.md](03-tech-stack.md) §6 | NFR-8 |
-| 0.2 | Docker Compose dev stack | Postgres, Redis, MinIO, Mailpit, api, web, worker-cpu; `make up/seed/test` | — |
+| 0.2 | Docker Compose dev stack | Postgres, Redis, MinIO, Mailpit, api, web, worker-cpu; `make up/test` | — |
 | 0.3 | FastAPI skeleton | settings, health endpoint, SQLAlchemy async + Alembic wiring, structured logging, error envelope | NFR-6 |
 | 0.4 | Next.js skeleton | App Router, Tailwind v4, shadcn/ui init, design tokens from [07-ui-ux-spec.md](07-ui-ux-spec.md) §2, base layout shell | — |
 | 0.5 | CI pipelines | pr.yaml + main.yaml per [10-devops-deployment.md](10-devops-deployment.md) §2; pre-commit hooks | NFR-8 |

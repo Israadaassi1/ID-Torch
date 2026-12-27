@@ -9,18 +9,41 @@ make up      # build images (first run) + start everything, detached
 make logs    # tail logs
 make down    # stop (keeps data volumes)
 make clean   # stop + wipe volumes
-make test    # run the backend suite in a throwaway api container
+make test    # run the backend suite in a throwaway test container
 ```
+
+Without `make`, run the same commands as
+`docker compose -f infra/compose.dev.yaml up --build -d`, `... logs -f`,
+`... down`, and `... --profile test run --rm --build test`.
+
+`make test` builds the `test` image target (runtime + dev dependencies). It
+creates and drops only the `studio_test` database and uses redis db 15, so dev
+data is left alone. It shares the dev MinIO and may add objects to its buckets.
+
+### Host development (api and worker outside Docker)
+
+```bash
+pnpm stack:up     # postgres, redis, minio, minio-init, mailpit only
+pnpm db:migrate   # once postgres is healthy; repeat after pulling migrations
+pnpm dev:api
+pnpm dev:worker   # without it, jobs stay queued
+pnpm dev:beat     # scheduled tasks
+pnpm dev:web
+```
+
+`dev:worker` uses `--pool solo` on every platform because Celery's default
+prefork pool does not work on Windows. It runs one job at a time.
+Do not run it alongside the full stack: both would consume the same queues.
 
 | Service | URL | Notes |
 |---|---|---|
 | web | http://localhost:3000 | Next.js dev server (`target: dev`) |
-| api | http://localhost:8000/docs | FastAPI + Swagger; runs migrations on start |
+| api | http://localhost:8000/docs | FastAPI + Swagger; runs migrations on start; worker and beat wait for its healthcheck |
 | worker | — | one Celery worker on `training,analysis,build` |
 | beat | — | the Celery beat process — fires every scheduled task in `celery_app.py`'s `beat_schedule` (drift checks, job reaper, project purge, daily DB backups, R1.4). Without it running somewhere, those features are wired up but never actually fire — this was missing from both compose files until 2026-10-12. |
 | postgres | localhost:5433 | matches `settings.py` host default |
 | minio | http://localhost:9001 | console; S3 API on :9000 |
-| mailpit | http://localhost:8025 | catches outbound email |
+| mailpit | http://localhost:8025 | catches outbound email (SMTP on :1025; compose points api/worker/beat at it) |
 
 AI features degrade gracefully without a key. To exercise them, export
 `STUDIO_ANTHROPIC_API_KEY` before `make up` — it is passed through to api/worker.
@@ -36,7 +59,7 @@ and the web app is a pnpm workspace member):
 
 | Image | Dockerfile | Targets |
 |---|---|---|
-| `studio-api` | `apps/api/Dockerfile` | `deps` → `runtime` (also runs the worker) |
+| `studio-api` | `apps/api/Dockerfile` | `deps` → `runtime` (also runs the worker); `test` adds dev dependencies |
 | `studio-web` | `apps/web/Dockerfile` | `deps` → `dev` (compose) / `build` → `runner` (standalone prod) |
 
 `.github/workflows/images.yaml` builds and pushes both to GHCR on merge to
