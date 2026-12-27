@@ -1,7 +1,7 @@
 /** Explainability helpers (FR-11). Mirrors METHODS_BY_MODALITY in
  * studio_api/explain/worker.py so the UI only offers methods the worker accepts. */
 
-export type Modality = "tabular" | "image" | "text";
+export type Modality = "tabular" | "image" | "text" | "audio";
 
 export type ExplainMethod =
   | "permutation_importance"
@@ -28,16 +28,25 @@ const METHODS: Record<Modality, ExplainMethod[]> = {
   tabular: ["permutation_importance", "shap", "embedding_projection"],
   image: ["grad_cam", "grad_cam_pp", "saliency", "activation_maps", "embedding_projection"],
   text: ["attention", "embedding_projection"],
+  // R4.8: no explanation methods yet, but the prediction inspector runs.
+  audio: [],
 };
 
 export function methodsFor(modality: Modality): ExplainMethod[] {
   return METHODS[modality];
 }
 
-/** Dataset modality the worker routes on; anything unrecognised is tabular,
- * which is also the backend's fallback. */
-export function toModality(value: string | null | undefined): Modality {
-  return value === "image" || value === "text" ? value : "tabular";
+/** Dataset modality the worker routes on. A dataset with no modality yet is
+ * tabular, the worker's own default. Audio has no explanation methods but a
+ * working prediction inspector; video and mixed datasets have neither, and
+ * the worker refuses them (R4.8) — so the panel must say so rather than
+ * offer tabular methods that can only fail. */
+export function toModality(value: string | null | undefined): Modality | "unsupported" {
+  if (value === "image" || value === "text" || value === "tabular" || value === "audio") {
+    return value;
+  }
+  if (value === null || value === undefined) return "tabular";
+  return "unsupported";
 }
 
 export type ImportanceRow = { feature: string; importance: number };

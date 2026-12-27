@@ -23,12 +23,11 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api import sandbox_runner
 from studio_api.errors import ApiError
 from studio_api.explain.predict_script import PREDICT_SCRIPT
 from studio_api.mlmodels.service import load_snapshot
 from studio_api.models import Dataset, DatasetVersion, Modality, ModelVersion, RegistryVersion
-from studio_api.sandbox_env import child_env
-from studio_api.sandbox_runner import resolve_launch
 from studio_api.storage import service as storage
 
 TIMEOUT_SECONDS = 30
@@ -38,25 +37,27 @@ MAX_STDERR_CHARS = 2000
 def _run_predict_script(workspace: Path, inputs: dict[str, Any]) -> dict[str, Any]:
     (workspace / "inputs.json").write_text(json.dumps(inputs, default=str), encoding="utf-8")
     (workspace / "predict_runner.py").write_text(PREDICT_SCRIPT, encoding="utf-8")
-    launch = resolve_launch(workspace, [sys.executable, "predict_runner.py"])
     try:
-        proc = subprocess.run(
-            launch.argv, cwd=launch.cwd, capture_output=True, text=True,
-            timeout=TIMEOUT_SECONDS, env=child_env(launch.extra_env),
-        )
+        launch = sandbox_runner.resolve_launch(workspace, [sys.executable, "predict_runner.py"])
+        proc = sandbox_runner.run(launch, timeout=TIMEOUT_SECONDS)
+    except sandbox_runner.SandboxUnavailable as exc:
+        raise ApiError("sandbox.unavailable", str(exc), 503) from exc
     except subprocess.TimeoutExpired as exc:
         raise ApiError(
             "sandbox.timeout", f"Prediction timed out after {TIMEOUT_SECONDS}s.", 504
         ) from exc
-    result_path = workspace / "result.json"
-    if proc.returncode != 0 or not result_path.exists():
+    try:
+        raw = sandbox_runner.read_output(workspace, "result.json") if proc.returncode == 0 else None
+    except sandbox_runner.UnsafeWorkspaceFile as exc:
+        raise ApiError("sandbox.failed", str(exc), 409) from exc
+    if raw is None:
         raise ApiError(
             "sandbox.failed",
             "The model's own code raised an error while predicting.",
             409,
             {"stderr": proc.stderr[-MAX_STDERR_CHARS:]},
         )
-    result: dict[str, Any] = json.loads(result_path.read_text(encoding="utf-8"))
+    result: dict[str, Any] = json.loads(raw.decode("utf-8"))
     if result.get("validation_error"):
         raise ApiError("validation.failed", str(result["error"]), 422)
     return result
@@ -80,6 +81,7 @@ async def predict_sample(
     )
     is_image = dataset is not None and dataset.modality == Modality.image
     is_text = dataset is not None and dataset.modality == Modality.text
+    is_audio = dataset is not None and dataset.modality == Modality.audio
 
     files = await load_snapshot(model_version.code_snapshot_key)
 
@@ -126,6 +128,32 @@ async def predict_sample(
                 "entrypoint": model_version.entrypoint,
                 "text": str(text),
                 "explain_method": payload.get("explain_method"),
+            }
+            return await asyncio.to_thread(_run_predict_script, workspace, inputs)
+
+        if is_audio:
+            audio_base64 = payload.get("audio_base64")
+            if not audio_base64:
+                raise ApiError(
+                    "validation.failed", "audio_base64 is required for audio models.", 422
+                )
+            # The trainer's feature recipe sits beside the checkpoint, like a
+            # text model's vocab: the model is meaningless without it.
+            recipe_key = registry_version.checkpoint_key.rsplit("/", 1)[0] + "/audio_features.json"
+            try:
+                await storage.download_to("runs", recipe_key, str(workspace / "recipe.json"))
+            except Exception as exc:  # noqa: BLE001 — a missing object, in any backend's words
+                raise ApiError(
+                    "resource.conflict",
+                    "This version has no audio feature recipe to run it with; retrain it.",
+                    409,
+                ) from exc
+            recipe = json.loads((workspace / "recipe.json").read_text(encoding="utf-8"))
+            inputs = {
+                "mode": "audio",
+                "entrypoint": model_version.entrypoint,
+                "audio_base64": audio_base64,
+                "recipe": recipe,
             }
             return await asyncio.to_thread(_run_predict_script, workspace, inputs)
 

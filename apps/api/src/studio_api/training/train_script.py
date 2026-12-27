@@ -5,8 +5,93 @@ Contract with the executor:
 - reads ./config.json and ./data.csv, imports the model from ./model.py
 - appends metric lines to $STUDIO_METRICS_FILE as JSONL:
     {"step": int, "split": "train|val|sys", "name": str, "value": float}
-- writes ./outputs/best.pt, ./outputs/last.pt, ./outputs/summary.json
+- writes ./outputs/best.pt, ./outputs/last.pt, ./outputs/optimizer.pt,
+  ./outputs/summary.json
+- resuming: reads ./resume.pt and, if present, ./resume_optimizer.pt, which
+  then decides the weights and epoch; config "best_metric" is used without it
 - prints human-readable progress to stdout
+'''
+
+from studio_api.training.audio_features import AUDIO_FEATURES_SOURCE
+
+# Checkpointing shared by every trainer (spliced into each script, which can
+# import nothing from studio_api).
+_CHECKPOINTING = r'''
+PENDING = []  # this epoch's metric rows, held until its checkpoint is on disk
+
+
+def emit(step, split, name, value):
+    PENDING.append({"step": step, "split": split, "name": name, "value": float(value)})
+
+
+def flush_metrics():
+    # One write, so a kill cannot leave half an epoch's rows behind.
+    with open(METRICS_PATH, "a") as fh:
+        fh.write("".join(json.dumps(row) + "\n" for row in PENDING))
+    PENDING.clear()
+
+
+def atomic_save(value, path):
+    torch.save(value, path + ".tmp")
+    os.replace(path + ".tmp", path)
+
+
+def atomic_json(value, path):
+    with open(path + ".tmp", "w") as fh:
+        json.dump(value, fh)
+    os.replace(path + ".tmp", path)
+
+
+def cpu_state(model):
+    return {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
+
+
+def write_checkpoints(model, best_model):
+    if best_model is not None:
+        atomic_save(best_model, "outputs/best.pt")
+    atomic_save(model.state_dict(), "outputs/last.pt")
+
+
+def save_checkpoint(model, optimizer, scaler, progress):
+    # A pause kills this process anywhere, and whatever is in outputs/ is then
+    # uploaded. So the order is: (1) optimizer.pt, the commit point, holding
+    # all a resume needs (weights, best weights, this epoch's metric rows);
+    # (2) best.pt and last.pt, copies that resume_progress can rewrite from it;
+    # (3) the metrics, last, so the run's chart is never ahead of the state.
+    atomic_save({**progress, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                 "scaler": scaler.state_dict(), "metrics": list(PENDING)},
+                "outputs/optimizer.pt")
+    write_checkpoints(model, progress["best_model"])
+    flush_metrics()
+
+
+def resume_progress(model, optimizer, scaler, lr, use_amp):
+    """Where to carry on from: the beginning, unless this run was paused."""
+    os.makedirs("outputs", exist_ok=True)
+    start = int(CONFIG.get("start_epoch", 0))
+    progress = {"epoch": start, "best": None, "best_model": None, "best_unknown": False,
+                "first_train_loss": None, "stalled_grad_epochs": 0,
+                "epochs_without_improvement": 0}
+    if not os.path.exists("resume_optimizer.pt"):
+        if os.path.exists("resume.pt"):
+            # Paused by a trainer that saved no progress. Unless told the best
+            # score so far, never write best.pt: it could replace a better one.
+            progress["best"] = CONFIG.get("best_metric")
+            progress["best_unknown"] = progress["best"] is None
+        return progress
+    state = torch.load("resume_optimizer.pt", map_location="cpu", weights_only=True)
+    model.load_state_dict(state["model"])
+    optimizer.load_state_dict(state["optimizer"])
+    for group in optimizer.param_groups:
+        group["lr"] = lr  # the config decides lr, not the saved state
+    if use_amp and state["scaler"]:
+        scaler.load_state_dict(state["scaler"])
+    progress.update({key: state[key] for key in progress})
+    write_checkpoints(model, progress["best_model"])
+    if start < state["epoch"]:  # killed before that epoch's metrics were reported
+        PENDING.extend(state["metrics"])
+        flush_metrics()
+    return progress
 '''
 
 TRAIN_TABULAR = r'''
@@ -27,12 +112,7 @@ CONFIG = json.load(open("config.json"))
 METRICS_PATH = os.environ.get("STUDIO_METRICS_FILE", "metrics.jsonl")
 
 
-def emit(step, split, name, value):
-    with open(METRICS_PATH, "a") as fh:
-        fh.write(json.dumps({"step": step, "split": split, "name": name,
-                             "value": float(value)}) + "\n")
-
-
+''' + _CHECKPOINTING + r'''
 def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
@@ -172,12 +252,17 @@ def main():
     early_stop_patience = CONFIG.get("early_stop_patience")
     early_stop_patience = int(early_stop_patience) if early_stop_patience else None
 
-    start_epoch = int(CONFIG.get("start_epoch", 0))
-    best = None
-    first_train_loss = None
-    stalled_grad_epochs = 0
-    epochs_without_improvement = 0
-    os.makedirs("outputs", exist_ok=True)
+    # The loss of a model that ignores its input (uniform guess, or always the
+    # mean). Both health checks below are judged against it.
+    chance_loss = math.log(max(int(y.max()) + 1, 2)) if task == "classification" \
+        else max(float(y[train_idx].var(unbiased=False)), 1e-6)
+    progress = resume_progress(model, optimizer, scaler, lr, use_amp)
+    start_epoch = progress["epoch"]
+    best, best_model = progress["best"], progress["best_model"]
+    best_unknown = progress["best_unknown"]
+    first_train_loss = progress["first_train_loss"]
+    stalled_grad_epochs = progress["stalled_grad_epochs"]
+    epochs_without_improvement = progress["epochs_without_improvement"]
     for epoch in range(start_epoch + 1, epochs + 1):
         started = time.time()
         model.train()
@@ -219,17 +304,22 @@ def main():
         # recognizes, so a diverged run gets the same diagnosis and
         # applyable-fix pipeline as any other training crash.
         if math.isnan(train_loss) or math.isinf(train_loss):
+            flush_metrics()
             raise SystemExit(f"training diverged: loss is nan/inf at epoch {epoch}")
         if first_train_loss is None:
             first_train_loss = train_loss
-        elif first_train_loss > 0 and train_loss > first_train_loss * 10:
+        # Also worse than chance: 10x of a near-zero loss is still just wobble.
+        elif train_loss > max(first_train_loss * 10, chance_loss):
+            flush_metrics()
             raise SystemExit(
                 f"training diverged: loss exploded to {train_loss:.4f}, more than "
                 f"10x the initial loss {first_train_loss:.4f} (epoch {epoch})"
             )
-        if avg_grad_norm < 1e-7:
+        # No gradient at ~zero loss is convergence, not a dead network.
+        if avg_grad_norm < 1e-7 and train_loss > 0.01 * chance_loss:
             stalled_grad_epochs += 1
             if stalled_grad_epochs >= 3:
+                flush_metrics()
                 raise SystemExit(
                     f"training stalled: grad_norm=0.0000 for {stalled_grad_epochs} "
                     f"consecutive epochs (epoch {epoch})"
@@ -255,15 +345,20 @@ def main():
         emit(epoch, "sys", "epoch_seconds", time.time() - started)
 
         score = headline[1] if task == "classification" else -val_loss
-        if best is None or score > best["score"]:
+        if best_unknown:
+            pass  # see resume_progress
+        elif best is None or score > best["score"]:
             best = {"score": score, "name": f"val_{headline[0]}",
                     "value": float(headline[1]), "step": epoch}
-            torch.save(model.state_dict(), "outputs/best.pt")
+            best_model = cpu_state(model)
             epochs_without_improvement = 0
         else:
             epochs_without_improvement += 1
-        torch.save(model.state_dict(), "outputs/last.pt")
         emit(epoch, "sys", "epochs_without_improvement", epochs_without_improvement)
+        save_checkpoint(model, optimizer, scaler, {
+            "epoch": epoch, "best": best, "best_model": best_model, "best_unknown": best_unknown,
+            "first_train_loss": first_train_loss, "stalled_grad_epochs": stalled_grad_epochs,
+            "epochs_without_improvement": epochs_without_improvement})
         print(f"epoch {epoch}/{epochs} train_loss={train_loss:.4f} "
               f"val_loss={val_loss:.4f} val_{headline[0]}={headline[1]:.4f}",
               flush=True)
@@ -273,10 +368,9 @@ def main():
                   f"epochs (patience={early_stop_patience})", flush=True)
             break
 
-    with open("outputs/summary.json", "w") as fh:
-        payload = {"best": {k: best[k] for k in ("name", "value", "step", "score")}} \
-            if best is not None else {"best": None}
-        json.dump(payload, fh)
+    payload = {"best": {k: best[k] for k in ("name", "value", "step", "score")}} \
+        if best is not None else {"best": None}
+    atomic_json(payload, "outputs/summary.json")
     print("training complete", flush=True)
 
 
@@ -309,12 +403,7 @@ METRICS_PATH = os.environ.get("STUDIO_METRICS_FILE", "metrics.jsonl")
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 
 
-def emit(step, split, name, value):
-    with open(METRICS_PATH, "a") as fh:
-        fh.write(json.dumps({"step": step, "split": split, "name": name,
-                             "value": float(value)}) + "\n")
-
-
+''' + _CHECKPOINTING + r'''
 def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
@@ -466,12 +555,15 @@ def main():
     early_stop_patience = CONFIG.get("early_stop_patience")
     early_stop_patience = int(early_stop_patience) if early_stop_patience else None
 
-    start_epoch = int(CONFIG.get("start_epoch", 0))
-    best = None
-    first_train_loss = None
-    stalled_grad_epochs = 0
-    epochs_without_improvement = 0
-    os.makedirs("outputs", exist_ok=True)
+    # The loss of a uniform guess. Both health checks below are judged against it.
+    chance_loss = math.log(max(len(classes), 2))
+    progress = resume_progress(model, optimizer, scaler, lr, use_amp)
+    start_epoch = progress["epoch"]
+    best, best_model = progress["best"], progress["best_model"]
+    best_unknown = progress["best_unknown"]
+    first_train_loss = progress["first_train_loss"]
+    stalled_grad_epochs = progress["stalled_grad_epochs"]
+    epochs_without_improvement = progress["epochs_without_improvement"]
     for epoch in range(start_epoch + 1, epochs + 1):
         started = time.time()
         model.train()
@@ -509,17 +601,22 @@ def main():
         # recognizes, so a diverged run gets the same diagnosis and
         # applyable-fix pipeline as any other training crash.
         if math.isnan(train_loss) or math.isinf(train_loss):
+            flush_metrics()
             raise SystemExit(f"training diverged: loss is nan/inf at epoch {epoch}")
         if first_train_loss is None:
             first_train_loss = train_loss
-        elif first_train_loss > 0 and train_loss > first_train_loss * 10:
+        # Also worse than chance: 10x of a near-zero loss is still just wobble.
+        elif train_loss > max(first_train_loss * 10, chance_loss):
+            flush_metrics()
             raise SystemExit(
                 f"training diverged: loss exploded to {train_loss:.4f}, more than "
                 f"10x the initial loss {first_train_loss:.4f} (epoch {epoch})"
             )
-        if avg_grad_norm < 1e-7:
+        # No gradient at ~zero loss is convergence, not a dead network.
+        if avg_grad_norm < 1e-7 and train_loss > 0.01 * chance_loss:
             stalled_grad_epochs += 1
             if stalled_grad_epochs >= 3:
+                flush_metrics()
                 raise SystemExit(
                     f"training stalled: grad_norm=0.0000 for {stalled_grad_epochs} "
                     f"consecutive epochs (epoch {epoch})"
@@ -543,15 +640,20 @@ def main():
         emit(epoch, "sys", "epoch_seconds", time.time() - started)
 
         score = val_accuracy
-        if best is None or score > best["score"]:
+        if best_unknown:
+            pass  # see resume_progress
+        elif best is None or score > best["score"]:
             best = {"score": score, "name": "val_accuracy", "value": float(val_accuracy),
                     "step": epoch}
-            torch.save(model.state_dict(), "outputs/best.pt")
+            best_model = cpu_state(model)
             epochs_without_improvement = 0
         else:
             epochs_without_improvement += 1
-        torch.save(model.state_dict(), "outputs/last.pt")
         emit(epoch, "sys", "epochs_without_improvement", epochs_without_improvement)
+        save_checkpoint(model, optimizer, scaler, {
+            "epoch": epoch, "best": best, "best_model": best_model, "best_unknown": best_unknown,
+            "first_train_loss": first_train_loss, "stalled_grad_epochs": stalled_grad_epochs,
+            "epochs_without_improvement": epochs_without_improvement})
         print(f"epoch {epoch}/{epochs} train_loss={train_loss:.4f} "
               f"val_loss={val_loss:.4f} val_accuracy={val_accuracy:.4f}", flush=True)
 
@@ -560,10 +662,9 @@ def main():
                   f"epochs (patience={early_stop_patience})", flush=True)
             break
 
-    with open("outputs/summary.json", "w") as fh:
-        payload = {"best": {k: best[k] for k in ("name", "value", "step", "score")}} \
-            if best is not None else {"best": None}
-        json.dump(payload, fh)
+    payload = {"best": {k: best[k] for k in ("name", "value", "step", "score")}} \
+        if best is not None else {"best": None}
+    atomic_json(payload, "outputs/summary.json")
     print("training complete", flush=True)
 
 
@@ -596,12 +697,7 @@ METRICS_PATH = os.environ.get("STUDIO_METRICS_FILE", "metrics.jsonl")
 PAD, UNK = 0, 1
 
 
-def emit(step, split, name, value):
-    with open(METRICS_PATH, "a") as fh:
-        fh.write(json.dumps({"step": step, "split": split, "name": name,
-                             "value": float(value)}) + "\n")
-
-
+''' + _CHECKPOINTING + r'''
 def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
@@ -769,14 +865,16 @@ def main():
     early_stop_patience = CONFIG.get("early_stop_patience")
     early_stop_patience = int(early_stop_patience) if early_stop_patience else None
 
-    start_epoch = int(CONFIG.get("start_epoch", 0))
-    best = None
-    first_train_loss = None
-    stalled_grad_epochs = 0
-    epochs_without_improvement = 0
-    os.makedirs("outputs", exist_ok=True)
-    with open("outputs/vocab.json", "w") as fh:
-        json.dump({"vocab": vocab, "classes": classes, "seq_len": seq_len}, fh)
+    # The loss of a uniform guess. Both health checks below are judged against it.
+    chance_loss = math.log(max(len(classes), 2))
+    progress = resume_progress(model, optimizer, scaler, lr, use_amp)
+    start_epoch = progress["epoch"]
+    best, best_model = progress["best"], progress["best_model"]
+    best_unknown = progress["best_unknown"]
+    first_train_loss = progress["first_train_loss"]
+    stalled_grad_epochs = progress["stalled_grad_epochs"]
+    epochs_without_improvement = progress["epochs_without_improvement"]
+    atomic_json({"vocab": vocab, "classes": classes, "seq_len": seq_len}, "outputs/vocab.json")
 
     for epoch in range(start_epoch + 1, epochs + 1):
         started = time.time()
@@ -815,17 +913,22 @@ def main():
         # recognizes, so a diverged run gets the same diagnosis and
         # applyable-fix pipeline as any other training crash.
         if math.isnan(train_loss) or math.isinf(train_loss):
+            flush_metrics()
             raise SystemExit(f"training diverged: loss is nan/inf at epoch {epoch}")
         if first_train_loss is None:
             first_train_loss = train_loss
-        elif first_train_loss > 0 and train_loss > first_train_loss * 10:
+        # Also worse than chance: 10x of a near-zero loss is still just wobble.
+        elif train_loss > max(first_train_loss * 10, chance_loss):
+            flush_metrics()
             raise SystemExit(
                 f"training diverged: loss exploded to {train_loss:.4f}, more than "
                 f"10x the initial loss {first_train_loss:.4f} (epoch {epoch})"
             )
-        if avg_grad_norm < 1e-7:
+        # No gradient at ~zero loss is convergence, not a dead network.
+        if avg_grad_norm < 1e-7 and train_loss > 0.01 * chance_loss:
             stalled_grad_epochs += 1
             if stalled_grad_epochs >= 3:
+                flush_metrics()
                 raise SystemExit(
                     f"training stalled: grad_norm=0.0000 for {stalled_grad_epochs} "
                     f"consecutive epochs (epoch {epoch})"
@@ -849,15 +952,20 @@ def main():
         emit(epoch, "sys", "epoch_seconds", time.time() - started)
 
         score = val_accuracy
-        if best is None or score > best["score"]:
+        if best_unknown:
+            pass  # see resume_progress
+        elif best is None or score > best["score"]:
             best = {"score": score, "name": "val_accuracy", "value": float(val_accuracy),
                     "step": epoch}
-            torch.save(model.state_dict(), "outputs/best.pt")
+            best_model = cpu_state(model)
             epochs_without_improvement = 0
         else:
             epochs_without_improvement += 1
-        torch.save(model.state_dict(), "outputs/last.pt")
         emit(epoch, "sys", "epochs_without_improvement", epochs_without_improvement)
+        save_checkpoint(model, optimizer, scaler, {
+            "epoch": epoch, "best": best, "best_model": best_model, "best_unknown": best_unknown,
+            "first_train_loss": first_train_loss, "stalled_grad_epochs": stalled_grad_epochs,
+            "epochs_without_improvement": epochs_without_improvement})
         print(f"epoch {epoch}/{epochs} train_loss={train_loss:.4f} "
               f"val_loss={val_loss:.4f} val_accuracy={val_accuracy:.4f}", flush=True)
 
@@ -866,13 +974,118 @@ def main():
                   f"epochs (patience={early_stop_patience})", flush=True)
             break
 
-    with open("outputs/summary.json", "w") as fh:
-        payload = {"best": {k: best[k] for k in ("name", "value", "step", "score")}} \
-            if best is not None else {"best": None}
-        json.dump(payload, fh)
+    payload = {"best": {k: best[k] for k in ("name", "value", "step", "score")}} \
+        if best is not None else {"best": None}
+    atomic_json(payload, "outputs/summary.json")
     print("training complete", flush=True)
 
 
 if __name__ == "__main__":
     main()
 '''
+
+
+
+# Audio classification (R4.8). Derived from TRAIN_IMAGE rather than copied:
+# the epoch loop, divergence detection, early stopping, checkpointing and
+# split handling are identical, and only the dataset differs. Each anchor
+# must occur exactly once, checked at import, so an edit to TRAIN_IMAGE that
+# moves one fails loudly here instead of shipping a half-substituted script.
+#
+# Contract with the executor: ./audio/<class>/<clip>.wav (the folder-per-class
+# layout _fetch_dataset_media extracts), config.json's `classes` and
+# `input_shape` = [1, n_mels, frames]. The model sees a log-mel spectrogram;
+# n_mels and the clip length are read off input_shape, so the model's own
+# shape is the preprocessing contract (see templates.audio_classification_cnn).
+# Writes ./outputs/audio_features.json, the exact recipe, so whatever serves
+# this model later can rebuild the same input.
+#
+# PCM WAV only, decoded with the stdlib — the same line datasets/profilers.py
+# draws for waveforms, for the same reason (no decoder dependency). Other
+# clips are skipped and counted, never silently trained around.
+
+_AUDIO_DATASET = r'''
+AUDIO_EXTENSIONS = {".wav"}
+SAMPLE_RATE = int(CONFIG.get("sample_rate", 16000))
+N_FFT = 400  # 25 ms at 16 kHz
+HOP = 160  # 10 ms at 16 kHz
+''' + AUDIO_FEATURES_SOURCE + r'''
+
+class AudioFolderDataset(Dataset):
+    def __init__(self, root, classes, shape):
+        _channels, self.n_mels, self.frames = shape
+        self.bank = mel_filterbank(self.n_mels, N_FFT, SAMPLE_RATE)
+        self.class_index = {name: i for i, name in enumerate(classes)}
+        self.items = []
+        self.skipped = []
+        for class_dir in sorted(Path(root).iterdir()) if Path(root).exists() else []:
+            if not class_dir.is_dir() or class_dir.name not in self.class_index:
+                continue
+            for path in sorted(class_dir.iterdir()):
+                if path.suffix.lower() in AUDIO_EXTENSIONS and read_wav_mono(str(path)) is not None:
+                    self.items.append((path, self.class_index[class_dir.name]))
+                elif path.is_file():
+                    self.skipped.append(path.name)
+        if self.skipped:
+            print(f"skipped {len(self.skipped)} clip(s) that are not PCM WAV "
+                  f"(e.g. {self.skipped[0]}); convert them to WAV to train on them",
+                  flush=True)
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, idx):
+        path, label = self.items[idx]
+        samples, rate = read_wav_mono(str(path))
+        return log_mel(resample(samples, rate, SAMPLE_RATE), self.n_mels, self.frames,
+                       self.bank, N_FFT, HOP), label
+'''
+
+
+def _derive(base: str, replacements: list[tuple[str, str]]) -> str:
+    for anchor, replacement in replacements:
+        count = base.count(anchor)
+        if count != 1:
+            raise RuntimeError(
+                f"TRAIN_AUDIO anchor occurs {count}x in TRAIN_IMAGE, expected 1: {anchor[:60]!r}"
+            )
+        base = base.replace(anchor, replacement)
+    return base
+
+
+_IMAGE_DATASET_START = "class ImageFolderDataset(Dataset):"
+_IMAGE_DATASET_END = "        return torch.from_numpy(array.copy()), label\n"
+_image_dataset = TRAIN_IMAGE[
+    TRAIN_IMAGE.index(_IMAGE_DATASET_START) : TRAIN_IMAGE.index(_IMAGE_DATASET_END)
+    + len(_IMAGE_DATASET_END)
+]
+
+_AUDIO_MAIN_DATASET = """\
+    dataset = AudioFolderDataset("audio", classes, shape)
+    if len(dataset) == 0:
+        raise SystemExit("no PCM WAV clips found under the extracted dataset "
+                         "(FLAC/MP3 must be converted to WAV for training)")
+    os.makedirs("outputs", exist_ok=True)
+    atomic_json({"feature": "log_mel", "sample_rate": SAMPLE_RATE, "n_fft": N_FFT,
+                 "hop_length": HOP, "window": "hann", "center": True,
+                 "n_mels": shape[1], "frames": shape[2], "mel_scale": "htk",
+                 "log_offset": 1e-6, "normalization": "per_clip_standardize",
+                 "classes": classes}, "outputs/audio_features.json")
+"""
+
+TRAIN_AUDIO = _derive(
+    TRAIN_IMAGE,
+    [
+        ("from PIL import Image\n", "import wave\n"),
+        ('IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}\n', ""),
+        (_image_dataset, _AUDIO_DATASET.lstrip("\n")),
+        ('shape = CONFIG.get("input_shape") or [3, 32, 32]',
+         'shape = CONFIG.get("input_shape") or [1, 64, 101]'),
+        (
+            '    dataset = ImageFolderDataset("images", classes, shape)\n'
+            "    if len(dataset) == 0:\n"
+            '        raise SystemExit("no images found under the extracted dataset")\n',
+            _AUDIO_MAIN_DATASET,
+        ),
+    ],
+)

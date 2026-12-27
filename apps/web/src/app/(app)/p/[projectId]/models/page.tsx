@@ -70,31 +70,33 @@ function ModelsWorkspace() {
   const active = models.data?.find((m) => m.id === selectedModel) ?? models.data?.[0] ?? null;
 
   return (
-    <div className="mx-auto flex max-w-6xl gap-6">
-      <aside className="w-64 shrink-0">
-        <ModelList
-          projectId={projectId}
-          models={models.data ?? []}
-          activeId={active?.id ?? null}
-          onSelect={setSelectedModel}
-        />
-      </aside>
-      {/* A `div`, not `main`: the app shell (`layout.tsx`) already owns the
-          page's one `<main>` landmark. */}
-      <div className="min-w-0 flex-1">
-        {active ? (
-          <ModelDetail
-            key={active.id}
+    <div className="@container">
+      <div className="mx-auto flex max-w-6xl flex-col gap-6 lg:@2xl:flex-row">
+        <aside className="lg:@2xl:w-64 lg:@2xl:shrink-0">
+          <ModelList
             projectId={projectId}
-            modelId={active.id}
-            name={active.name}
-            task={active.task}
+            models={models.data ?? []}
+            activeId={active?.id ?? null}
+            onSelect={setSelectedModel}
           />
-        ) : (
-          <Card className="p-10 text-center text-sm text-fg-secondary">
-            Create a model from a template to get started.
-          </Card>
-        )}
+        </aside>
+        {/* A `div`, not `main`: the app shell (`layout.tsx`) already owns the
+            page's one `<main>` landmark. */}
+        <div className="min-w-0 lg:@2xl:flex-1">
+          {active ? (
+            <ModelDetail
+              key={active.id}
+              projectId={projectId}
+              modelId={active.id}
+              name={active.name}
+              task={active.task}
+            />
+          ) : (
+            <Card className="p-10 text-center text-sm text-fg-secondary">
+              Create a model from a template to get started.
+            </Card>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -108,12 +110,30 @@ const TEMPLATES = {
     task: "image_classification" as const,
     params: [{ key: "num_classes", label: "Classes", default: 10 }],
   },
+  audio_classification_cnn: {
+    // A log-mel spectrogram CNN; 101 frames is 1 s at the trainer's 10 ms hop.
+    label: "Audio classifier (CNN)",
+    task: "audio_classification" as const,
+    params: [
+      { key: "num_classes", label: "Classes", default: 10 },
+      { key: "n_mels", label: "Mel bands", default: 64 },
+      { key: "frames", label: "Frames (10 ms each)", default: 101 },
+    ],
+  },
   tabular_mlp: {
     label: "Tabular MLP",
     task: "tabular_classification" as const,
     params: [
       { key: "num_features", label: "Features", default: 20 },
       { key: "num_outputs", label: "Outputs", default: 2 },
+    ],
+  },
+  tabular_regression_mlp: {
+    label: "Tabular regression MLP",
+    task: "tabular_regression" as const,
+    params: [
+      { key: "num_features", label: "Features", default: 20 },
+      { key: "num_targets", label: "Targets", default: 1 },
     ],
   },
   text_classification_transformer: {
@@ -221,7 +241,7 @@ function ModelList({
           <ErrorText>{error}</ErrorText>
         </form>
       )}
-      <ul className="flex flex-col gap-1">
+      <ul className="flex flex-col gap-1 max-h-48 overflow-y-auto lg:@2xl:max-h-none lg:@2xl:overflow-visible">
         {models.map((m) => (
           <li key={m.id}>
             <button
@@ -273,8 +293,8 @@ function ModelDetail({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex items-center gap-3">
-        <h2 className="text-lg font-semibold text-fg">{name}</h2>
+      <div className="flex items-center gap-3 flex-wrap">
+        <h2 className="text-lg font-semibold text-fg min-w-0 break-words">{name}</h2>
         <Badge>{task.replaceAll("_", " ")}</Badge>
         {active && (
           <Badge tone={active.ir ? "success" : "warning"}>
@@ -283,7 +303,7 @@ function ModelDetail({
         )}
       </div>
 
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between flex-wrap gap-2">
         <div className="flex flex-wrap gap-2">
           {versions.data?.map((v) => (
             <button
@@ -467,9 +487,9 @@ function CodeTab({
 
   return (
     <Card className="overflow-hidden">
-      <div className="flex items-center justify-between border-b border-white/8 px-4 py-2">
+      <div className="flex items-center justify-between border-b border-white/8 px-4 py-2 flex-wrap gap-2">
         <span className="font-mono text-xs text-fg-secondary">model.py</span>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
           <ErrorText>{error}</ErrorText>
           <Button
             onClick={() => save.mutate(source)}
@@ -574,7 +594,7 @@ function CodeTab({
       </div>
 
       {openLine !== null && (
-        <div className="border-t border-white/8 px-4 py-2">
+        <div className="border-t border-white/8 px-4 py-2 overflow-x-auto break-words">
           <CommentsThread
             projectId={projectId}
             targetType="code_file"
@@ -758,7 +778,7 @@ function ProjectTab({
             className="rounded-lg border border-white/10 bg-elevated px-3 py-2 text-sm text-fg"
           />
         </label>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
           <Button
             onClick={() => generate.mutate()}
             disabled={!datasetVersionId || generate.isPending}
@@ -822,7 +842,7 @@ function StructureTab({ report }: { report: ShapeReport | null }) {
   }
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex gap-6 text-sm text-fg-secondary">
+      <div className="flex gap-6 text-sm text-fg-secondary flex-wrap gap-x-6 gap-y-1">
         <span>
           input <strong className="font-mono text-fg">({report.input_shape.join(", ")})</strong>
         </span>
@@ -846,7 +866,7 @@ function StructureTab({ report }: { report: ShapeReport | null }) {
                 className="w-full text-left"
               >
                 <Card
-                  className={`flex w-full items-center justify-between px-4 py-2.5 transition-colors hover:border-accent/40 ${
+                  className={`flex w-full items-center justify-between px-4 py-2.5 flex-wrap gap-2 transition-colors hover:border-accent/40 ${
                     selectedLayer === node.type ? "border-accent/60" : ""
                   }`}
                 >
@@ -912,7 +932,7 @@ function ProblemsList({
             >
               <span className={`font-medium ${PROBLEM_TONE[d.severity]}`}>{d.severity}</span>
               <span className="font-mono text-fg-muted">L{d.startLineNumber}</span>
-              <span className="text-fg-secondary">{d.message}</span>
+              <span className="text-fg-secondary min-w-0 break-words">{d.message}</span>
             </button>
           </li>
         ))}
