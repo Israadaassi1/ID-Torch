@@ -17,6 +17,19 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api.mlmodels.templates import TEMPLATES
+from studio_api.models import (
+    Dataset,
+    DatasetVersion,
+    Deployment,
+    MlModel,
+    ModelTask,
+    ModelVersion,
+    RegistryModel,
+    RegistryVersion,
+    Run,
+)
+
 # signature: (session, project_id, actor_user_id, args) -> result
 ToolHandler = Callable[
     [AsyncSession, uuid.UUID, uuid.UUID, dict[str, Any]], Awaitable[dict[str, Any]]
@@ -71,6 +84,20 @@ def _obj(properties: dict[str, Any], required: list[str] | None = None) -> dict[
     }
 
 
+# Tool arguments come from the model, which can be told any id: every one has
+# to be checked against the conversation's project.
+async def _project_dataset_version(
+    session: AsyncSession, project_id: uuid.UUID, version_id: Any
+) -> tuple[DatasetVersion, Dataset] | None:
+    version = await session.get(DatasetVersion, uuid.UUID(str(version_id)))
+    if version is None:
+        return None
+    dataset = await session.get(Dataset, version.dataset_id)
+    if dataset is None or dataset.project_id != project_id:
+        return None
+    return version, dataset
+
+
 # --- Read-only tools ---------------------------------------------------------
 
 
@@ -112,14 +139,14 @@ async def list_datasets(
 async def get_dataset_analysis(
     session: AsyncSession, project_id: uuid.UUID, actor: uuid.UUID, args: dict[str, Any]
 ) -> dict[str, Any]:
-    from studio_api.models import DatasetAnalysis, DatasetVersion
+    from studio_api.models import DatasetAnalysis
 
-    version_id = uuid.UUID(str(args["dataset_version_id"]))
-    version = await session.get(DatasetVersion, version_id)
-    if version is None:
+    owned = await _project_dataset_version(session, project_id, args["dataset_version_id"])
+    if owned is None:
         return {"summary": "dataset version not found", "error": True}
+    version, _dataset = owned
     analysis = await session.scalar(
-        select(DatasetAnalysis).where(DatasetAnalysis.dataset_version_id == version_id)
+        select(DatasetAnalysis).where(DatasetAnalysis.dataset_version_id == version.id)
     )
     return {
         "summary": f"analysis for version {version.version}",
@@ -268,21 +295,35 @@ async def get_run_logs_tail(
 # --- Mutating tools (plan-gated) ---------------------------------------------
 
 
+# The params each template's build_template() branch reads. The enum below is
+# TEMPLATES itself, so the agent can never be offered a template that doesn't
+# exist or miss one that does; a test pins this table to the same keys. (It
+# used to be a hand-kept list of two, after three more templates had shipped.)
+TEMPLATE_PARAM_HINTS = {
+    "audio_classification_cnn": "num_classes, n_mels, frames (log-mel input, 101 frames = 1 s)",
+    "image_classification_cnn": "input_shape [C,H,W], num_classes",
+    "segmentation_fcn": "input_shape [C,H,W], num_classes (no trainer yet: build/export only)",
+    "tabular_mlp": "num_features, num_outputs",
+    "tabular_regression_mlp": "num_features, num_targets",
+    "text_classification_transformer": "vocab_size, seq_len, num_classes, embed_dim, nhead",
+}
+
+
 @tool(
     "create_model",
-    "Create a new model from a template. Templates: image_classification_cnn "
-    "(params: input_shape [C,H,W], num_classes), tabular_mlp (params: "
-    "num_features, num_outputs).",
+    "Create a new model from a template. Templates (params): "
+    + "; ".join(f"{name} ({TEMPLATE_PARAM_HINTS[name]})" for name in TEMPLATES)
+    + ".",
     _obj(
         {
             "name": {"type": "string"},
             "task": {
                 "type": "string",
-                "enum": ["image_classification", "tabular_classification", "tabular_regression"],
+                "enum": [task.value for task in ModelTask],
             },
             "template": {
                 "type": "string",
-                "enum": ["image_classification_cnn", "tabular_mlp"],
+                "enum": list(TEMPLATES),
             },
             "template_params": {"type": "object"},
         },
@@ -294,7 +335,6 @@ async def create_model_tool(
     session: AsyncSession, project_id: uuid.UUID, actor: uuid.UUID, args: dict[str, Any]
 ) -> dict[str, Any]:
     from studio_api.mlmodels.service import create_model
-    from studio_api.models import ModelTask
 
     model, version = await create_model(
         session,
@@ -337,7 +377,7 @@ async def create_training_run_tool(
     session: AsyncSession, project_id: uuid.UUID, actor: uuid.UUID, args: dict[str, Any]
 ) -> dict[str, Any]:
     from studio_api.jobs import service as jobs_service
-    from studio_api.models import DatasetVersion, MlModel, ModelVersion, Run, VersionStatus
+    from studio_api.models import VersionStatus
 
     version = await session.get(ModelVersion, uuid.UUID(str(args["model_version_id"])))
     if version is None:
@@ -345,11 +385,10 @@ async def create_training_run_tool(
     model = await session.get(MlModel, version.ml_model_id)
     if model is None or model.project_id != project_id:
         return {"summary": "model version not found in this project", "error": True}
-    dataset_version = await session.get(
-        DatasetVersion, uuid.UUID(str(args["dataset_version_id"]))
-    )
-    if dataset_version is None or dataset_version.status != VersionStatus.ready:
+    owned = await _project_dataset_version(session, project_id, args["dataset_version_id"])
+    if owned is None or owned[0].status != VersionStatus.ready:
         return {"summary": "dataset version missing or not ready", "error": True}
+    dataset_version = owned[0]
 
     config = {
         "epochs": int(args.get("epochs", 5)),
@@ -593,6 +632,7 @@ async def compare_runs(
 async def get_hpo_study(
     session: AsyncSession, project_id: uuid.UUID, actor: uuid.UUID, args: dict[str, Any]
 ) -> dict[str, Any]:
+    from studio_api.hpo.runner import visible_status
     from studio_api.models import HpoStudy, HpoTrial
 
     study = await session.get(HpoStudy, uuid.UUID(str(args["study_id"])))
@@ -603,15 +643,22 @@ async def get_hpo_study(
             select(HpoTrial).where(HpoTrial.study_id == study.id).order_by(HpoTrial.number)
         )
     ).all()
+    status, summary_md = await visible_status(session, study)
     return {
-        "summary": f"study {study.name!r} is {study.status.value}"
+        "summary": f"study {study.name!r} is {status.value}"
         + (f", best_value={study.best_value}" if study.best_value is not None else ""),
-        "status": study.status.value,
+        "status": status.value,
         "best_params": study.best_params,
         "best_value": study.best_value,
-        "summary_md": study.summary_md,
+        "summary_md": summary_md,
         "trials": [
-            {"number": t.number, "params": t.params, "value": t.value, "state": t.state.value}
+            {
+                "number": t.number,
+                "params": t.params,
+                "value": t.value,
+                "state": t.state.value,
+                "reason": t.reason,
+            }
             for t in trials
         ],
     }
@@ -734,15 +781,13 @@ async def get_dataset_samples(
 
     import pandas as pd
 
-    from studio_api.models import Dataset, DatasetVersion, Modality
+    from studio_api.models import Modality
     from studio_api.storage import service as storage
 
-    version = await session.get(DatasetVersion, uuid.UUID(str(args["dataset_version_id"])))
-    if version is None:
+    owned = await _project_dataset_version(session, project_id, args["dataset_version_id"])
+    if owned is None:
         return {"summary": "dataset version not found", "error": True}
-    dataset = await session.get(Dataset, version.dataset_id)
-    if dataset is None or dataset.project_id != project_id:
-        return {"summary": "dataset version not found", "error": True}
+    version, dataset = owned
     if dataset.modality != Modality.tabular:
         label = dataset.modality.value if dataset.modality is not None else "unknown"
         return {
@@ -933,14 +978,11 @@ async def create_dataset_splits_tool(
 ) -> dict[str, Any]:
     from studio_api.datasets.service import create_splits
     from studio_api.errors import ApiError
-    from studio_api.models import Dataset, DatasetVersion
 
-    version = await session.get(DatasetVersion, uuid.UUID(str(args["dataset_version_id"])))
-    if version is None:
+    owned = await _project_dataset_version(session, project_id, args["dataset_version_id"])
+    if owned is None:
         return {"summary": "dataset version not found", "error": True}
-    dataset = await session.get(Dataset, version.dataset_id)
-    if dataset is None or dataset.project_id != project_id:
-        return {"summary": "dataset version not found", "error": True}
+    version, dataset = owned
     fractions = {str(k): float(v) for k, v in args["fractions"].items()}
     seed = int(args.get("seed", 42))
     try:
@@ -1068,15 +1110,24 @@ async def generate_code_tool(
 
 @tool(
     "create_hpo_study",
-    "Launch a hyperparameter search over a ready tabular dataset version.",
+    "Launch a hyperparameter search over a ready dataset version. Give model_version_id "
+    "to train that model in every trial; without it a small built-in network is tuned "
+    "(tabular data only).",
     _obj(
         {
             "name": {"type": "string"},
             "dataset_version_id": {"type": "string"},
+            "model_version_id": {"type": "string"},
             "direction": {"type": "string", "enum": ["maximize", "minimize"]},
             "algorithm": {"type": "string", "enum": ["tpe", "random", "grid"]},
             "max_trials": {"type": "integer", "minimum": 1, "maximum": 100},
             "label_column": {"type": "string"},
+            "search_space": {
+                "type": "object",
+                "description": "Parameter name to {type: loguniform|uniform|int, low, high} "
+                "or {type: categorical, choices}. Names: lr, epochs, batch_size, and "
+                "hidden_dim without a model. Omit for the default.",
+            },
         },
         ["name", "dataset_version_id"],
     ),
@@ -1085,25 +1136,56 @@ async def generate_code_tool(
 async def create_hpo_study_tool(
     session: AsyncSession, project_id: uuid.UUID, actor: uuid.UUID, args: dict[str, Any]
 ) -> dict[str, Any]:
-    from studio_api.hpo.runner import DEFAULT_SEARCH_SPACE
-    from studio_api.jobs import service as jobs_service
-    from studio_api.models import DatasetVersion, HpoStudy, VersionStatus
-
-    dataset_version = await session.get(
-        DatasetVersion, uuid.UUID(str(args["dataset_version_id"]))
+    from studio_api.errors import ApiError
+    from studio_api.hpo.runner import (
+        DEFAULT_MODEL_SEARCH_SPACE,
+        DEFAULT_SEARCH_SPACE,
+        check_study_model,
+        metric_for,
+        validate_search_space,
     )
-    if dataset_version is None or dataset_version.status != VersionStatus.ready:
+    from studio_api.jobs import service as jobs_service
+    from studio_api.models import HpoStudy, VersionStatus
+
+    owned = await _project_dataset_version(session, project_id, args["dataset_version_id"])
+    if owned is None or owned[0].status != VersionStatus.ready:
         return {"summary": "dataset version missing or not ready", "error": True}
+    dataset_version = owned[0]
+
+    # The schema's enums and bounds are advice to the model, not enforced.
+    direction = str(args.get("direction", "maximize"))
+    algorithm = str(args.get("algorithm", "tpe"))
+    max_trials = int(args.get("max_trials", 10))
+    model_version_id = (
+        uuid.UUID(str(args["model_version_id"])) if args.get("model_version_id") else None
+    )
+    on_model = model_version_id is not None
+    search_space = args.get("search_space")
+    if search_space is None:
+        search_space = DEFAULT_MODEL_SEARCH_SPACE if on_model else DEFAULT_SEARCH_SPACE
+    if (
+        direction not in ("maximize", "minimize")
+        or algorithm not in ("tpe", "random", "grid")
+        or not 1 <= max_trials <= 100
+    ):
+        return {"summary": "invalid direction, algorithm or max_trials", "error": True}
+    try:
+        if model_version_id is not None:
+            await check_study_model(session, model_version_id, project_id, direction)
+        validate_search_space(search_space, algorithm, on_model=on_model)
+    except ApiError as exc:
+        return {"summary": exc.message, "error": True}
 
     study = HpoStudy(
         project_id=project_id,
         dataset_version_id=dataset_version.id,
         name=str(args["name"]),
-        objective={"metric": "val_accuracy", "direction": args.get("direction", "maximize")},
-        search_space=DEFAULT_SEARCH_SPACE,
-        algorithm=str(args.get("algorithm", "tpe")),
-        max_trials=int(args.get("max_trials", 10)),
+        objective={"metric": metric_for(direction), "direction": direction},
+        search_space=search_space,
+        algorithm=algorithm,
+        max_trials=max_trials,
         label_column=str(args.get("label_column", "label")),
+        model_version_id=model_version_id,
     )
     session.add(study)
     await session.commit()
@@ -1329,6 +1411,32 @@ async def rollback_deployment_tool(
     }
 
 
+async def _is_project_target(
+    session: AsyncSession, project_id: uuid.UUID, target_id: uuid.UUID
+) -> bool:
+    """A document is "about" a model, run or deployment of this project."""
+    owners: list[uuid.UUID] = []
+    if model := await session.get(MlModel, target_id):
+        owners.append(model.project_id)
+    if run := await session.get(Run, target_id):
+        owners.append(run.project_id)
+    if entry := await session.get(RegistryModel, target_id):
+        owners.append(entry.project_id)
+    if deployment := await session.get(Deployment, target_id):
+        owners.append(deployment.project_id)
+    if owners:
+        return owners == [project_id]
+    model_version = await session.get(ModelVersion, target_id)
+    if model_version is not None:
+        model = await session.get(MlModel, model_version.ml_model_id)
+        return model is not None and model.project_id == project_id
+    registry_version = await session.get(RegistryVersion, target_id)
+    if registry_version is not None:
+        registry_model = await session.get(RegistryModel, registry_version.registry_model_id)
+        return registry_model is not None and registry_model.project_id == project_id
+    return False
+
+
 @tool(
     "generate_document",
     "Generate (or regenerate) a project document: readme, model_card, "
@@ -1352,6 +1460,8 @@ async def generate_document_tool(
     from studio_api.models import DocKind
 
     target_id = uuid.UUID(str(args["target_id"])) if args.get("target_id") else None
+    if target_id is not None and not await _is_project_target(session, project_id, target_id):
+        return {"summary": "target not found", "error": True}
     document = await do_generate(session, project_id, DocKind(str(args["kind"])), actor, target_id)
     return {
         "summary": f"generated {document.kind.value} v{document.version}: {document.title!r}",
