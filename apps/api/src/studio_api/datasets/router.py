@@ -84,7 +84,9 @@ async def resume_upload(
     upload = await session.get(UploadSession, session_id)
     if upload is None:
         raise ApiError("resource.not_found", "Upload session not found.", 404)
-    await resolve_dataset(session, upload.dataset_id, user.id, Role.editor)
+    await resolve_dataset(
+        session, upload.dataset_id, user.id, Role.editor, "Upload session not found."
+    )
     uploaded, remaining = await service.resume_upload_session(upload)
     return ResumeUploadResponse(
         session_id=upload.id,
@@ -105,7 +107,9 @@ async def complete_upload(
     upload = await session.get(UploadSession, session_id)
     if upload is None:
         raise ApiError("resource.not_found", "Upload session not found.", 404)
-    dataset, _role = await resolve_dataset(session, upload.dataset_id, user.id, Role.editor)
+    dataset, _role = await resolve_dataset(
+        session, upload.dataset_id, user.id, Role.editor, "Upload session not found."
+    )
     version = await service.complete_upload(
         session,
         upload,
@@ -123,7 +127,9 @@ async def get_version(
     version = await session.get(DatasetVersion, version_id)
     if version is None:
         raise ApiError("resource.not_found", "Dataset version not found.", 404)
-    await resolve_dataset(session, version.dataset_id, user.id, Role.viewer)
+    await resolve_dataset(
+        session, version.dataset_id, user.id, Role.viewer, "Dataset version not found."
+    )
     return VersionResponse.model_validate(version)
 
 
@@ -138,7 +144,9 @@ async def get_chart(
     version = await session.get(DatasetVersion, version_id)
     if version is None:
         raise ApiError("resource.not_found", "Dataset version not found.", 404)
-    await resolve_dataset(session, version.dataset_id, user.id, Role.viewer)
+    await resolve_dataset(
+        session, version.dataset_id, user.id, Role.viewer, "Dataset version not found."
+    )
     url = storage.presign_get("viz", f"{version_id}/{chart_key}.json")
     return RedirectResponse(url, status_code=307)
 
@@ -153,7 +161,9 @@ async def create_splits(
     version = await session.get(DatasetVersion, version_id)
     if version is None:
         raise ApiError("resource.not_found", "Dataset version not found.", 404)
-    dataset, _role = await resolve_dataset(session, version.dataset_id, user.id, Role.editor)
+    dataset, _role = await resolve_dataset(
+        session, version.dataset_id, user.id, Role.editor, "Dataset version not found."
+    )
     new_version = await service.create_splits(
         session,
         version,
@@ -177,7 +187,9 @@ async def get_analysis(
     version = await session.get(DatasetVersion, version_id)
     if version is None:
         raise ApiError("resource.not_found", "Dataset version not found.", 404)
-    await resolve_dataset(session, version.dataset_id, user.id, Role.viewer)
+    await resolve_dataset(
+        session, version.dataset_id, user.id, Role.viewer, "Dataset version not found."
+    )
     analysis = await session.scalar(
         select(DatasetAnalysis).where(DatasetAnalysis.dataset_version_id == version_id)
     )

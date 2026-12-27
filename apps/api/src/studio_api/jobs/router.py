@@ -12,6 +12,7 @@ from studio_api.errors import ApiError
 from studio_api.jobs import service
 from studio_api.models import Job, JobStatus, ProjectMember, Role
 from studio_api.models.project import ROLE_ORDER
+from studio_api.projects.scope import key_project
 
 router = APIRouter(tags=["jobs"])
 
@@ -44,14 +45,16 @@ async def _member_role(
 async def _authorize(
     session: AsyncSession, job: Job, user_id: uuid.UUID, min_role: Role
 ) -> None:
-    """Creator always allowed; otherwise project membership at min_role.
+    """A project's job needs current membership at min_role; a job with no
+    project belongs to its creator (signed in, not through a project key).
 
     Members below min_role get 403; non-members get 404 so the job's
     existence never leaks outside the project.
     """
-    if job.created_by == user_id:
-        return
-    if job.project_id is not None:
+    if job.project_id is None:
+        if job.created_by == user_id and key_project(session) is None:
+            return
+    else:
         role = await _member_role(session, job.project_id, user_id)
         if role is not None:
             if ROLE_ORDER[role] >= ROLE_ORDER[min_role]:

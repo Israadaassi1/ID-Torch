@@ -121,6 +121,22 @@ async def _resolve_run(
     return run
 
 
+async def _project_dataset_version(
+    session: AsyncSession, version_id: uuid.UUID | None, project_id: uuid.UUID
+) -> DatasetVersion:
+    """A run may only train on a ready dataset version of its own project.
+    Ownership comes first: another project's id answers like a made-up one."""
+    from studio_api.models import Dataset
+
+    version = None if version_id is None else await session.get(DatasetVersion, version_id)
+    dataset = None if version is None else await session.get(Dataset, version.dataset_id)
+    if version is None or dataset is None or dataset.project_id != project_id:
+        raise ApiError("resource.not_found", "Dataset version not found.", 404)
+    if version.status != VersionStatus.ready:
+        raise ApiError("validation.failed", "Dataset version must be ready.", 422)
+    return version
+
+
 def _code_hash(snapshot_key: str | None) -> str | None:
     """`ModelVersion.code_snapshot_key` is `{project_id}/{sha256_hex}.json`;
     surface just the hash, which is what identifies the code, not the path."""
@@ -151,14 +167,9 @@ async def create_run(body: CreateRunRequest, ctx: ProjectEditor) -> RunResponse:
     if model is None or model.project_id != ctx.project.id:
         raise ApiError("resource.not_found", "Model version not found.", 404)
 
-    dataset_version = await ctx.session.get(DatasetVersion, body.dataset_version_id)
-    if dataset_version is None or dataset_version.status != VersionStatus.ready:
-        raise ApiError("validation.failed", "Dataset version must exist and be ready.", 422)
-    from studio_api.models import Dataset
-
-    dataset = await ctx.session.get(Dataset, dataset_version.dataset_id)
-    if dataset is None or dataset.project_id != ctx.project.id:
-        raise ApiError("resource.not_found", "Dataset version not found.", 404)
+    dataset_version = await _project_dataset_version(
+        ctx.session, body.dataset_version_id, ctx.project.id
+    )
 
     await quotas.check_training_quota(ctx.session, ctx.project.id)
     run = Run(
@@ -228,6 +239,7 @@ async def reproduce_run(run_id: uuid.UUID, user: CurrentUser, session: Session) 
     and seed (FR-8.5). Model versions are immutable, so pinning the same
     version_id reproduces the exact code snapshot."""
     source = await _resolve_run(session, run_id, user.id, Role.editor)
+    await _project_dataset_version(session, source.dataset_version_id, source.project_id)
     await quotas.check_training_quota(session, source.project_id)
     run = Run(
         project_id=source.project_id,
@@ -291,6 +303,7 @@ async def apply_fix(
             "validation.failed", "This fix has no applyable configuration change.", 422
         )
 
+    await _project_dataset_version(session, source.dataset_version_id, source.project_id)
     await quotas.check_training_quota(session, source.project_id)
     run = Run(
         project_id=source.project_id,
@@ -369,6 +382,7 @@ async def resume_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> 
     run = await _resolve_run(session, run_id, user.id, Role.editor)
     if run.status != RunStatus.paused:
         raise ApiError("run.not_resumable", f"Run is {run.status.value}, not paused.", 409)
+    await _project_dataset_version(session, run.dataset_version_id, run.project_id)
     run.status = RunStatus.queued
     session.add(run)
     await session.commit()

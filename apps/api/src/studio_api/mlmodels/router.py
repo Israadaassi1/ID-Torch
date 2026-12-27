@@ -124,7 +124,11 @@ class TemplatesResponse(BaseModel):
 
 
 async def resolve_model(
-    session: AsyncSession, model_id: uuid.UUID, user_id: uuid.UUID, min_role: Role
+    session: AsyncSession,
+    model_id: uuid.UUID,
+    user_id: uuid.UUID,
+    min_role: Role,
+    not_found: str = "Model not found.",
 ) -> MlModel:
     row = (
         await session.execute(
@@ -143,7 +147,7 @@ async def resolve_model(
         )
     ).first()
     if row is None or row[1] is None:
-        raise ApiError("resource.not_found", "Model not found.", 404)
+        raise ApiError("resource.not_found", not_found, 404)
     if ROLE_ORDER[Role(row[1])] < ROLE_ORDER[min_role]:
         raise ApiError(
             "rbac.forbidden", f"This action requires the '{min_role.value}' role or higher.", 403
@@ -279,7 +283,9 @@ async def get_version(
     version = await session.get(ModelVersion, version_id)
     if version is None:
         raise ApiError("resource.not_found", "Model version not found.", 404)
-    await resolve_model(session, version.ml_model_id, user.id, Role.viewer)
+    await resolve_model(
+        session, version.ml_model_id, user.id, Role.viewer, "Model version not found."
+    )
     return VersionResponse.model_validate(version)
 
 
@@ -290,7 +296,9 @@ async def get_files(
     version = await session.get(ModelVersion, version_id)
     if version is None:
         raise ApiError("resource.not_found", "Model version not found.", 404)
-    await resolve_model(session, version.ml_model_id, user.id, Role.viewer)
+    await resolve_model(
+        session, version.ml_model_id, user.id, Role.viewer, "Model version not found."
+    )
     return FilesResponse(files=await service.load_snapshot(version.code_snapshot_key))
 
 
@@ -309,5 +317,7 @@ async def get_cost(
     version = await session.get(ModelVersion, version_id)
     if version is None:
         raise ApiError("resource.not_found", "Model version not found.", 404)
-    await resolve_model(session, version.ml_model_id, user.id, Role.viewer)
+    await resolve_model(
+        session, version.ml_model_id, user.id, Role.viewer, "Model version not found."
+    )
     return service.get_cost_estimate(version, batch, optimizer)
