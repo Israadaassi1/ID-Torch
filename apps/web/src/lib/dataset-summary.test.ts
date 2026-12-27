@@ -1,6 +1,23 @@
 import { describe, expect, it } from "vitest";
 
-import { columnStats, formatStat, summaryFacts } from "./dataset-summary";
+import { columnStats, formatDuration, formatStat, summaryFacts } from "./dataset-summary";
+
+describe("formatDuration", () => {
+  it("reads short clips in seconds and long totals in minutes or hours", () => {
+    expect(formatDuration(0.5)).toBe("0.5 s");
+    expect(formatDuration(1.0710204)).toBe("1.07 s");
+    expect(formatDuration(45.23)).toBe("45.2 s");
+    expect(formatDuration(185)).toBe("3 min 05 s");
+    expect(formatDuration(7380)).toBe("2 h 03 min");
+  });
+  it("never shows 60 s or 60 min", () => {
+    expect(formatDuration(59.97)).toBe("1 min 00 s");
+    expect(formatDuration(3599.6)).toBe("1 h 00 min");
+  });
+  it("renders missing and negative values as an em dash", () => {
+    for (const v of [null, undefined, NaN, -1]) expect(formatDuration(v)).toBe("—");
+  });
+});
 
 describe("formatStat", () => {
   it("groups integers and rounds fractions", () => {
@@ -59,6 +76,72 @@ describe("summaryFacts", () => {
       chars_per_line: { min: 3, max: 120, mean: 41.2 },
     });
     expect(facts.map((f) => f.label)).toEqual(["Non-empty lines", "Duplicate lines", "Characters per line"]);
+  });
+
+  it("adds token statistics to a text dataset when present", () => {
+    const facts = summaryFacts({
+      non_empty_lines: 3,
+      duplicate_lines: 0,
+      total_tokens: 9,
+      vocabulary_size: 7,
+      tokens_per_line: { min: 2, max: 4, mean: 3 },
+    });
+    const by = Object.fromEntries(facts.map((f) => [f.label, f.value]));
+    expect(by["Tokens"]).toBe("9");
+    expect(by["Vocabulary size"]).toBe("7");
+    expect(by["Tokens per line"]).toBe("2–4 (avg 3)");
+  });
+
+  it("summarises an audio dataset and warns on mixed sample rates", () => {
+    const facts = summaryFacts({
+      profiled_audio: 6,
+      unprobed: 1,
+      duplicate_groups: 0,
+      total_duration_seconds: 7.5,
+      duration_seconds: { min: 0.5, max: 5, mean: 1.5 },
+      estimated_durations: 0,
+      sample_rates: { "16000": 2, "22050": 2, "8000": 1 },
+      channels: { "1": 4, "2": 1 },
+      codecs: { pcm: 3, flac: 1, mp3: 1 },
+    });
+    const by = Object.fromEntries(facts.map((f) => [f.label, f]));
+    expect(by["Clips profiled"].value).toBe("6");
+    expect(by["Unreadable headers"].warn).toBe(true);
+    expect(by["Total duration"].value).toBe("7.5 s");
+    expect(by["Duration"].value).toBe("0.5 s–5 s (avg 1.5 s)");
+    expect(by["Sample rates"]).toEqual({
+      label: "Sample rates",
+      value: "16000 Hz ×2, 22050 Hz ×2, 8000 Hz ×1",
+      warn: true,
+    });
+    expect(by["Channels"].value).toBe("1 ch ×4, 2 ch ×1");
+    // Zero frame-counted durations is not worth a row.
+    expect(by["Estimated durations"]).toBeUndefined();
+  });
+
+  it("does not warn when every clip shares one sample rate", () => {
+    const facts = summaryFacts({ profiled_audio: 2, sample_rates: { "16000": 2 } });
+    expect(facts.find((f) => f.label === "Sample rates")?.warn).toBe(false);
+  });
+
+  it("summarises a video dataset", () => {
+    const facts = summaryFacts({
+      profiled_videos: 4,
+      unprobed: 0,
+      duplicate_groups: 0,
+      total_duration_seconds: 5400,
+      duration_seconds: { min: 60, max: 3000, mean: 1350 },
+      frame_rate: { min: 24, max: 30, mean: 27 },
+      resolutions: { "1920x1080": 3, "1280x720": 1 },
+      codecs: { h264: 4 },
+    });
+    const by = Object.fromEntries(facts.map((f) => [f.label, f.value]));
+    expect(by["Videos profiled"]).toBe("4");
+    expect(by["Total duration"]).toBe("1 h 30 min");
+    expect(by["Duration"]).toBe("1 min 00 s–50 min 00 s (avg 22 min 30 s)");
+    expect(by["Frame rate (fps)"]).toBe("24–30 (avg 27)");
+    expect(by["Resolutions"]).toBe("1920x1080 ×3, 1280x720 ×1");
+    expect(by["Codecs"]).toBe("h264 ×4");
   });
 
   it("tolerates empty, null and malformed summaries", () => {

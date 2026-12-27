@@ -71,6 +71,16 @@ def _filename_from_url(url: str, content_type: str | None) -> str:
         "application/json": ".json",
         "application/x-ndjson": ".jsonl",
         "application/zip": ".zip",
+        "audio/wav": ".wav",
+        "audio/x-wav": ".wav",
+        "audio/mpeg": ".mp3",
+        "audio/flac": ".flac",
+        "video/mp4": ".mp4",
+        "video/webm": ".webm",
+        "video/quicktime": ".mov",
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/webp": ".webp",
     }.get((content_type or "").split(";")[0].strip(), "")
     return f"data{ext or '.csv'}"
 
