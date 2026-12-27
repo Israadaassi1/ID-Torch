@@ -33,7 +33,7 @@ type Explanation = {
 };
 
 /** Dataset modality of a registry version: run → dataset version → dataset. */
-function useModality(runId: string | null): Modality | null {
+function useModality(runId: string | null): Modality | "unsupported" | null {
   const run = useQuery({
     queryKey: ["run", runId],
     enabled: !!runId,
@@ -116,6 +116,25 @@ export function ExplainPanel({
   });
 
   if (!modality) return <p className="mt-2 text-xs text-fg-muted">Loading…</p>;
+  if (modality === "unsupported") {
+    return (
+      <p className="mt-2 text-xs text-fg-muted">
+        Explanations and the prediction inspector aren&apos;t available for video models yet.
+      </p>
+    );
+  }
+
+  if (modality === "audio") {
+    return (
+      <div className="mt-2 flex flex-col gap-3 border-t border-white/8 pt-2">
+        <p className="text-xs text-fg-muted">
+          No explanation methods for audio models yet — the inspector below runs the model
+          on a clip of your own.
+        </p>
+        <PredictionInspector versionId={versionId} modality={modality} />
+      </div>
+    );
+  }
 
   const methods = methodsFor(modality);
   const method = picked && methods.includes(picked) ? picked : methods[0];
@@ -518,6 +537,7 @@ function PredictionInspector({
     mutationFn: async (input: {
       inputs?: number[];
       image_base64?: string;
+      audio_base64?: string;
       text?: string;
       explain_method?: string;
     }) => {
@@ -554,12 +574,44 @@ function PredictionInspector({
     reader.readAsDataURL(file);
   }
 
+  function onAudio(file: File) {
+    const reader = new FileReader();
+    reader.onload = () =>
+      predict.mutate({ audio_base64: stripDataUriPrefix(String(reader.result)) });
+    reader.onerror = () => setError("Could not read that file.");
+    reader.readAsDataURL(file);
+  }
+
   const result = predict.data;
   return (
     <div className="flex flex-col gap-2 border-t border-white/8 pt-3">
       <span className="text-xs font-medium text-fg-secondary">Prediction inspector</span>
       <div className="flex gap-2">
-        {modality === "image" ? (
+        {modality === "audio" ? (
+          <>
+            <Button
+              variant="ghost"
+              onClick={() => fileRef.current?.click()}
+              disabled={predict.isPending}
+            >
+              Choose WAV clip…
+            </Button>
+            <span className="self-center text-xs text-fg-muted">
+              PCM WAV, the format the model trained on
+            </span>
+            <input
+              ref={fileRef}
+              type="file"
+              hidden
+              accept=".wav,audio/wav,audio/x-wav"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) onAudio(f);
+                e.target.value = "";
+              }}
+            />
+          </>
+        ) : modality === "image" ? (
           <>
             <Button variant="ghost" onClick={() => fileRef.current?.click()}>
               Choose image…

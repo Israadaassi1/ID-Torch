@@ -8,6 +8,7 @@ trainer → metrics/logs/artifacts. Small on purpose (~seconds).
 import io
 import random
 import uuid
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -383,7 +384,7 @@ async def test_text_pause_then_resume_reuses_persisted_vocab(
 
 
 async def test_pause_then_resume_continues_from_checkpoint(
-    client: httpx.AsyncClient, db_session: Any
+    client: httpx.AsyncClient, db_session: Any, tmp_path: Path
 ) -> None:
     """No live subprocess interruption in eager-mode tests (the whole run
     completes synchronously inside the POST) — so this drives the real
@@ -394,7 +395,10 @@ async def test_pause_then_resume_continues_from_checkpoint(
     """
     import uuid as uuid_mod
 
+    import torch
+
     from studio_api.models import MetricSplit, Run, RunMetric, RunStatus
+    from studio_api.storage import service as storage
 
     async with client:
         setup = await prepare(client)
@@ -417,6 +421,10 @@ async def test_pause_then_resume_continues_from_checkpoint(
         # Reopen it as "paused after epoch 3, originally wanted 6".
         run = await db_session.get(Run, uuid_mod.UUID(run_id))
         assert run is not None
+        # The paused segment's optimizer state is in storage.
+        optimizer_key = f"{run_id}/checkpoints/optimizer.pt"
+        assert await storage.stat_object("runs", optimizer_key) is not None
+
         run.config = {**run.config, "epochs": 6}
         run.status = RunStatus.paused
         db_session.add(run)
@@ -426,6 +434,13 @@ async def test_pause_then_resume_continues_from_checkpoint(
         assert r.status_code == 200, r.text
         resumed = r.json()
         assert resumed["status"] == "succeeded"
+
+        # ...and the resumed segment loaded it: Adam's step count carries on
+        # over all 6 epochs, where a cold restart would only count the last 3.
+        await storage.download_to("runs", optimizer_key, str(tmp_path / "optimizer.pt"))
+        state = torch.load(tmp_path / "optimizer.pt", weights_only=True)
+        steps = {float(s["step"]) for s in state["optimizer"]["state"].values()}
+        assert steps == {24.0}  # 64 training rows / batch 16, x 6 epochs
 
         r = await client.get(f"/api/v1/runs/{run_id}/metrics", headers=user["headers"])
         series = {(s["split"], s["name"]): s["points"] for s in r.json()}

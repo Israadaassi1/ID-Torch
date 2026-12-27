@@ -26,12 +26,17 @@ describe("methodsFor", () => {
 });
 
 describe("toModality", () => {
-  it("falls back to tabular like the backend", () => {
+  it("matches the worker: no modality yet is tabular", () => {
     expect(toModality("image")).toBe("image");
     expect(toModality("text")).toBe("text");
-    expect(toModality("audio")).toBe("tabular");
+    expect(toModality("tabular")).toBe("tabular");
     expect(toModality(null)).toBe("tabular");
     expect(toModality(undefined)).toBe("tabular");
+  });
+  it("keeps audio (inspector only) and marks what the worker can't run at all", () => {
+    expect(toModality("audio")).toBe("audio");
+    expect(methodsFor("audio")).toEqual([]);
+    for (const m of ["video", "mixed"]) expect(toModality(m)).toBe("unsupported");
   });
 });
 

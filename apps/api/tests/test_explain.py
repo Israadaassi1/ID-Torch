@@ -293,7 +293,15 @@ async def test_attention_explanation_covers_every_layer_and_head(
         )
         run_id = r.json()["id"]
         r = await client.post(
-            f"/api/v1/registry/{mv}/versions", json={"run_id": run_id}, headers=user["headers"]
+            f"/api/v1/projects/{pid}/registry",
+            json={"name": "deep-sentiment-registry"},
+            headers=user["headers"],
+        )
+        registry_id = r.json()["id"]
+        r = await client.post(
+            f"/api/v1/registry/{registry_id}/versions",
+            json={"run_id": run_id},
+            headers=user["headers"],
         )
         version_id = r.json()["id"]
 
@@ -657,11 +665,20 @@ async def test_predict_sample_image_with_explanation(
         assert r.status_code == 200, r.text
         body = r.json()
         assert body["predicted_class"] in {"red", "blue"}
+        images = {}
         for key in ("original_png", "heatmap_png"):
             assert body[key].startswith("data:image/png;base64,"), body[key][:40]
             decoded = base64.b64decode(body[key].split(",", 1)[1])
             assert decoded[:4] == b"\x89PNG", "not a PNG (bad magic bytes)"
-            assert len(decoded) > 200, "suspiciously small PNG"
+            # Flat colours compress to ~100 bytes, so check pixels, not size.
+            images[key] = Image.open(io.BytesIO(decoded)).convert("RGB")
+            assert images[key].size == (32, 32)  # the model's input size
+        assert images["original_png"].getcolors() == [(32 * 32, (220, 20, 20))]
+        # The overlay is 60% of the original with the attribution added in red.
+        red, green, blue = images["heatmap_png"].split()
+        assert green.getextrema() == (12, 12) and blue.getextrema() == (12, 12)
+        low, high = red.getextrema()
+        assert low >= 132 and high > 132, "no attribution in the heatmap"
 
 
 async def test_predict_sample_rejects_unknown_explain_method(
