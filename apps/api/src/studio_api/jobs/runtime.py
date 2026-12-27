@@ -8,22 +8,27 @@ Handlers are async functions registered by kind:
         if await ctx.is_cancelled():
             raise JobCancelled()
 
-The wrapper owns every status transition; handlers are idempotent
+The wrapper owns every status transition of the job, closes out the job's
+row if the handler leaves without doing so (jobs/abandoned.py), and
+heartbeats while the handler runs; handlers are idempotent
 (NFR-3: at-least-once execution) and communicate only via JobContext.
 
 Runs inside Celery workers (sync world): each execution gets its own
 event loop and a NullPool engine, so nothing is shared across loops.
 """
 
+import asyncio
+import contextlib
 import logging
+import threading
 import traceback
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -32,7 +37,8 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
-from studio_api.events.service import emit, project_channel, publish
+from studio_api.events.service import project_channel, publish
+from studio_api.jobs import abandoned
 from studio_api.models import Job, JobStatus
 from studio_api.settings import get_settings
 
@@ -104,8 +110,10 @@ def _now() -> datetime:
 # acking — but the job's own row is left at status=running from the dead
 # attempt, and would otherwise be skipped as if it were a duplicate of a
 # still-live one. A row that's sat in `running` this long without a heartbeat
-# (every report_progress() call bumps `updated_at`) is presumed dead.
+# is presumed dead. _heartbeating() bumps `updated_at` for as long as the
+# handler runs, so a long epoch or export doesn't look like a dead worker.
 STALE_RUNNING_SECONDS = 30 * 60
+HEARTBEAT_SECONDS = 60
 
 
 def is_stale_running(updated_at: datetime | None, now: datetime) -> bool:
@@ -115,6 +123,49 @@ def is_stale_running(updated_at: datetime | None, now: datetime) -> bool:
     if updated_at is None:
         return False
     return (now - updated_at).total_seconds() > STALE_RUNNING_SECONDS
+
+
+async def _beat(job_id: uuid.UUID) -> None:
+    engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
+    try:
+        async with engine.begin() as connection:
+            # Never changes status. Cancelled too: a handler still winding down
+            # is alive, and the reaper must be able to tell it from a dead one.
+            await connection.execute(
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    Job.status.in_((JobStatus.running, JobStatus.cancelled)),
+                )
+                .values(updated_at=func.now())
+            )
+    finally:
+        await engine.dispose()
+
+
+@contextlib.contextmanager
+def _heartbeating(job_id: uuid.UUID) -> Iterator[None]:
+    """A thread with its own event loop, not a task: ingest and the leakage
+    check do minutes of synchronous work on the handler's loop. It proves the
+    process is alive, not that the handler is getting anywhere."""
+    stop = threading.Event()
+
+    def run() -> None:
+        while not stop.wait(HEARTBEAT_SECONDS):
+            try:
+                asyncio.run(_beat(job_id))
+            except Exception:  # noqa: BLE001 — a missed beat must not fail the job
+                logger.warning(
+                    "job heartbeat failed", extra={"extra_fields": {"job_id": str(job_id)}}
+                )
+
+    thread = threading.Thread(target=run, name=f"heartbeat-{job_id}", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=10)
 
 
 async def execute(job_id: uuid.UUID) -> None:
@@ -139,10 +190,24 @@ async def execute(job_id: uuid.UUID) -> None:
                     "resuming a stale running job (presumed dead worker)",
                     extra={"extra_fields": {"job_id": str(job_id)}},
                 )
-            job.status = JobStatus.running
-            job.started_at = _now()
-            session.add(job)
+            # Conditional: a cancel (which closes out the job's row) or a
+            # second delivery may have got here since the read above. A queued
+            # job is claimed on status alone, because enqueue_job writes
+            # celery_task_id (bumping updated_at) after the message is out. A
+            # stale takeover keeps the status, so only updated_at can tell that
+            # nobody else has taken it or heartbeated since.
+            claim = [Job.id == job_id, Job.status == job.status]
+            if resuming_stale:
+                claim.append(Job.updated_at == job.updated_at)
+            claimed = await session.execute(
+                update(Job)
+                .where(*claim)
+                .values(status=JobStatus.running, started_at=_now())
+                .execution_options(synchronize_session=False)
+            )
             await session.commit()
+            if not getattr(claimed, "rowcount", 0):
+                return
             kind, args, project_id = job.kind, dict(job.args), job.project_id
 
         if project_id is not None:
@@ -154,16 +219,20 @@ async def execute(job_id: uuid.UUID) -> None:
 
         ctx = JobContext(job_id=job_id, args=args, project_id=project_id, _sessions=sessions)
         try:
-            await get_handler(kind)(ctx)
+            with _heartbeating(job_id):
+                await get_handler(kind)(ctx)
         except JobCancelled:
             await _finish(
-                sessions, job_id, JobStatus.cancelled, None, kind=kind, project_id=project_id
+                sessions, job_id, JobStatus.cancelled, None,
+                kind=kind, project_id=project_id, args=args, reason="Cancelled.",
             )
             return
         except Exception as exc:  # noqa: BLE001 — job failures are data, not crashes
             detail = f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=20)}"
             await _finish(
-                sessions, job_id, JobStatus.failed, detail, kind=kind, project_id=project_id
+                sessions, job_id, JobStatus.failed, detail,
+                kind=kind, project_id=project_id, args=args,
+                reason=f"{type(exc).__name__}: {exc}",
             )
             logger.warning(
                 "job failed",
@@ -191,7 +260,11 @@ async def _finish(
     progress: float | None = None,
     kind: str = "",
     project_id: uuid.UUID | None = None,
+    args: dict[str, Any] | None = None,
+    reason: str = "",
 ) -> None:
+    """Record the outcome. For a job that did not succeed its row is closed out
+    in the same transaction, so a crash in between cannot strand the row."""
     values: dict[str, Any] = {"status": status, "error": error, "finished_at": _now()}
     if progress is not None:
         values["progress"] = progress
@@ -200,14 +273,29 @@ async def _finish(
         result = await session.execute(
             update(Job).where(Job.id == job_id, Job.status == JobStatus.running).values(**values)
         )
+        rowcount: int = getattr(result, "rowcount", 0)
+        row_event = None
+        if status != JobStatus.succeeded:
+            # A no-op when the handler already recorded the outcome on its row.
+            cancelled = status == JobStatus.cancelled or (
+                await session.scalar(select(Job.status).where(Job.id == job_id))
+                == JobStatus.cancelled
+            )
+            row_event = await abandoned.settle(
+                session,
+                job_id=job_id,
+                kind=kind,
+                args=args or {},
+                project_id=project_id,
+                cancelled=cancelled,
+                reason=reason,
+            )
         await session.commit()
 
         # Terminal transitions land in the activity feed (progress does not).
-        rowcount: int = getattr(result, "rowcount", 0)
-        if rowcount and project_id is not None:
-            await emit(
-                session,
-                event="job.status_changed",
-                project_id=project_id,
-                payload={"job_id": str(job_id), "kind": kind, "status": status.value},
-            )
+        job_event = (
+            abandoned.job_status_event(job_id, kind, project_id, status.value)
+            if rowcount
+            else None
+        )
+        await abandoned.announce_safely(session, job_event, row_event)
