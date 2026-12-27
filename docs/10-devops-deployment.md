@@ -13,7 +13,7 @@
 
 | Env         | Purpose                | Infra                                                                                                                                                          | Data                          |
 |-------------|------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------|
-| **dev**     | local development      | Docker Compose (`infra/compose.dev.yaml`): Postgres, Redis, MinIO, Mailpit, api (reload), web (dev server), 1 CPU worker; optional GPU worker if host has CUDA | seeded fixtures (`make seed`) |
+| **dev**     | local development      | Docker Compose (`infra/compose.dev.yaml`): Postgres, Redis, MinIO, Mailpit, api (reload), web (dev server), 1 CPU worker; optional GPU worker if host has CUDA | created by hand               |
 | **staging** | pre-release validation | single VM (or small pair) mirroring prod topology; mocked-Claude profile switchable to live                                                                    | anonymized synthetic data     |
 | **prod**    | users                  | see §4                                                                                                                                                         | real                          |
 
@@ -59,7 +59,7 @@ Conventions: trunk-based development, short-lived branches, squash merges, Conve
 | `studio-api`                     | FastAPI + gateway                                                                             | per merge                                    |
 | `studio-worker-cpu`              | Celery + analysis deps                                                                        | per merge                                    |
 | `studio-worker-gpu`              | Celery + CUDA + PyTorch                                                                       | per merge (heavy layers cached)              |
-| `studio-runtime:pt{ver}-cu{ver}` | **sandbox base** — PyTorch, torchvision/audio, timm, transformers, torchmetrics, captum, shap, scikit-learn, pandas, pillow | weekly rebuild + on-demand; pinned by digest |
+| `studio-api:dev`                 | **sandbox base** (default of `STUDIO_SANDBOX_IMAGE`): the API image, CPU-only PyTorch         | built by compose                             |
 | `studio-serving-{cpu,gpu}`       | inference server base                                                                         | weekly                                       |
 
 All images: multi-stage builds, non-root, SBOM generated (syft), scanned (trivy) with severity gate.
@@ -116,7 +116,7 @@ SLOs: control-plane availability 99.5%/mo; API p95 < 300ms; telemetry latency < 
 - **MinIO: versioning done (R1.4, 2026-10-12)** — every bucket (`storage/service.py::ensure_buckets`) now has versioning enabled, so an overwrite or an app-level delete is recoverable, not a nightly sync target. **Not done:** sync to secondary storage and lifecycle rules (expiring old versions) — versioning alone grows storage unboundedly without a lifecycle policy; flagging this as the natural next step rather than silently leaving it out of scope.
 - Redis: RDB snapshots (queue loss tolerable — jobs are idempotent and re-enqueueable from `jobs` table reconciliation). **Not done** — no snapshot config shipped.
 - Config/infra: everything as code in repo; secrets in the secret store with documented restore. **Not done** — no secret-store integration exists yet.
-- Targets: RPO 24h (1h for Postgres via WAL — not met; see above), RTO 4h (untested — the restore rehearsal below has been run only in code review, not against a live database; see its own verification note).
+- Targets: RPO 24h (1h for Postgres via WAL — not met; see above), RTO 4h (not measured — the 2026-12-26 rehearsal below checked correctness, not restore time).
 
 ### Restore rehearsal runbook
 
@@ -127,7 +127,12 @@ SLOs: control-plane availability 99.5%/mo; API p95 < 300ms; telemetry latency < 
 5. Record the rehearsal date and result (pass/fail, time taken) — this is what turns RTO from a target into a measured number.
 6. Tear down the scratch instance.
 
-**Verification note:** steps 1–4 are implemented and unit-tested (`tests/test_backups.py` covers the key-naming/retention logic; `scripts/restore_db.py` was reviewed for correctness against `pg_restore`'s actual flags), but the rehearsal itself has not been run end to end in this environment — there is no live Postgres/MinIO here to run it against (same limitation as every other infra item in docs/11-remaining-roadmap.md that needs a real service to exercise). The first real run of this runbook, by whoever has a live stack, is still outstanding.
+**Client/server version note:** the image's `pg_restore` is 17 (Debian's `postgresql-client`) while the server is 16, so a successful restore reports one error, `unrecognized configuration parameter "transaction_timeout"`, and `pg_restore` exits 1. `scripts/restore_db.py` tolerates exactly that one error and fails on any other.
+
+**Rehearsal record:**
+
+- 2026-12-26: pg client 17.12 against server 16.14. Restored counts matched: 3 users, 3 projects, 4 runs, 5552 metric rows. The dump and restore commands were run directly, not through `run_daily_backup` and `scripts/restore_db.py`.
+- Through `run_daily_backup` + `scripts/restore_db.py`: not yet run.
 
 ## 8. Runbooks (maintained in `infra/runbooks/`)
 
