@@ -21,8 +21,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from studio_api.sandbox_env import child_env
-from studio_api.sandbox_runner import resolve_launch
+from studio_api import sandbox_runner
 
 MAX_OUTPUT_CHARS = 4000
 TIMEOUT_SECONDS = 10
@@ -47,13 +46,11 @@ def _run(code: str, inputs: dict[str, Any]) -> SandboxRunResult:
         workspace = Path(tmp)
         (workspace / "inputs.json").write_text(json.dumps(inputs, default=str), encoding="utf-8")
         (workspace / "snippet.py").write_text(_PREAMBLE + code, encoding="utf-8")
-        launch = resolve_launch(workspace, [sys.executable, "snippet.py"])
         try:
-            proc = subprocess.run(
-                launch.argv,
-                cwd=launch.cwd, capture_output=True, text=True,
-                timeout=TIMEOUT_SECONDS, env=child_env(launch.extra_env),
-            )
+            launch = sandbox_runner.resolve_launch(workspace, [sys.executable, "snippet.py"])
+            proc = sandbox_runner.run(launch, timeout=TIMEOUT_SECONDS)
+        except sandbox_runner.SandboxUnavailable as exc:
+            return SandboxRunResult(ok=False, stdout="", stderr=str(exc), timed_out=False)
         except subprocess.TimeoutExpired as exc:
             return SandboxRunResult(
                 ok=False,

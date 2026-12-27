@@ -43,9 +43,15 @@ class Settings(BaseSettings):
     # needs a container runtime (gVisor-backed in production), so it is not
     # the default; existing deployments are unaffected until explicitly set.
     sandbox_mode: str = "subprocess"  # "subprocess" | "container"
-    sandbox_image: str = "studio-runtime:pytorch2.x-cudaY"
+    # The image infra/compose.dev.yaml builds: it has torch, shap, captum,
+    # onnx, ruff and pytest.
+    sandbox_image: str = "studio-api:dev"
     sandbox_memory_limit: str = "2g"
     sandbox_cpu_limit: str = "2"
+    sandbox_pids_limit: int = 512  # counts threads as well as processes
+    sandbox_tmp_size: str = "512m"  # tmpfs /tmp; counts against the memory limit
+    # Largest model file the worker will take out of a sandbox workspace (both modes).
+    sandbox_max_output_bytes: int = 1024**3
     # "" = plain Docker namespace isolation. "runsc" = gVisor, which
     # infra/ansible/roles/docker already provisions as a named Docker
     # runtime on hosts that ran that role — genuine kernel-level isolation,
@@ -60,6 +66,9 @@ class Settings(BaseSettings):
     # staleness window so a stuck explanation fails as itself, with the
     # model's own stderr, rather than later and anonymously as a reaped job.
     explain_timeout_seconds: int = 900
+    # Wall-clock cap for a deployment build's export subprocess, which imports
+    # the user's model. Below the 30-minute staleness window, as above.
+    export_timeout_seconds: int = 600
 
     # Rate limiting (docs/05-api-spec.md §1)
     rate_limit_enabled: bool = True
