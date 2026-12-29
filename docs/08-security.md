@@ -1,4 +1,15 @@
-# PyTorch Studio AI — Security Specification
+# ID-Torch — Security Specification
+
+> **Design and target controls, written 2026-07-12. Many are not implemented. Do not read this as a description of the running system.** See [STATUS.md](STATUS.md).
+>
+> **Today:**
+> - Access tokens are HS256, 15 minutes; refresh tokens rotate with reuse detection (a token rotated in the last 10 s is still accepted, so a stolen one used in that window is not flagged at once). Logout revokes the family. They travel in the JSON body, not a cookie.
+> - Sign-in: password (argon2id) and GitHub OAuth with PKCE. No Google, no breach-list check.
+> - API keys: `psa_` prefix, SHA-256 at rest, sent as `Authorization: Bearer`, limited to one project. No permission sets. Endpoint keys: `pse_`, sent as `X-Endpoint-Key`.
+> - The default sandbox mode (`subprocess`, also used by the dev compose stack) has no isolation. The production stack uses `broker` mode: the controls of `container` mode, started by a small service that alone holds the Docker socket (`sandbox_broker.py`). Neither has GPU, a disk quota, a training wall-clock limit or a metrics socket; gVisor is optional and untested.
+> - The URL dataset source connects only to public addresses, checked on every redirect (`safe_http.py`).
+> - Deployed models run in the same sandbox as other user code, one process per build, without network. The isolation is that of the sandbox mode: none in `subprocess` mode.
+> - Not present: gitleaks, semgrep, ZAP, key-rotation runbooks, account deletion, encryption at rest, secret scanning of model output.
 
 | Field    | Value                                                                                                                    |
 |----------|--------------------------------------------------------------------------------------------------------------------------|
@@ -28,9 +39,9 @@ The platform's defining risk: **it executes arbitrary user- and AI-generated Pyt
 ## 2. Authentication & Authorization
 
 - **Passwords**: argon2id (memory 64 MB, iterations tuned to ~100ms); breach-list check on registration; rate-limited login with exponential backoff + per-IP and per-account counters.
-- **JWT access tokens**: 15 min TTL, `RS256`, `kid`-based key rotation. **Refresh tokens**: opaque 256-bit, hashed at rest, rotating (reuse detection revokes the family), 30-day TTL, bound to user agent fingerprint.
+- **JWT access tokens**: 15 min TTL; target `RS256` with `kid`-based key rotation (today `HS256`). **Refresh tokens**: opaque 256-bit, hashed at rest, rotating (reuse detection revokes the family, except within `STUDIO_REFRESH_REUSE_GRACE_SECONDS`, default 10, of the rotation while the family still has a live token; logout revokes the family), 30-day TTL, bound to user agent fingerprint.
 - **OAuth** (GitHub/Google) via authlib with PKCE; `state` verified; provider emails must be verified.
-- **API keys**: `psa_` prefix + 256-bit random; stored as SHA-256; scoped (project + permission set); last-used tracking; revocable.
+- **API keys**: `psa_` prefix + 256-bit random; stored as SHA-256; limited to one project (no permission sets); last-used tracking; revocable.
 - **Endpoint keys** (serving plane): separate namespace `pse_`, per-deployment, never grant control-plane access.
 - **RBAC**: enforced in a FastAPI dependency on every project-scoped route (FR-1.3); object ownership re-checked in queries (no trust in path params). Privileged actions (member changes, stage→production, deployment, key mint/revoke, project delete) additionally write `audit_log`.
 - **WS auth**: one-time tickets (60s TTL) minted over REST; channels authorized per subscription against project membership.

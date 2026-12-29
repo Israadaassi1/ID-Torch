@@ -1,4 +1,6 @@
-# PyTorch Studio AI — UI/UX Specification
+# ID-Torch — UI/UX Specification
+
+> **Design document, written 2026-07-12.** It describes the target, not what is built. For what is built today see [ARCHITECTURE.md](../ARCHITECTURE.md) and [STATUS.md](STATUS.md). Parts of this design (for example the node-graph canvas and several top-bar items) are not built.
 
 | Field    | Value                                                                                                                  |
 |----------|------------------------------------------------------------------------------------------------------------------------|

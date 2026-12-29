@@ -1,4 +1,8 @@
-# PyTorch Studio AI — Testing Strategy
+# ID-Torch — Testing Strategy
+
+> **Design document, written 2026-07-12.** It describes the target, not what is built. For what is built today see [ARCHITECTURE.md](../ARCHITECTURE.md) and [STATUS.md](STATUS.md).
+>
+> **Today:** pytest against real Postgres, Redis and MinIO (no testcontainers); Vitest; one Playwright journey (`apps/web/e2e/golden-path.spec.ts`: register, create a project, reload); two k6 scripts in `load/`; CI in `.github/workflows/ci.yaml`. There are no coverage gates, Storybook, nightly pipeline or AI evaluation harness.
 
 | Field    | Value                                                                                                       | 
 |----------|-------------------------------------------------------------------------------------------------------------|
@@ -46,7 +50,7 @@ Coverage gates: Python 85% on `apps/api` services and `packages/ir`; TS 80% on s
 - RBAC matrix tests: parametrized over (role × endpoint class) asserting allow/deny — the FR-1.3 permission table executed literally.
 - WS tests: subscribe → trigger domain event → assert frame shape and ≤2s latency; reconnect/backfill contract (`after_step`/`after_seq`) verified.
 - Idempotency tests: duplicate `Idempotency-Key` mutations return the original result.
-- Quota tests: exceeding storage/GPU/AI-token quotas returns `quota.exceeded` and blocks the action.
+- Quota tests: exceeding storage/GPU/AI-token quotas returns `quota.*_exceeded` and blocks the action.
 
 ## 5. AI Evaluation Harness (the differentiating suite)
 

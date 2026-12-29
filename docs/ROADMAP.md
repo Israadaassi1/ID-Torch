@@ -1,4 +1,6 @@
-# PyTorch Studio AI — Detailed Project Building Roadmap
+# ID-Torch — Detailed Project Building Roadmap
+
+> **The original build plan, written 2026-07-12.** Work packages and exit criteria are plans, not a record of what exists. See [STATUS.md](STATUS.md) and [11-remaining-roadmap.md](11-remaining-roadmap.md).
 
 | Field | Value |
 |---|---|

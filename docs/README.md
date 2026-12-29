@@ -1,8 +1,8 @@
-# PyTorch Studio AI — Documentation Index
+# ID-Torch — Documentation Index
 
-Reference documentation for building **PyTorch Studio AI** — "the intelligent operating system for building, training, deploying, and understanding PyTorch models."
+Reference documentation for building **ID-Torch** — "the intelligent operating system for building, training, deploying, and understanding PyTorch models."
 
-All documents are version 1.0, dated 2026-07-12, and form the baseline for v1.0 development. Requirement IDs in the SRS are the traceability spine: architecture decisions, tests, and roadmap work packages all reference them.
+Documents 00-10 are the version 1.0 design baseline, dated 2026-07-12. They describe the target, not the current code. For the current system read [ARCHITECTURE.md](../ARCHITECTURE.md), [STATUS.md](STATUS.md) and [CHANGELOG.md](../CHANGELOG.md). Requirement IDs in the SRS are the traceability spine: architecture decisions, tests, and roadmap work packages all reference them.
 
 ## Reading Order
 
@@ -20,13 +20,14 @@ All documents are version 1.0, dated 2026-07-12, and form the baseline for v1.0 
 | 9 | [Testing Strategy](09-testing-strategy.md) | Test pyramid, ML determinism tactics, AI eval harness, E2E journeys, release gates | Before writing tests |
 | 10 | [DevOps & Deployment](10-devops-deployment.md) | Environments, CI/CD, images, prod topology, observability, backups, runbooks | Infra work |
 | 11 | [Progress Audit & Remaining Roadmap](11-remaining-roadmap.md) | Requirement-by-requirement status against the code, findings that change the plan, and the remaining work in dependency order | Deciding what to build next |
+| — | [Status](STATUS.md) | Done, known gaps and what is not verified | Before relying on a feature |
 | — | [**ROADMAP**](ROADMAP.md) | **Phase-by-phase build plan (P0–P11): work packages, effort, dependencies, exit criteria, risks** | Planning every sprint |
 
 ## Quick Facts
 
-- **Stack**: Next.js 15 + React 19 + TypeScript · FastAPI (Python 3.12) · Celery/Redis workers · PostgreSQL 16 · MinIO (S3) · Docker sandboxes (gVisor) · Anthropic Claude API (`claude-opus-4-8` agent, Tool Runner loop).
-- **Shape**: modular monolith API + GPU/CPU/build worker fleets + per-endpoint serving plane; realtime via WebSocket + Redis pub/sub.
-- **Signature interaction**: every AI mutation flows through a **plan → approve → execute** state machine, streamed live to the workspace.
+- **Stack**: Next.js 16 + React 19 + TypeScript · FastAPI (Python 3.12+) · Celery/Redis worker · PostgreSQL 16 · MinIO (S3) · subprocess sandbox by default, isolated containers in production · Anthropic Claude API (`claude-opus-4-8`, own tool loop).
+- **Shape**: one API app plus one Celery worker and beat; the API serves deployed models from sandboxes it starts; realtime via WebSocket + Redis pub/sub.
+- **Signature interaction**: the assistant's changes go through **plan → approve → execute** (a project can turn on auto-approve), streamed to the workspace.
 - **Critical path**: P0 Foundations → P1 Core Platform → P2 Datasets → P3 Models/Codegen → P4 Training → P5 Agent — culminating in the "magic demo": *describe a model in English, approve the plan, watch it train live.*
 
 ## Document Maintenance Rules
