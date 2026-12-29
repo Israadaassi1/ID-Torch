@@ -9,35 +9,46 @@ Whatever the code leaves in its workspace is untrusted too: a link there would
 have the worker read, and upload, any file it can see. So once code has run,
 read its files only through `read_output` / `copy_output` (both modes).
 
-"subprocess" (the default) is a plain child process — no network isolation,
-no CPU/RAM/disk caps. "container" mode runs the same command through
-`docker run` in `settings.sandbox_image` with the controls of
-docs/08-security.md §3: no network, non-root user, no capabilities,
-no-new-privileges, CPU/RAM/PID caps, read-only rootfs with a size-capped
-tmpfs /tmp. Killing the `docker` client does not stop its container, so each
-one is named and removed explicitly on timeout, cancellation or error.
+`settings.sandbox_mode` picks one of three:
 
-Exercised against a real Docker daemon (Docker Desktop) by
-tests/test_sandbox_container.py, and by running the training, explanation,
-prediction, export and codegen tests in this mode with `studio-api:dev`. Not
+"subprocess" (the default) is a plain child process: no network isolation,
+no CPU/RAM/disk caps. "container" runs the same command through `docker run`
+in `settings.sandbox_image` with the controls of docs/08-security.md §3: no
+network, non-root user, no capabilities, no-new-privileges, CPU/RAM/PID caps,
+read-only rootfs with a size-capped tmpfs /tmp. It needs the API (prediction
+runs there) and the workers to run directly on the Docker host. Killing the
+`docker` client does not stop its container, so each one is named and removed
+explicitly on timeout, cancellation or error.
+
+"broker" is for an API and workers that are containers themselves: they cannot
+be given the Docker socket (that is root on the host), so `sandbox_broker` holds
+it and runs the same `docker run`. The launch is `sandbox_client.py`, which
+passes its pipes to the broker. Workspaces must be direct children of
+`settings.sandbox_workspace_root`, which has to be the volume the broker mounts
+into sandboxes. Image and limits are the broker's own settings, not this
+process's.
+
+Make every directory that goes to `resolve_launch` with `workspace()`: it is
+locked while in use, so that `clean_workspaces` can tell what a killed process
+left behind.
+
+tests/test_sandbox_container.py runs container mode against a real daemon;
+tests/test_sandbox_broker.py runs broker mode against a fake one. Not
 exercised: gVisor, GPUs (no flags are passed) and a Linux host's bind-mount
 ownership.
-
-Limitation: container mode needs the API (prediction runs there) and the
-workers to run directly on the Docker host. A process that itself runs in a
-container has no `docker` CLI or socket, and its temp directory does not exist
-on the host. Mounting the Docker socket into it would hand it root on the host,
-so that is not supported.
 """
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Iterator
@@ -45,33 +56,26 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
+from studio_api import sandbox_client
+from studio_api.sandbox_broker import IMAGE_UID, docker_run_argv
 from studio_api.sandbox_env import child_env
 from studio_api.settings import get_settings
 
 logger = logging.getLogger("studio.sandbox")
 
-# The non-root user apps/api/Dockerfile creates.
-IMAGE_UID = 10001
-# Everything outside /workspace and /tmp is read-only, so point every cache
-# that torch, matplotlib and numba would put under $HOME at /tmp. USER is set
-# because getpass.getuser() fails for a uid with no passwd entry.
-_CONTAINER_ENV = {
-    "HOME": "/tmp",
-    "USER": "sandbox",
-    "XDG_CACHE_HOME": "/tmp/.cache",
-    "MPLCONFIGDIR": "/tmp/matplotlib",
-    "NUMBA_CACHE_DIR": "/tmp/numba",
-    "TORCH_HOME": "/tmp/torch",
-}
 _REMOVE_ATTEMPTS = 3
 _STOP_GRACE_SECONDS = 10
 # Cap for the workspace files that are parsed in memory (results, metrics).
 MAX_PARSED_BYTES = 32 * 1024 * 1024
 _COPY_CHUNK = 1024 * 1024
+# Covers the moment between creating a workspace and locking it, no more: a
+# crashed worker restarts at once.
+_ABANDONED_AFTER_SECONDS = 5
+_MAX_MESSAGE_CHARS = 2000
 
 
 class SandboxUnavailable(RuntimeError):
-    """Container mode is configured but docker cannot run the sandbox."""
+    """Container or broker mode is configured but cannot run the sandbox."""
 
 
 class UnsafeWorkspaceFile(RuntimeError):
@@ -88,12 +92,16 @@ class Launch:
     cwd: str | None
     extra_env: dict[str, str] = field(default_factory=dict)
     container_name: str | None = None
+    broker_socket: str | None = None  # set in broker mode only
 
     def env(self) -> dict[str, str]:
         """The environment for the process spawned from `argv`. In container
         mode that is the docker client, not the sandboxed code (which gets its
-        variables from `-e` flags)."""
-        return child_env(self.extra_env) if self.container_name is None else _docker_env()
+        variables from `-e` flags); in broker mode it is `sandbox_client`, whose
+        request is in `extra_env`."""
+        if self.container_name is None or self.broker_socket is not None:
+            return child_env(self.extra_env)
+        return _docker_env()
 
 
 def _docker_env() -> dict[str, str]:
@@ -117,71 +125,139 @@ def _container_user(workspace: Path) -> str:
 
 
 def resolve_launch(
-    workspace: Path, argv: list[str], extra_env: dict[str, str] | None = None
+    workspace: Path,
+    argv: list[str],
+    extra_env: dict[str, str] | None = None,
+    *,
+    serving: bool = False,
 ) -> Launch:
     """`argv` is specified as it would run directly on the host, e.g.
     `[sys.executable, "train.py"]` or `[sys.executable, "-m", "some.module"]`
-    with `workspace` as the intended working directory. In "container" mode,
-    the host interpreter path is meaningless inside the image, so it is
+    with `workspace` as the intended working directory. In "container" and
+    "broker" mode, the host interpreter path is meaningless inside the image, so it is
     swapped for the image's own `python` on the way in. Paths in `argv` must
-    be relative to the workspace, and its files already written."""
+    be relative to the workspace, and its files already written.
+
+    `serving` is for a model server: the caller's stdin reaches the code, and the
+    container gets the serving memory limit."""
     settings = get_settings()
-    if settings.sandbox_mode != "container":
+    if settings.sandbox_mode == "subprocess":
         return Launch(argv=list(argv), cwd=str(workspace), extra_env=dict(extra_env or {}))
 
+    name = f"studio-sandbox-{uuid.uuid4().hex}"
+    container_argv = ["python" if part == sys.executable else part for part in argv]
+    if settings.sandbox_mode == "broker":
+        return _broker_launch(
+            workspace, name, container_argv, extra_env or {},
+            settings.sandbox_broker_socket, settings.sandbox_workspace_root, serving,
+        )
     if shutil.which("docker") is None:
         raise SandboxUnavailable(
             "STUDIO_SANDBOX_MODE=container needs the `docker` executable on the worker's "
             "PATH, and there is none. Run the API and workers directly on a Docker host, "
-            "or set STUDIO_SANDBOX_MODE=subprocess."
+            "or use STUDIO_SANDBOX_MODE=broker."
         )
-    name = f"studio-sandbox-{uuid.uuid4().hex}"
-    container_argv = ["python" if part == sys.executable else part for part in argv]
-    runtime_flags = (
-        ["--runtime", settings.sandbox_container_runtime]
-        if settings.sandbox_container_runtime
-        else []
-    )
-    env_flags = [
-        flag
-        for key, value in {**_CONTAINER_ENV, **(extra_env or {})}.items()
-        for flag in ("-e", f"{key}={value}")
-    ]
     return Launch(
-        argv=[
-            "docker", "run", "--rm",
-            "--name", name,
-            # A missing image must fail here, not be fetched from a public registry.
-            "--pull", "never",
-            *runtime_flags,
-            "--network", "none",
-            "--memory", settings.sandbox_memory_limit,
-            # Equal to --memory: otherwise swap doubles the cap.
-            "--memory-swap", settings.sandbox_memory_limit,
-            "--cpus", settings.sandbox_cpu_limit,
-            "--pids-limit", str(settings.sandbox_pids_limit),
-            "--user", _container_user(workspace),
-            "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges",
-            "--read-only",
-            "--tmpfs", f"/tmp:rw,nosuid,nodev,mode=1777,size={settings.sandbox_tmp_size}",
-            "-v", f"{workspace}:/workspace:rw",
-            "-w", "/workspace",
-            *env_flags,
-            settings.sandbox_image,
-            *container_argv,
-        ],
+        argv=docker_run_argv(
+            name=name,
+            image=settings.sandbox_image,
+            memory=(
+                settings.sandbox_serve_memory_limit if serving else settings.sandbox_memory_limit
+            ),
+            cpus=settings.sandbox_cpu_limit,
+            pids=settings.sandbox_pids_limit,
+            tmp_size=settings.sandbox_tmp_size,
+            runtime=settings.sandbox_container_runtime,
+            user=_container_user(workspace),
+            mount=[*(["-i"] if serving else []), "-v", f"{workspace}:/workspace:rw"],
+            env=extra_env or {},
+            argv=container_argv,
+        ),
         cwd=None,
         container_name=name,
     )
 
 
-def remove_container(name: str | None) -> None:
-    """Kill and delete a sandbox container. Call after the docker client is
-    dead, so it cannot start the container afterwards. Retries because the
-    daemon may still be creating it. Never raises: it runs on error paths."""
+def _broker_launch(
+    workspace: Path,
+    name: str,
+    argv: list[str],
+    env: dict[str, str],
+    socket_path: str,
+    root: str,
+    serving: bool,
+) -> Launch:
+    # The broker is told a directory name only, and looks for it in its volume.
+    inside = Path(root or tempfile.gettempdir()).resolve()
+    if workspace.parent.resolve() != inside or not re.fullmatch(
+        r"[A-Za-z0-9_.-]+", workspace.name
+    ):
+        raise SandboxUnavailable(
+            f"broker mode needs the workspace to be a directory directly inside {inside} "
+            f"(STUDIO_SANDBOX_WORKSPACE_ROOT, the shared volume), not {workspace}"
+        )
+    if not os.path.exists(socket_path):
+        raise SandboxUnavailable(
+            f"there is no sandbox broker socket at {socket_path}: is the broker running?"
+        )
+    request = {
+        "socket": socket_path,
+        "op": "run",
+        "name": name,
+        "workspace": workspace.name,
+        "argv": argv,
+        "env": env,
+        "stdin": serving,
+        "serve": serving,
+    }
+    return Launch(
+        argv=[sys.executable, "-I", sandbox_client.__file__],
+        cwd=None,
+        extra_env={sandbox_client.REQUEST_VAR: json.dumps(request)},
+        container_name=name,
+        broker_socket=socket_path,
+    )
+
+
+def launch_failure(launch: Launch, returncode: int, stderr: str) -> str | None:
+    """Why the sandbox never ran the code, or could not finish it, if that is
+    what this exit means. `stderr` may be just its tail. Code that fakes this
+    costs its own owner that run and nothing else."""
+    if launch.container_name is None or returncode not in (125, 126, 127):
+        return None
+    lines = stderr.strip().splitlines()
+    # The broker's line is the last one: the code may have written before it.
+    if (
+        launch.broker_socket
+        and returncode == 125
+        and lines
+        and lines[-1].startswith(sandbox_client.ERROR_PREFIX)
+    ):
+        return lines[-1][:_MAX_MESSAGE_CHARS]
+    # docker itself failing: it says "docker: ..." and then how to get help.
+    for index, line in enumerate(lines):
+        if line.startswith("docker:"):
+            return "\n".join(
+                part for part in lines[index:]
+                if part and not part.startswith(("Run 'docker", "See 'docker"))
+            )[:_MAX_MESSAGE_CHARS]
+    return None
+
+
+def remove_container(launch: Launch) -> None:
+    """Kill and delete the launch's sandbox container, if it has one. Call after
+    the client process has been killed, so it cannot start the container
+    afterwards. Never raises: it runs on error paths."""
+    name = launch.container_name
     if name is None:
         return
+    if launch.broker_socket is not None:
+        try:
+            sandbox_client.remove(launch.broker_socket, name)
+        except Exception as exc:
+            logger.warning("sandbox container %s was not removed: %s", name, exc)
+        return
+    # Retries because the daemon may still be creating it.
     for attempt in range(_REMOVE_ATTEMPTS):
         if attempt:
             time.sleep(0.5)
@@ -203,7 +279,8 @@ def run(
     """`subprocess.run` with captured text output, which also removes the
     container if the wait ends any other way than the command exiting.
     `subprocess.TimeoutExpired` propagates to the caller, and a container that
-    never started (no image, no daemon) raises `SandboxUnavailable`."""
+    never started (no image, no daemon) or a broker that failed raises
+    `SandboxUnavailable`."""
     if launch.container_name is not None:
         encoding = "utf-8"  # the container's, whatever the host locale is
     try:
@@ -212,11 +289,10 @@ def run(
             encoding=encoding, errors="replace" if encoding else None, timeout=timeout,
         )
     except BaseException:
-        remove_container(launch.container_name)
+        remove_container(launch)
         raise
-    # 125 with a "docker:" message is docker itself failing, not the code.
-    if launch.container_name and proc.returncode == 125 and proc.stderr.startswith("docker:"):
-        raise SandboxUnavailable(proc.stderr.strip())
+    if failure := launch_failure(launch, proc.returncode, proc.stderr):
+        raise SandboxUnavailable(failure)
     return proc
 
 
@@ -235,13 +311,51 @@ async def stop(process: asyncio.subprocess.Process, launch: Launch) -> None:
     # No graceful phase: Python as a container's PID 1 ignores SIGTERM.
     with contextlib.suppress(ProcessLookupError):
         process.kill()
-    await process.wait()
-    await asyncio.to_thread(remove_container, launch.container_name)
+    # Remove first: `wait` also waits for the pipes, and nobody may be reading them.
+    await asyncio.to_thread(remove_container, launch)
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(process.wait(), timeout=_STOP_GRACE_SECONDS)
+
+
+@contextlib.contextmanager
+def workspace() -> Iterator[Path]:
+    """A new directory to hand to `resolve_launch`, removed afterwards."""
+    root = get_settings().sandbox_workspace_root or None
+    directory = tempfile.TemporaryDirectory(dir=root)
+    with _in_use(directory.name), directory as path:
+        yield Path(path)
+
+
+def clean_workspaces() -> None:
+    """Remove what killed processes left in the workspace root. A live owner
+    holds a lock on its directory, so any number of processes may share the
+    root. Only for a configured root: everything old and unlocked in it goes."""
+    root = get_settings().sandbox_workspace_root
+    if not root:
+        return
+    try:
+        with os.scandir(root) as entries:
+            paths = [entry.path for entry in entries]
+    except OSError as exc:
+        logger.warning("could not clean the workspace root %s: %s", root, exc)
+        return
+    for path in paths:
+        try:
+            _remove_if_abandoned(path)
+        except Exception as exc:  # e.g. RecursionError on a very deep tree
+            logger.warning("could not remove the abandoned workspace %s: %r", path, exc)
 
 
 if sys.platform == "win32":
     import ctypes
     import msvcrt
+
+    @contextlib.contextmanager
+    def _in_use(path: str) -> Iterator[None]:
+        yield
+
+    def _remove_if_abandoned(path: str) -> None:
+        return  # without locks there is no telling what is in use
 
     def _final_path(fd: int) -> str:
         """Where the open handle really is, after every link and junction."""
@@ -267,6 +381,44 @@ if sys.platform == "win32":
         return fd
 
 else:
+    import fcntl
+
+    @contextlib.contextmanager
+    def _in_use(path: str) -> Iterator[None]:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            yield
+        finally:
+            os.close(fd)
+
+    def _remove_if_abandoned(path: str) -> None:
+        info = os.lstat(path)
+        if time.time() - info.st_mtime < _ABANDONED_AFTER_SECONDS:
+            return
+        directory = stat.S_ISDIR(info.st_mode)
+        if not directory and not stat.S_ISREG(info.st_mode):
+            os.unlink(path)  # a link goes, never what it points at
+            return
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return  # in use
+            if not directory:
+                os.unlink(path)
+                return
+            # Sandboxed code may have left directories nothing can be removed from.
+            os.chmod(path, 0o700)
+            for parent, names, _ in os.walk(path):
+                for child in (os.path.join(parent, name) for name in names):
+                    if not os.path.islink(child):
+                        os.chmod(child, 0o700)
+            shutil.rmtree(path)
+            logger.info("removed the abandoned workspace %s", path)
+        finally:
+            os.close(fd)
 
     def _open_beneath(workspace: Path, parts: tuple[str, ...]) -> int:
         """Open one component at a time, following no link at any of them.

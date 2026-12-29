@@ -127,6 +127,13 @@ async def _study(session: AsyncSession, job: _Abandoned) -> Announce | None:
 
 
 async def _build(session: AsyncSession, job: _Abandoned) -> Announce | None:
+    # Deployment before build, the order rollback and the cutover lock in.
+    await session.execute(
+        select(Deployment.id)
+        .join(DeploymentBuild, DeploymentBuild.deployment_id == Deployment.id)
+        .where(DeploymentBuild.id == job.row_id)
+        .with_for_update(of=Deployment)
+    )
     row = (
         await session.execute(
             update(DeploymentBuild)
@@ -145,30 +152,7 @@ async def _build(session: AsyncSession, job: _Abandoned) -> Announce | None:
     if row is None:
         return None
     deployment_id, created_at = row
-    newer = aliased(DeploymentBuild)
-    superseded = exists().where(
-        newer.deployment_id == deployment_id,
-        newer.created_at > created_at,
-        newer.status.in_((BuildStatus.queued, BuildStatus.building, BuildStatus.testing)),
-    )
-    # As build.py's _fail_build: a failed first build fails the deployment, a
-    # failed redeploy falls back to the build still serving. A stopped
-    # deployment stays stopped.
-    for serving, status in (
-        (Deployment.active_build_id.is_(None), DeployStatus.failed),
-        (Deployment.active_build_id.is_not(None), DeployStatus.healthy),
-    ):
-        await session.execute(
-            update(Deployment)
-            .where(
-                Deployment.id == deployment_id,
-                Deployment.status.in_((DeployStatus.building, DeployStatus.deploying)),
-                serving,
-                ~superseded,
-            )
-            .values(status=status)
-            .execution_options(synchronize_session=False)
-        )
+    await release_deployment(session, deployment_id, created_at)
     project_id = await session.scalar(
         select(Deployment.project_id).where(Deployment.id == deployment_id)
     )
@@ -185,6 +169,41 @@ async def _build(session: AsyncSession, job: _Abandoned) -> Announce | None:
         )
 
     return announce
+
+
+async def release_deployment(
+    session: AsyncSession, deployment_id: uuid.UUID, created_at: datetime
+) -> None:
+    """Take a deployment out of building/deploying after the build made at
+    `created_at` ended without activating, unless a newer one is in flight.
+    A stopped deployment stays stopped. The caller commits."""
+    newer = aliased(DeploymentBuild)
+    superseded = exists().where(
+        newer.deployment_id == deployment_id,
+        newer.created_at > created_at,
+        newer.status.in_((BuildStatus.queued, BuildStatus.building, BuildStatus.testing)),
+    )
+    never_served = Deployment.active_build_id.is_(None)
+    serving = Deployment.active_build_id.is_not(None)
+    both = (DeployStatus.building, DeployStatus.deploying)
+    for has_build, before, after in (
+        (never_served, both, DeployStatus.failed),
+        (serving, (DeployStatus.deploying,), DeployStatus.healthy),
+        # "building" with a build to serve: a stopped endpoint being redeployed
+        # (service.redeploy). It was not serving, so it goes back to stopped.
+        (serving, (DeployStatus.building,), DeployStatus.stopped),
+    ):
+        await session.execute(
+            update(Deployment)
+            .where(
+                Deployment.id == deployment_id,
+                Deployment.status.in_(before),
+                has_build,
+                ~superseded,
+            )
+            .values(status=after)
+            .execution_options(synchronize_session=False)
+        )
 
 
 async def _explanation(session: AsyncSession, job: _Abandoned) -> Announce | None:

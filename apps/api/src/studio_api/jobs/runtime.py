@@ -98,20 +98,22 @@ class JobContext:
     async def is_cancelled(self) -> bool:
         async with self._sessions() as session:
             status = await session.scalar(select(Job.status).where(Job.id == self.job_id))
-        return status == JobStatus.cancelled
+        # failed: the reaper gave up on this handler and closed out its row.
+        return status in (JobStatus.cancelled, JobStatus.failed)
 
 
 def _now() -> datetime:
     return datetime.now(UTC)
 
 
-# R1.3 (NFR-3): celery_app.py already sets task_acks_late + task_reject_on_
-# worker_lost, so the broker redelivers a job whose worker died before
-# acking — but the job's own row is left at status=running from the dead
-# attempt, and would otherwise be skipped as if it were a duplicate of a
-# still-live one. A row that's sat in `running` this long without a heartbeat
-# is presumed dead. _heartbeating() bumps `updated_at` for as long as the
-# handler runs, so a long epoch or export doesn't look like a dead worker.
+# R1.3 (NFR-3): task_acks_late + task_reject_on_worker_lost make the broker
+# redeliver a job whose worker died before acking. An immediate redelivery finds
+# the dead attempt's row still running with a fresh heartbeat, so it is dropped
+# as a duplicate. The reaper (jobs/service.py) fails the job once it has gone
+# this long without a heartbeat, and the user retries. Only a redelivery that
+# arrives after that window, and before the reaper, resumes it. _heartbeating()
+# bumps `updated_at` for as long as the handler runs, so a long epoch or export
+# doesn't look like a dead worker.
 STALE_RUNNING_SECONDS = 30 * 60
 HEARTBEAT_SECONDS = 60
 

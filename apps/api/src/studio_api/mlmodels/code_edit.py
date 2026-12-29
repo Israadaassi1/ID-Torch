@@ -29,7 +29,7 @@ MAX_SELECTION_LINES = 400
 MAX_INSTRUCTION_CHARS = 2_000
 
 SYSTEM_PROMPT = """You are editing one region of a PyTorch model file for a user of \
-PyTorch Studio.
+ID-Torch.
 
 You receive the whole file for context, the exact lines the user selected, and \
 what they asked for. Return the text that should replace the selected lines.

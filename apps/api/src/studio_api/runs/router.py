@@ -1,19 +1,21 @@
 """Run endpoints (FR-7.1–7.5, FR-8.1 partial)."""
 
+import contextlib
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api import quotas
 from studio_api.auth.deps import CurrentUser
 from studio_api.db import get_session
 from studio_api.errors import ApiError
-from studio_api.events.service import emit
+from studio_api.events.service import emit, project_channel, publish
 from studio_api.jobs import service as jobs_service
 from studio_api.models import (
     ActorType,
@@ -345,18 +347,81 @@ async def stop_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> Ru
     run = await _resolve_run(session, run_id, user.id, Role.editor)
     if run.status in (RunStatus.succeeded, RunStatus.failed, RunStatus.stopped):
         raise ApiError("run.not_pausable", f"Run already {run.status.value}.", 409)
-    # Cancelling the job flips its status; the executor observes it between
-    # polls and terminates the trainer (FR-7.3 stop path).
-    if run.job_id is not None:
-        job = await session.get(Job, run.job_id)
-        if job is not None and job.status in (JobStatus.queued, JobStatus.running):
-            await jobs_service.cancel_job(session, job)
-    if run.status == RunStatus.queued:
-        run.status = RunStatus.stopped
-        session.add(run)
-        await session.commit()
+    # Every unfinished state, so stop wins over a pause, resume or claim in
+    # flight: they are conditional too, and the executor's own writes never
+    # follow "stopped".
+    stopped = await session.execute(
+        update(Run)
+        .where(
+            Run.id == run.id,
+            Run.status.in_(
+                (RunStatus.queued, RunStatus.starting, RunStatus.running, RunStatus.paused)
+            ),
+        )
+        .values(status=RunStatus.stopped, finished_at=func.now())
+    )
+    await session.commit()
+    if getattr(stopped, "rowcount", 0):
+        await _publish_status(run, RunStatus.stopped)
+    # A trainer is stopped by cancelling its job: the executor sees that between
+    # polls (FR-7.3 stop path).
+    await _cancel_jobs(session, await _live_jobs(session, run.id))
     await session.refresh(run)
     return await _run_response(session, run)
+
+
+def _back_to_paused(run_id: uuid.UUID, project_id: uuid.UUID) -> jobs_service.Settle:
+    """A resume the broker would not take: the checkpoint is still there, so the
+    run stays resumable. Only while still queued: a stop may have landed."""
+
+    async def settle(session: AsyncSession) -> Callable[[AsyncSession], Awaitable[None]] | None:
+        moved = await session.execute(
+            update(Run)
+            .where(Run.id == run_id, Run.status == RunStatus.queued)
+            .values(status=RunStatus.paused)
+        )
+        if not getattr(moved, "rowcount", 0):
+            return None
+
+        async def announce(_session: AsyncSession) -> None:
+            await publish(
+                project_channel(project_id),
+                "run.status",
+                {"run_id": str(run_id), "status": RunStatus.paused.value},
+            )
+
+        return announce
+
+    return settle
+
+
+async def _publish_status(run: Run, status: RunStatus) -> None:
+    await publish(
+        project_channel(run.project_id),
+        "run.status",
+        {"run_id": str(run.id), "status": status.value},
+    )
+
+
+async def _live_jobs(session: AsyncSession, run_id: uuid.UUID) -> list[uuid.UUID]:
+    """Every live job of the run, not only run.job_id: resume records that after
+    the new job is already out."""
+    jobs = await session.scalars(
+        select(Job.id).where(
+            Job.kind == "training.run",
+            Job.args["run_id"].astext == str(run_id),
+            Job.status.in_((JobStatus.queued, JobStatus.running)),
+        )
+    )
+    return list(jobs.all())
+
+
+async def _cancel_jobs(session: AsyncSession, job_ids: list[uuid.UUID]) -> None:
+    for job_id in job_ids:
+        job = await session.get(Job, job_id, populate_existing=True)
+        if job is not None and job.status in (JobStatus.queued, JobStatus.running):
+            with contextlib.suppress(ApiError):  # it finished in the meantime
+                await jobs_service.cancel_job(session, job)
 
 
 @router.post("/runs/{run_id}/pause")
@@ -366,13 +431,19 @@ async def pause_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> R
         raise ApiError("run.not_pausable", f"Run is {run.status.value}, not running.", 409)
     # Set intent before cancelling: the executor's cancelled-path checks
     # this to tell a pause (checkpoint + suspend) apart from a stop.
-    run.status = RunStatus.paused
-    session.add(run)
+    paused = await session.execute(
+        update(Run)
+        .where(Run.id == run.id, Run.status.in_((RunStatus.starting, RunStatus.running)))
+        .values(status=RunStatus.paused)
+    )
+    # Which jobs, chosen under the UPDATE's row lock: nothing else can pause or
+    # resume until the commit, and a job a later resume adds is not ours.
+    pausing = await _live_jobs(session, run.id)
     await session.commit()
-    if run.job_id is not None:
-        job = await session.get(Job, run.job_id)
-        if job is not None and job.status in (JobStatus.queued, JobStatus.running):
-            await jobs_service.cancel_job(session, job)
+    if not getattr(paused, "rowcount", 0):
+        raise ApiError("run.not_pausable", "Run finished before it could be paused.", 409)
+    await _publish_status(run, RunStatus.paused)
+    await _cancel_jobs(session, pausing)
     await session.refresh(run)
     return await _run_response(session, run)
 
@@ -383,20 +454,30 @@ async def resume_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> 
     if run.status != RunStatus.paused:
         raise ApiError("run.not_resumable", f"Run is {run.status.value}, not paused.", 409)
     await _project_dataset_version(session, run.dataset_version_id, run.project_id)
-    run.status = RunStatus.queued
-    session.add(run)
-    await session.commit()
+    queued = await session.execute(
+        update(Run)
+        .where(Run.id == run.id, Run.status == RunStatus.paused)
+        .values(status=RunStatus.queued)
+    )
+    if not getattr(queued, "rowcount", 0):
+        raise ApiError("run.not_resumable", "Run is no longer paused.", 409)
+    # No commit of its own: enqueue_job's saves status and job together, or the
+    # old job, still winding down, sees a queued run nobody owns and stops it.
     job = await jobs_service.enqueue_job(
         session,
         "training.run",
         {"run_id": str(run.id)},
         project_id=run.project_id,
         created_by=user.id,
+        on_unqueued=_back_to_paused(run.id, run.project_id),
     )
     run.job_id = job.id
     session.add(run)
     await session.commit()
     await session.refresh(run)
+    # A worker may have taken it already, and its "starting" must not be undone.
+    if await session.scalar(select(Run.status).where(Run.id == run.id)) == RunStatus.queued:
+        await _publish_status(run, RunStatus.queued)
     return await _run_response(session, run)
 
 

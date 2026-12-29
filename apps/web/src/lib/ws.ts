@@ -27,6 +27,7 @@ export class StudioSocket {
   private closedByUser = false;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private reconnectAttempts = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   // FR-16.6 "viewing what" presence: the server carries this forward across
   // heartbeats, so it only needs to be sent again when it actually changes.
   private section: string | null = null;
@@ -52,8 +53,28 @@ export class StudioSocket {
   }
 
   private async sendSubscribe(channels: string[]): Promise<void> {
-    await this.ensureConnected();
+    try {
+      await this.ensureConnected();
+    } catch {
+      // No ticket or no socket yet: there is no close event to retry from.
+      this.scheduleReconnect();
+      return;
+    }
     this.send({ op: "subscribe", channels });
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closedByUser || this.handlers.size === 0 || this.reconnectTimer !== null) return;
+    // Exponential backoff with full jitter: a rolling restart drops every
+    // client at once, so a flat delay would storm the gateway in unison.
+    // Jitter spreads the herd; escalation (1s→30s cap) protects during a
+    // sustained outage. Reset to 0 on a successful open (see onopen).
+    const ceiling = Math.min(30_000, 1_000 * 2 ** this.reconnectAttempts);
+    this.reconnectAttempts += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.handlers.size > 0) void this.sendSubscribe([...this.handlers.keys()]);
+    }, Math.random() * ceiling);
   }
 
   private async ensureConnected(): Promise<void> {
@@ -90,17 +111,7 @@ export class StudioSocket {
       socket.onclose = () => {
         this.ws = null;
         this.stopHeartbeat();
-        if (!this.closedByUser && this.handlers.size > 0) {
-          // Exponential backoff with full jitter: a rolling restart drops every
-          // client at once, so a flat delay would storm the gateway in unison.
-          // Jitter spreads the herd; escalation (1s→30s cap) protects during a
-          // sustained outage. Reset to 0 on a successful open (see onopen).
-          const ceiling = Math.min(30_000, 1_000 * 2 ** this.reconnectAttempts);
-          this.reconnectAttempts += 1;
-          setTimeout(() => {
-            void this.sendSubscribe([...this.handlers.keys()]);
-          }, Math.random() * ceiling);
-        }
+        this.scheduleReconnect();
       };
       this.ws = socket;
       this.startHeartbeat();
@@ -143,6 +154,8 @@ export class StudioSocket {
   close(): void {
     this.closedByUser = true;
     this.stopHeartbeat();
+    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     this.ws?.close();
     this.ws = null;
     this.handlers.clear();

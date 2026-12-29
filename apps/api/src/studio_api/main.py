@@ -1,18 +1,21 @@
+import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from typing import cast
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
-from studio_api import __version__, observability
+from studio_api import __version__, observability, sandbox_runner
 from studio_api.agent.router import router as agent_router
 from studio_api.api.health import router as health_router
 from studio_api.auth.router import auth_router, me_router
 from studio_api.collab.router import router as collab_router
 from studio_api.datasets.router import router as datasets_router
 from studio_api.db import dispose_engine
+from studio_api.deploy import inference
 from studio_api.deploy.router import router as deploy_router
 from studio_api.deploy.router import serving as serving_router
 from studio_api.docs.router import router as docs_router
@@ -38,6 +41,9 @@ logger = logging.getLogger("studio.api")
 # not. A page rendered from an API response should never execute anything.
 _JSON_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
 
+# Response headers the web app may read across origins.
+_EXPOSED_HEADERS = ["Retry-After", "x-request-id"]
+
 
 def _apply_security_headers(response: Response, request: Request, settings: Settings) -> None:
     """Baseline hardening headers on every response (NFR-4 / security §10)."""
@@ -62,7 +68,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     configure_logging(settings.debug)
     logger.info("studio-api starting", extra={"extra_fields": {"env": settings.env}})
+    # A killed API leaves its model servers' workspaces behind.
+    await asyncio.to_thread(sandbox_runner.clean_workspaces)
     yield
+    await inference.close_all()
     await dispose_engine()
     logger.info("studio-api stopped")
 
@@ -73,12 +82,22 @@ def create_app() -> FastAPI:
     # of startup failure worth reporting. No-ops when sentry_dsn is unset.
     observability.configure_sentry(settings)
     app = FastAPI(
-        title="PyTorch Studio AI",
+        title="ID-Torch",
         version=__version__,
         lifespan=lifespan,
         docs_url="/docs",
         openapi_url="/api/v1/openapi.json",
     )
+
+    # Each middleware added wraps the ones before it, so from the outside in:
+    # request_context, CORS, rate_limit. A 429 therefore leaves through CORS,
+    # and a preflight is answered before it can be counted.
+    @app.middleware("http")
+    async def rate_limit(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        limited = await rate_limit_request(request)
+        return limited if limited is not None else await call_next(request)
 
     app.add_middleware(
         CORSMiddleware,
@@ -86,6 +105,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=_EXPOSED_HEADERS,
     )
 
     @app.middleware("http")
@@ -94,11 +114,15 @@ def create_app() -> FastAPI:
     ) -> Response:
         request_id = request.headers.get("x-request-id") or new_request_id()
         request_id_var.set(request_id)
+        request.state.request_id = request_id
         observability.annotate_request_id(request_id)
         started = time.perf_counter()
         with observability.track_in_progress(request.method):
-            limited = await rate_limit_request(request)
-            response = limited if limited is not None else await call_next(request)
+            try:
+                response = await call_next(request)
+            except Exception:
+                observability.record_request(request, 500, time.perf_counter() - started)
+                raise
         response.headers["x-request-id"] = request_id
         _apply_security_headers(response, request, settings)
         observability.record_request(
@@ -112,6 +136,28 @@ def create_app() -> FastAPI:
         return observability.render_latest()
 
     register_error_handlers(app)
+
+    # Starlette answers an unhandled exception outside every middleware, so this
+    # response has to get its headers here. The exception still propagates, to
+    # the server log and Sentry.
+    unexpected = cast(
+        Callable[[Request, Exception], Awaitable[Response]], app.exception_handlers[Exception]
+    )
+
+    async def unexpected_error(request: Request, exc: Exception) -> Response:
+        response = await unexpected(request, exc)
+        _apply_security_headers(response, request, settings)
+        if request_id := getattr(request.state, "request_id", None):
+            response.headers["x-request-id"] = request_id
+        origin = request.headers.get("origin")
+        if origin and (origin in settings.cors_origins or "*" in settings.cors_origins):
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Access-Control-Allow-Credentials"] = "true"
+            response.headers["Access-Control-Expose-Headers"] = ", ".join(_EXPOSED_HEADERS)
+            response.headers.add_vary_header("Origin")
+        return response
+
+    app.add_exception_handler(Exception, unexpected_error)
     app.include_router(health_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(me_router, prefix="/api/v1")

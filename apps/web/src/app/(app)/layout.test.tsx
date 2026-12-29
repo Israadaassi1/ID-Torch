@@ -33,6 +33,7 @@ vi.mock("@/lib/auth-store", () => ({
 
 import AppLayout from "./layout";
 import { useAgentInbox } from "@/lib/agent-inbox";
+import { useConnection } from "@/lib/connection";
 
 let phone = true;
 const mediaListeners = new Set<() => void>();
@@ -134,6 +135,27 @@ describe("app shell AI panel below lg", () => {
   });
 });
 
+describe("app shell scrolling", () => {
+  it("is one clipped window-high box, and scrolls only the message list", async () => {
+    phone = false;
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(900);
+    const { container } = renderShell();
+    await screen.findByRole("option");
+
+    const shell = container.firstElementChild!;
+    expect(container.children).toHaveLength(1);
+    expect(shell.className).toContain("h-screen");
+    expect(shell.className).toContain("overflow-clip");
+    // Absolute `sr-only` text must stay inside main's own scroll.
+    expect(document.querySelector("main")!.className).toContain("relative");
+
+    const list = panel().querySelector(".overflow-y-auto")!;
+    expect(list.scrollTop).toBe(900);
+    expect(Element.prototype.scrollIntoView).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
+});
+
 describe("app shell AI panel at lg and wider", () => {
   beforeEach(() => {
     phone = false;
@@ -163,5 +185,15 @@ describe("app shell AI panel at lg and wider", () => {
     });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(isInert()).toEqual([false, false, false]);
+  });
+});
+
+describe("app shell connection trouble", () => {
+  afterEach(() => useConnection.setState({ down: null }));
+
+  it("says the server can't be reached", () => {
+    useConnection.setState({ down: { reason: "Can't reach the server.", retryAt: 0 } });
+    renderShell();
+    expect(screen.getByRole("alert").textContent).toContain("Can't reach the server.");
   });
 });

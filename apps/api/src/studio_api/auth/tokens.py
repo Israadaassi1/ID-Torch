@@ -35,7 +35,8 @@ def verify_access_token(token: str) -> uuid.UUID:
             token,
             settings.jwt_secret,
             algorithms=[settings.jwt_algorithm],
-            options={"require": ["sub", "exp"]},
+            # No iat check: a clock stepped back a second would refuse our own new tokens.
+            options={"require": ["sub", "exp"], "verify_iat": False},
         )
     except jwt.ExpiredSignatureError as exc:
         raise ApiError("auth.token_expired", "Access token has expired.", status=401) from exc
@@ -75,7 +76,8 @@ def verify_oauth_state(provider: str, state: str) -> str:
             state,
             settings.jwt_secret,
             algorithms=[settings.jwt_algorithm],
-            options={"require": ["exp", "typ", "provider", "verifier"]},
+            # No iat check: a clock stepped back a second would refuse our own new tokens.
+            options={"require": ["exp", "typ", "provider", "verifier"], "verify_iat": False},
         )
     except jwt.ExpiredSignatureError as exc:
         raise ApiError("auth.oauth_state_expired", "OAuth sign-in took too long.", 401) from exc

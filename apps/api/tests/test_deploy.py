@@ -21,6 +21,7 @@ from helpers import make_project, make_user
 from studio_api.deploy.bundle import build_bundle_zip
 from studio_api.mlmodels.templates import tabular_mlp, text_classification_transformer
 from test_datasets import create_dataset, upload_and_complete
+from test_serving import no_model_servers, serve_model  # noqa: F401 (a fixture)
 
 
 async def _registered_version(client: httpx.AsyncClient, user: dict[str, Any], pid: str) -> str:
@@ -742,15 +743,17 @@ async def test_wrong_sized_input_is_a_422_and_is_still_logged_as_an_error(
 async def test_a_model_failure_on_well_shaped_input_is_not_reported_as_bad_input(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import torch
+
     from studio_api.deploy import inference
 
-    def broken(_tensor: Any) -> Any:
-        raise RuntimeError("corrupt weights")
+    class Broken(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if x.numel() > 0:
+                raise RuntimeError("corrupt weights")
+            return x
 
-    async def load(_build_id: uuid.UUID, _key: str) -> Any:
-        return broken
-
-    monkeypatch.setattr(inference, "_load_module", load)
+    serve_model(monkeypatch, Broken())
     with pytest.raises(RuntimeError, match="corrupt weights"):
         await inference.predict(uuid.uuid4(), "k", [0.0, 0.0], "float32", [2])
 
@@ -758,23 +761,22 @@ async def test_a_model_failure_on_well_shaped_input_is_not_reported_as_bad_input
 async def test_a_model_failure_on_valid_token_ids_is_not_reported_as_bad_input(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from types import SimpleNamespace
-
     import torch
 
     from studio_api.deploy import inference
 
-    class Broken:
-        def modules(self) -> list[Any]:
-            return [SimpleNamespace(original_name="Embedding", weight=torch.zeros(200, 4))]
+    class Broken(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = torch.nn.Embedding(200, 4)
 
-        def __call__(self, _tensor: Any) -> Any:
-            raise RuntimeError("corrupt weights")
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            y = self.embed(x)
+            if y.numel() > 0:
+                raise RuntimeError("corrupt weights")
+            return y
 
-    async def load(_build_id: uuid.UUID, _key: str) -> Any:
-        return Broken()
-
-    monkeypatch.setattr(inference, "_load_module", load)
+    serve_model(monkeypatch, Broken())
     with pytest.raises(RuntimeError, match="corrupt weights"):
         await inference.predict(uuid.uuid4(), "k", [0.0, 199.0], "long", [2])
 
@@ -825,9 +827,51 @@ def test_self_host_server_rejects_wrong_sized_ragged_and_empty_input(
     assert server.post("/predict", json={"inputs": [0.0, 0.0]}).status_code == 200
     batch = server.post("/predict", json={"inputs": [[0.0, 0.0], [1.0, 1.0]]})
     assert len(batch.json()["output"]) == 2
-    for inputs in ([0.0, 0.0, 0.0, 0.0], [[0.0]], []):
+    for inputs in ([0.0, 0.0, 0.0, 0.0], [[0.0]]):
         _assert_invalid(server, inputs, "do not fit this model")
+    _assert_invalid(server, [], "Inputs are empty")
     _assert_invalid(server, [[0.0, 0.0], [0.0]], "not a rectangular array")
+
+
+# Models that accept an empty tensor: without a check, argmax is what fails.
+_TAKES_EMPTY = [("relu", "float32"), ("embedding", "long")]
+
+
+def _taking_empty(kind: str) -> tuple[Any, Any]:
+    import torch
+
+    if kind == "relu":
+        return torch.nn.ReLU(), torch.zeros(1, 2)
+    return torch.nn.Embedding(5, 2), torch.zeros(1, 2, dtype=torch.long)
+
+
+@pytest.mark.parametrize("empty", [[], [[]]])
+@pytest.mark.parametrize(("kind", "dtype"), _TAKES_EMPTY)
+async def test_hosted_predict_rejects_empty_input(
+    monkeypatch: pytest.MonkeyPatch, kind: str, dtype: str, empty: Any
+) -> None:
+    from studio_api.deploy import inference
+    from studio_api.errors import ApiError
+
+    serve_model(monkeypatch, _taking_empty(kind)[0])
+    with pytest.raises(ApiError) as raised:
+        await inference.predict(uuid.uuid4(), "k", empty, dtype, [2])
+    assert (raised.value.status, raised.value.code) == (422, "validation.failed")
+    assert raised.value.message == (
+        "Inputs are empty. Expected one sample of shape [2], or a batch of them."
+    )
+
+
+@pytest.mark.parametrize(("kind", "dtype"), _TAKES_EMPTY)
+def test_self_host_server_rejects_empty_input_a_model_would_accept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, dtype: str
+) -> None:
+    model, example = _taking_empty(kind)
+    server = _serve_bundle(
+        tmp_path, monkeypatch, model, example, {"input_shape": [2], "dtype": dtype}
+    )
+    for empty in ([], [[]]):
+        _assert_invalid(server, empty, "Inputs are empty. Expected one sample of shape [2]")
 
 
 def test_self_host_server_rejects_ids_outside_the_vocabulary(
@@ -890,8 +934,6 @@ async def _deployed(client: httpx.AsyncClient, label: str) -> tuple[Any, str, st
 async def test_non_finite_values_are_answered_and_logged_not_crashed_on(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from studio_api.deploy import inference
-
     async with client:
         user, _pid, _version, deployment = await _deployed(client, "nonfinite")
         key = (await client.post(
@@ -904,10 +946,13 @@ async def test_non_finite_values_are_answered_and_logged_not_crashed_on(
             assert r.status_code == 422, (body, r.text)
             assert r.json()["error"]["code"] == "validation.failed"
 
-        async def load(_build_id: uuid.UUID, _key: str) -> Any:
-            return lambda tensor: tensor * float("nan")  # a model gone wrong
+        import torch
 
-        monkeypatch.setattr(inference, "_load_module", load)
+        class Gone(torch.nn.Module):  # a model gone wrong
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x * float("nan")
+
+        serve_model(monkeypatch, Gone())
         r = await client.post(url, json={"inputs": [0.0, 0.0]}, headers={"x-endpoint-key": key})
         assert r.status_code == 500, r.text
         assert r.json()["error"]["code"] == "model.non_finite_output"
@@ -931,7 +976,7 @@ async def test_a_cancelled_build_never_activates(
     from studio_api.settings import get_settings
 
     async with client:
-        user, _pid, version, deployment = await _deployed(client, f"cancel{when}".replace("_", ""))
+        user, pid, version, deployment = await _deployed(client, f"cancel{when}".replace("_", ""))
         real = getattr(build_job, when)
 
         async def cancel_then_continue(*args: Any) -> Any:
@@ -940,7 +985,11 @@ async def test_a_cancelled_build_never_activates(
             async with engine.begin() as connection:
                 cancelled = await connection.execute(
                     update(Job)
-                    .where(Job.kind == "build.deployment", Job.status == JobStatus.running)
+                    .where(
+                        Job.project_id == uuid.UUID(pid),  # other tests leave jobs behind
+                        Job.kind == "build.deployment",
+                        Job.status == JobStatus.running,
+                    )
                     .values(status=JobStatus.cancelled)
                 )
             await engine.dispose()

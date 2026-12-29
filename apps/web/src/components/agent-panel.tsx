@@ -70,7 +70,7 @@ export function AgentPanel({
   const [toolActivity, setToolActivity] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [announcement, setAnnouncement] = useState("");
-  const scrollEnd = useRef<HTMLDivElement>(null);
+  const messageList = useRef<HTMLDivElement>(null);
   // The plan this tab is working with (kept so its card can show results
   // after approval); anything else pending comes from the server below.
   const [activePlan, setActivePlan] = useState<{
@@ -178,8 +178,10 @@ export function AgentPanel({
   }, [conversationId, queryClient]);
 
   useEffect(() => {
-    // Also on reopen: a hidden element cannot scroll.
-    if (visible) scrollEnd.current?.scrollIntoView({ behavior: "smooth" });
+    // Also on reopen: a hidden element cannot scroll. Not scrollIntoView, which
+    // scrolls every ancestor too, the window included.
+    const list = messageList.current;
+    if (visible && list) list.scrollTop = list.scrollHeight;
   }, [messages.data, streamingText, toolActivity, visible]);
 
   const send = useMutation({
@@ -272,7 +274,7 @@ export function AgentPanel({
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-4 py-4">
+      <div ref={messageList} className="flex-1 overflow-y-auto scroll-smooth px-4 py-4">
         <div className="flex flex-col gap-4">
           {messages.data?.map((m) => (
             <MessageBubble key={m.id} message={m} />
@@ -308,7 +310,6 @@ export function AgentPanel({
               }}
             />
           )}
-          <div ref={scrollEnd} />
         </div>
       </div>
 

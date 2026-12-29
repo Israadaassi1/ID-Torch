@@ -115,8 +115,9 @@ async def test_failed_login_is_audited(
 
 
 async def test_refresh_reuse_is_audited(
-    client: httpx.AsyncClient, db_session: AsyncSession
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(get_settings(), "refresh_reuse_grace_seconds", 0)
     async with client:
         user = await make_user(client, "reuser")
         tokens = (

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -28,13 +29,20 @@ def _queue_for(kind: str) -> str:
     return queue
 
 
+# Moves a job's row and returns what to announce once that is committed.
+Settle = Callable[[AsyncSession], Awaitable[abandoned.Announce | None]]
+
+
 async def enqueue_job(
     session: AsyncSession,
     kind: str,
     args: dict[str, Any],
     project_id: uuid.UUID | None = None,
     created_by: uuid.UUID | None = None,
+    on_unqueued: Settle | None = None,
 ) -> Job:
+    """If the broker cannot take the job it is failed and so is its row, unless
+    `on_unqueued` puts the row somewhere better (same transaction)."""
     if kind not in registered_kinds():
         raise ApiError("validation.failed", f"Unknown job kind {kind!r}.", 422)
     queue = _queue_for(kind)
@@ -64,6 +72,7 @@ async def enqueue_job(
         if await _fail_queued(
             session, job.id, kind, args, project_id,
             "Could not queue the job: the task broker is unavailable.",
+            on_unqueued,
         ):
             raise ApiError(
                 "jobs.unavailable",
@@ -87,6 +96,7 @@ async def _fail_queued(
     args: dict[str, Any],
     project_id: uuid.UUID | None,
     reason: str,
+    on_unqueued: Settle | None = None,
 ) -> bool:
     """Fail a job no worker has claimed, and close out its row. False if a
     worker (or a cancel) got there first."""
@@ -98,15 +108,18 @@ async def _fail_queued(
     if not getattr(result, "rowcount", 0):
         await session.rollback()
         return False
-    row_event = await abandoned.settle(
-        session,
-        job_id=job_id,
-        kind=kind,
-        args=args,
-        project_id=project_id,
-        cancelled=False,
-        reason=reason,
-    )
+    if on_unqueued is not None:
+        row_event = await on_unqueued(session)
+    else:
+        row_event = await abandoned.settle(
+            session,
+            job_id=job_id,
+            kind=kind,
+            args=args,
+            project_id=project_id,
+            cancelled=False,
+            reason=reason,
+        )
     await session.commit()
     await abandoned.announce_safely(
         session, abandoned.job_status_event(job_id, kind, project_id, "failed"), row_event
@@ -176,12 +189,10 @@ REAP_ERROR = (
 
 
 async def reap_stale_jobs(session: AsyncSession) -> list[uuid.UUID]:
-    """R1.3 (NFR-3): a job whose worker crashes hard enough for the broker to
-    notice gets redelivered and resumed (runtime.is_stale_running), but a
-    worker that just hangs instead of crashing — stuck I/O, a deadlock, a
-    visibility timeout that never fires — is never redelivered, since the
-    broker still believes that worker holds the task. Nothing before this
-    ever revisited a row like that again.
+    """R1.3 (NFR-3): a job whose worker died is redelivered at once, while its
+    heartbeat still looks fresh, so the redelivery is dropped as a duplicate
+    (runtime.execute). A worker that hangs as a whole is never redelivered,
+    since the broker believes it still holds the task. This closes out both.
 
     This does NOT re-dispatch the job: a hung-but-not-actually-dead worker
     could still write to it later, and firing a second execute_job for the

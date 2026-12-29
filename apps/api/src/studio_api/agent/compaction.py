@@ -42,7 +42,7 @@ class ConversationSummary(BaseModel):
 
 
 SYSTEM_PROMPT = """You are compacting an in-progress conversation between a user and an AI \
-engineering assistant inside PyTorch Studio AI, so it fits in a smaller context window.
+engineering assistant inside ID-Torch, so it fits in a smaller context window.
 
 Rules:
 - Preserve every concrete fact: entity names, decisions made, numbers reported, and the \
@@ -59,11 +59,8 @@ def select_cutoff_index(
     """Index of the last message (inclusive) to fold into the summary, given
     the ordered list of each message's role — or None if there's nothing
     worth compacting yet. Always lands the retained window on a "user"-role
-    message (which includes tool-result messages — orchestrator.py handles
-    that nuance when merging in the summary block): this schema's turn loop
-    never writes two consecutive same-role messages, so scanning forward
-    from the naive boundary finds one within a single step, keeping the
-    retained window valid for the API's alternating-roles contract."""
+    message, scanning forward from the naive boundary. That can fall between a
+    tool_use and its result; history.request_history then drops the result."""
     if len(roles) <= keep_recent:
         return None
     kept_start = len(roles) - keep_recent

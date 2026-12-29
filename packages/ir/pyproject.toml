@@ -1,7 +1,7 @@
 [project]
 name = "studio-ir"
 version = "0.1.0"
-description = "PyTorch Studio AI — canonical model IR: schema, shape inference, code round-trip"
+description = "ID-Torch — canonical model IR: schema, shape inference, code round-trip"
 requires-python = ">=3.12"
 dependencies = ["pydantic>=2.8"]
 

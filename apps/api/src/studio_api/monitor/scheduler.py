@@ -15,13 +15,13 @@ import asyncio
 
 from sqlalchemy import select
 
+from studio_api.deploy.service import SERVING_STATUSES
 from studio_api.jobs import service as jobs_service
 from studio_api.jobs.celery_app import celery_app
 from studio_api.models import Deployment, DeployStatus
 
-# building/deploying have no live traffic yet; stopped/failed have none any
-# more. healthy and degraded are the only statuses where drift is meaningful.
-_MONITORED_STATUSES = (DeployStatus.healthy, DeployStatus.degraded)
+# building has no live traffic yet; stopped/failed have none any more.
+_MONITORED_STATUSES = (*SERVING_STATUSES, DeployStatus.degraded)
 
 
 @celery_app.task(name="studio.schedule_drift_checks")  # type: ignore[untyped-decorator]
@@ -40,7 +40,8 @@ async def _schedule_drift_checks() -> None:
             targets = (
                 await session.execute(
                     select(Deployment.id, Deployment.project_id).where(
-                        Deployment.status.in_(_MONITORED_STATUSES)
+                        Deployment.status.in_(_MONITORED_STATUSES),
+                        Deployment.active_build_id.is_not(None),
                     )
                 )
             ).all()

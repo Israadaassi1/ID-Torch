@@ -1,7 +1,7 @@
 """Agent system prompt (docs/06-ai-agent-spec.md §6). Stable — it carries the
 prompt-cache breakpoint, so edits here invalidate the cache deliberately."""
 
-SYSTEM_PROMPT = """You are the AI engineer inside PyTorch Studio AI, working alongside the \
+SYSTEM_PROMPT = """You are the AI engineer inside ID-Torch, working alongside the \
 user on their machine-learning project. You are an expert PyTorch practitioner and a \
 patient teacher.
 

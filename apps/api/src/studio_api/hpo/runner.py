@@ -42,6 +42,7 @@ from studio_api.models import (
     StudyStatus,
     TrialState,
 )
+from studio_api.sandbox_runner import SandboxUnavailable
 from studio_api.storage import service as storage
 from studio_api.training.executor import fetch_training_data, trainer_inputs
 
@@ -71,6 +72,8 @@ MAX_BOUND = 1e12
 GRID_POINTS = 3
 # Optuna materialises the whole grid in memory before the first trial.
 MAX_GRID_SIZE = 10_000
+# The Tune page (apps/web .../tune/page.tsx) tells a cancelled sweep by this start of summary_md.
+CANCELLED_PREFIX = "Sweep cancelled"
 
 
 class HpoRecommendation(BaseModel):
@@ -78,7 +81,7 @@ class HpoRecommendation(BaseModel):
     recommended_config: dict[str, Any] = Field(description="The best hyperparameters")
 
 
-SYSTEM_PROMPT = """You are an ML optimization analyst inside PyTorch Studio AI. Summarize \
+SYSTEM_PROMPT = """You are an ML optimization analyst inside ID-Torch. Summarize \
 a completed hyperparameter sweep and recommend a config, grounded strictly in the trial \
 results provided. Do not invent trials or values."""
 
@@ -236,6 +239,35 @@ async def check_study_model(
     await quotas.check_training_quota(session, project_id)
 
 
+async def launch_study(session: AsyncSession, study: HpoStudy, actor_id: uuid.UUID) -> None:
+    """Saves a checked study, queues its job and announces it. The one way in,
+    for the create endpoint and the agent tool."""
+    from studio_api.jobs import service as jobs_service
+
+    session.add(study)
+    await session.commit()
+    await session.refresh(study)
+    job = await jobs_service.enqueue_job(
+        session,
+        "training.hpo_study",
+        {"study_id": str(study.id)},
+        project_id=study.project_id,
+        created_by=actor_id,
+    )
+    study.job_id = job.id
+    session.add(study)
+    await session.commit()
+    await session.refresh(study)
+    # After job_id is saved: the page refetches on this and offers Cancel.
+    await emit(
+        None,
+        event="hpo.created",
+        project_id=study.project_id,
+        payload={"study_id": str(study.id)},
+        record_activity=False,
+    )
+
+
 async def visible_status(
     session: AsyncSession, study: HpoStudy
 ) -> tuple[StudyStatus, str | None]:
@@ -245,7 +277,7 @@ async def visible_status(
     if study.status == StudyStatus.queued and study.job_id is not None:
         job = await session.get(Job, study.job_id)
         if job is not None and job.status == JobStatus.cancelled:
-            return StudyStatus.failed, "Sweep cancelled before it started."
+            return StudyStatus.failed, f"{CANCELLED_PREFIX} before it started."
     return study.status, study.summary_md
 
 
@@ -256,20 +288,34 @@ async def run_study(ctx: JobContext) -> None:
     study_id = uuid.UUID(str(ctx.args["study_id"]))
     engine, sessions = _sessions()
     try:
-        await _run(ctx, sessions, study_id)
+        failure = await _run(ctx, sessions, study_id)
     except JobCancelled:
         raise  # the job runtime owns the cancelled status
     except Exception as exc:  # noqa: BLE001 — record failure on the study
+        failure = _db_text(f"{type(exc).__name__}: {exc}")
         async with sessions() as session:
             study = await session.get(HpoStudy, study_id)
             if study is not None:
                 study.status = StudyStatus.failed
-                study.summary_md = f"Study failed: {type(exc).__name__}: {exc}"
+                study.summary_md = f"Study failed: {failure}"
                 session.add(study)
                 await session.commit()
                 await _announce_end(study)
     finally:
         await engine.dispose()
+    if failure is not None:
+        # The study is already recorded and announced; this fails the job too.
+        # "from None": the original message may hold bytes the job row refuses.
+        raise StudyFailed(failure) from None
+
+
+class StudyFailed(Exception):
+    """The sweep ended without a result; the job fails with the reason."""
+
+
+def _db_text(text: str) -> str:
+    """Trainer output and library errors can carry NUL, which Postgres refuses."""
+    return text.replace("\x00", "")
 
 
 async def _announce_end(study: HpoStudy) -> None:
@@ -284,11 +330,12 @@ async def _announce_end(study: HpoStudy) -> None:
 
 async def _run(
     ctx: JobContext, sessions: async_sessionmaker[AsyncSession], study_id: uuid.UUID
-) -> None:
+) -> str | None:
+    """Returns why the study failed, or None if it did not."""
     async with sessions() as session:
         study = await session.get(HpoStudy, study_id)
         if study is None or study.status in (StudyStatus.completed, StudyStatus.failed):
-            return
+            return None
         if await ctx.is_cancelled():
             raise JobCancelled()
         direction = study.objective.get("direction", "maximize")
@@ -417,7 +464,7 @@ async def _run(
 
     summary_md: str | None = None
     if cancelled:
-        summary_md = f"Sweep cancelled after {len(trials_out)} of {total} trials." + (
+        summary_md = f"{CANCELLED_PREFIX} after {len(trials_out)} of {total} trials." + (
             " The best result is from those trials only." if best else ""
         )
     elif best is None:
@@ -442,6 +489,7 @@ async def _run(
         # A cancelled sweep with results counts as completed so that its best
         # trial can still be promoted; summary_md says it was cut short.
         study.status = StudyStatus.completed if best else StudyStatus.failed
+        summary_md = _db_text(summary_md or "") or None
         study.summary_md = summary_md
         session.add(study)
         await session.commit()
@@ -449,6 +497,7 @@ async def _run(
 
     if cancelled:
         raise JobCancelled()
+    return None if best else summary_md
 
 
 async def _load_csv(dataset_version: DatasetVersion) -> str:
@@ -487,6 +536,8 @@ def _optimize(
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
     train = evaluate or _stand_in(csv_text, label_column, direction)
+    # Why no trial can run at all, once that is known.
+    unavailable: list[str] = []
 
     def objective(trial: "optuna.Trial") -> float:
         try:
@@ -504,11 +555,17 @@ def _optimize(
         except TrialFailed as exc:
             trial.set_user_attr("error", str(exc))
             raise
+        except SandboxUnavailable as exc:
+            unavailable.append(str(exc))
+            raise
         except Exception as exc:
             trial.set_user_attr("error", f"{type(exc).__name__}: {exc}")
             raise
 
     def finished(study: "optuna.Study", trial: "optuna.trial.FrozenTrial") -> None:
+        if unavailable:
+            study.stop()  # the platform failed, not these parameters
+            return
         if trial.user_attrs.get("cancelled"):
             study.stop()  # interrupted, not a result: leave it unrecorded
             return
@@ -526,7 +583,7 @@ def _optimize(
             "params": trial.params,
             "value": value,
             "state": state,
-            "error": trial.user_attrs.get("error"),
+            "error": _db_text(trial.user_attrs.get("error") or "") or None,
         }
         trials_out.append(record)
         if on_trial is not None and on_trial(record):
@@ -537,6 +594,8 @@ def _optimize(
     study = optuna.create_study(direction=direction, sampler=sampler, pruner=pruner)
     # catch: one crashing trial is recorded as failed, the sweep carries on.
     study.optimize(objective, n_trials=max_trials, catch=(Exception,), callbacks=[finished])
+    if unavailable:
+        raise SandboxUnavailable(unavailable[0])
 
     if not any(t["state"] == "complete" for t in trials_out):
         return None  # study.best_trial raises in this case

@@ -1,12 +1,12 @@
 name: Deploy
 
-# Rolling deploy of the app tier to a host running the prod compose stack
+# Deploy to the single host running the prod compose stack (brief downtime)
 # (docs/10-devops-deployment.md §5). Images come from images.yaml → GHCR.
 #
 # Requires these repository/environment secrets:
-#   DEPLOY_HOST         ssh host (or comma-separated hosts)
+#   DEPLOY_HOST         ssh host (one; the stack is single-host)
 #   DEPLOY_USER         ssh user with docker access
-#   DEPLOY_SSH_KEY      private key authorized on the host(s)
+#   DEPLOY_SSH_KEY      private key authorized on the host
 #   DEPLOY_PATH         dir on the host holding compose.prod.yaml + .env
 # Prod approval is enforced via a protected GitHub Environment named "prod".
 
@@ -19,7 +19,7 @@ on:
         options: [staging, prod]
         default: staging
       image_tag:
-        description: Image tag to deploy (e.g. sha-abc1234 or v1.2.3)
+        description: Image tag to deploy (e.g. sha-abc1234, or 1.2.3 for git tag v1.2.3)
         type: string
         required: true
       rollback:
@@ -59,21 +59,43 @@ jobs:
           set -euo pipefail
           cd "$DEPLOY_PATH"
 
+          # Sandboxed code needs the broker, in the compose file and in the image.
+          # Checked before anything changes on the host (a pull only fills the cache).
+          refuse() {
+            echo "\$1: nothing was changed." >&2
+            echo "For a new release, run Ansible with image_tag=$TAG first. A rollback to a release without the sandbox broker needs that release's own compose.prod.yaml, deployed with this workflow as of that release." >&2
+            exit 1
+          }
+          docker compose -f compose.prod.yaml config --services | grep -x sandbox-broker >/dev/null \\
+            || refuse "compose.prod.yaml on this host has no sandbox-broker service"
+          STUDIO_IMAGE_TAG=$TAG docker compose -f compose.prod.yaml pull sandbox-broker
+          image=\$(STUDIO_IMAGE_TAG=$TAG docker compose -f compose.prod.yaml config --images sandbox-broker)
+          docker run --rm --network none --entrypoint python "\$image" \\
+            -c "import studio_api.sandbox_broker" </dev/null \\
+            || refuse "the image \$image has no sandbox broker"
+
           # Pin the tag the compose stack resolves (image: ...:\${STUDIO_IMAGE_TAG}).
           grep -q '^STUDIO_IMAGE_TAG=' .env \
             && sed -i "s/^STUDIO_IMAGE_TAG=.*/STUDIO_IMAGE_TAG=$TAG/" .env \
             || echo "STUDIO_IMAGE_TAG=$TAG" >> .env
 
-          docker compose -f compose.prod.yaml pull api web worker
+          docker compose -f compose.prod.yaml pull api web worker beat sandbox-broker
 
           if [ "$ROLLBACK" != "true" ]; then
             # Forward-only migrations run as a pre-deploy job (two-phase rule).
-            docker compose -f compose.prod.yaml run --rm api alembic upgrade head
+            docker compose -f compose.prod.yaml run --rm -T migrate </dev/null
           fi
 
-          # Rolling restart: api runs x2 behind nginx for zero-downtime; workers
-          # get a warm shutdown (finish current job, requeue the rest).
-          docker compose -f compose.prod.yaml up -d --no-deps --remove-orphans api web worker
+          # Recreates the containers. The worker gets a warm shutdown: it takes no
+          # new job, and has its stop_grace_period (2 minutes) to finish the
+          # running ones. A job still running then is killed and not resumed: it
+          # shows as running until the reaper marks it failed (30 minutes without
+          # a heartbeat). Queued jobs stay queued.
+          # The worker stops before its broker is replaced: the other way round,
+          # even the jobs that could have finished fail.
+          docker compose -f compose.prod.yaml stop worker
+          docker compose -f compose.prod.yaml up -d --no-deps --wait sandbox-broker || { echo "sandbox-broker did not become healthy; worker is left stopped" >&2; exit 1; }
+          docker compose -f compose.prod.yaml up -d --no-deps --remove-orphans api web worker beat
 
           # Readiness gate — fail the deploy (→ rollback) unless the API comes
           # back *ready*: process up AND Postgres/Redis/storage reachable.
@@ -82,6 +104,10 @@ jobs:
           # reach its dependencies).
           for i in \$(seq 1 30); do
             if curl -fsS http://localhost:8000/api/v1/health/ready >/dev/null; then
+              up=\$(docker compose -f compose.prod.yaml ps --status running --services)
+              for s in worker beat sandbox-broker; do
+                echo "\$up" | grep -qx "\$s" || { echo "\$s is not running" >&2; exit 1; }
+              done
               echo "ready"; exit 0
             fi
             sleep 2

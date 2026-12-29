@@ -63,3 +63,7 @@ CMD ["pytest", "-q"]
 
 # Keep last: a build without --target must produce the runtime image.
 FROM runtime-base AS runtime
+# The client only, for the sandbox broker (compose.prod.yaml); no daemon.
+COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
+# A new named volume mounted here takes this owner and mode: sandbox workspaces.
+RUN mkdir -m 700 /app/sandbox-workspaces

@@ -1,3 +1,3 @@
-"""PyTorch Studio AI — core API."""
+"""ID-Torch — core API."""
 
 __version__ = "0.1.0"

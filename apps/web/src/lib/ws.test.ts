@@ -7,6 +7,7 @@ vi.mock("@/lib/api/client", () => ({
 }));
 vi.mock("@/lib/auth-store", () => ({ API_URL: "http://localhost:8000" }));
 
+import { api } from "@/lib/api/client";
 import { StudioSocket } from "@/lib/ws";
 
 /** Minimal WebSocket double: records sent frames, opens on next microtask. */
@@ -171,5 +172,31 @@ describe("StudioSocket", () => {
   it("setSection before any connection exists does not throw", () => {
     const socket = new StudioSocket();
     expect(() => socket.setSection("Data")).not.toThrow();
+  });
+
+  it.each(["ticket", "open"])("keeps trying after a failed %s", async (step) => {
+    vi.useFakeTimers();
+    let down = true;
+    vi.mocked(api.GET).mockImplementation((async () =>
+      step === "ticket" && down ? { error: {} } : { data: { ticket: "t" } }) as never);
+    class Flaky extends FakeWebSocket {
+      constructor(url: string) {
+        super(url);
+        if (step === "open" && down) {
+          queueMicrotask(() => this.onerror?.());
+          this.onopen = null;
+          Object.defineProperty(this, "onopen", { get: () => null, set: () => {} });
+        }
+      }
+    }
+    vi.stubGlobal("WebSocket", Flaky as unknown as typeof WebSocket);
+    const socket = new StudioSocket();
+    socket.subscribe("project:a", () => {});
+    await vi.advanceTimersByTimeAsync(5_000);
+    down = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    const last = FakeWebSocket.instances.at(-1)!;
+    expect(last.frames).toContainEqual({ op: "subscribe", channels: ["project:a"] });
+    socket.close();
   });
 });

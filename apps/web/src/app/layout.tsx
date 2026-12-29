@@ -10,7 +10,7 @@ const jetbrains = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "PyTorch Studio AI",
+  title: "ID-Torch",
   description:
     "The intelligent operating system for building, training, deploying, and understanding PyTorch models.",
 };

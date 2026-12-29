@@ -22,11 +22,11 @@ from conftest import API_DIR, TEST_DB_URL
 from studio_api.agent.tools import get_tool
 from studio_api.db import dispose_engine, get_engine
 from studio_api.hpo import model_trial, runner
-from studio_api.models import HpoStudy, ModelVersion, Project, Run
+from studio_api.models import HpoStudy, JobStatus, ModelVersion, Project, Run
 from studio_api.settings import get_settings
 from test_datasets import create_dataset, image_zip, upload_and_complete
 from test_hpo import _job, _post_study, _setup, _trials
-from test_training import _png
+from test_training import _png, docker_cannot_start
 
 
 async def _model(
@@ -180,6 +180,9 @@ async def test_model_that_cannot_train_on_the_data_fails_the_study_with_the_reas
         trials = await _trials(client, user, study["id"])
         assert [t["state"] for t in trials] == ["failed", "failed"]
         assert all("shapes cannot be multiplied" in t["reason"] for t in trials)
+        job = await _job(study["id"])
+        assert job.status == JobStatus.failed
+        assert "shapes cannot be multiplied" in (job.error or "")
 
 
 async def test_image_model(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -411,6 +414,27 @@ emit(1, 0.3)
         assert [t["value"] for t in trials] == [None, None, None, 0.3, None]
 
 
+async def test_a_sandbox_that_cannot_start_ends_the_sweep_at_once(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    async with client:
+        user, pid, dsv, body = await _scripted_study(client, "no-sandbox", max_trials=5)
+        workspaces = docker_cannot_start(monkeypatch, tmp_path)
+        study = (await _post_study(client, user, pid, dsv, **body)).json()
+
+        assert study["status"] == "failed", study
+        assert "docker: Error response from daemon: no such path." in study["summary_md"]
+        assert await _trials(client, user, study["id"]) == []
+        assert (await _job(study["id"])).status == JobStatus.failed
+        assert [w.parent for w in workspaces] == [tmp_path]
+
+
+def test_failure_reason_is_the_error_not_the_docker_hint() -> None:
+    stderr = b"docker: no such image.\n\nRun 'docker run --help' for more information\n"
+    assert model_trial._reason(bytearray(stderr), 125) == "docker: no such image."
+    assert model_trial._reason(bytearray(), 3) == "trainer exited with 3"
+
+
 # --- Container mode ----------------------------------------------------------
 
 IMAGE = os.environ.get("STUDIO_TEST_SANDBOX_IMAGE", "")
@@ -424,7 +448,7 @@ def _containers(name: str) -> str:
 
 
 @pytest.mark.skipif(not IMAGE, reason="STUDIO_TEST_SANDBOX_IMAGE is not set")
-async def test_container_mode_trains_the_model_and_cancel_removes_the_container(
+async def test_container_mode_trains_prunes_and_cancels_leaving_no_container(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(get_settings(), "sandbox_mode", "container")
@@ -433,8 +457,36 @@ async def test_container_mode_trains_the_model_and_cancel_removes_the_container(
         user, pid, dsv, body = await _scripted_study(
             client, "in-a-box", max_trials=1, search_space=_space(epochs=[2])
         )
+        started = time.monotonic()
         study = (await _post_study(client, user, pid, dsv, **body)).json()
         assert study["status"] == "completed", study
+        print(f"one real trial in a container: {time.monotonic() - started:.1f}s")
+
+        # Prune: the trials read their number from config.json, since a counter
+        # file on the host is out of a container's reach.
+        written: list[None] = []
+        write = model_trial.write_workspace
+
+        def numbered(workspace: Path, files: Any, script: str, config: dict[str, Any]) -> None:
+            write(workspace, files, script, {**config, "trial_index": len(written)})
+            written.append(None)
+
+        monkeypatch.setattr(model_trial, "write_workspace", numbered)
+        pruned = Scripted(monkeypatch, tmp_path, '''
+if json.load(open("config.json"))["trial_index"] < 5:
+    emit(1, 0.1)
+    emit(2, 0.1)
+else:
+    emit(1, 10.0)
+    time.sleep(120)
+''')
+        r = await _post_study(client, user, pid, dsv, **{**body, "max_trials": 6,
+                                                         "pruner": "median"})
+        trials = await _trials(client, user, r.json()["id"])
+        assert [t["state"] for t in trials] == ["complete"] * 5 + ["pruned"], trials
+        names = [c[c.index("--name") + 1] for c in pruned.commands if "--name" in c]
+        assert len(names) == 6
+        assert not any(_containers(n) for n in names)
 
         fake = Scripted(monkeypatch, tmp_path, "emit(1, 0.5)\ntime.sleep(120)\n")
         posting = asyncio.create_task(_post_study(client, user, pid, dsv, **body))
@@ -448,7 +500,8 @@ async def test_container_mode_trains_the_model_and_cancel_removes_the_container(
             await asyncio.sleep(0.1)
         assert name and _containers(name)
         r = await client.get(f"/api/v1/projects/{pid}/hpo-studies", headers=user["headers"])
-        job_id = (await _job(r.json()[0]["id"])).id
+        running = next(x for x in r.json() if x["status"] == "running")
+        job_id = (await _job(running["id"])).id
         r = await client.post(f"/api/v1/jobs/{job_id}/cancel", headers=user["headers"])
         assert r.status_code == 200, r.text
         study = (await asyncio.wait_for(posting, timeout=60)).json()

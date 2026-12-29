@@ -7,6 +7,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 
 import { AgentPanel } from "@/components/agent-panel";
 import { CommandPalette } from "@/components/command-palette";
+import { ConnectionBanner } from "@/components/connection-banner";
 import { PresenceDots } from "@/components/presence";
 import { Tour } from "@/components/tour";
 import { api } from "@/lib/api/client";
@@ -213,7 +214,9 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   if (!hydrated || !refreshToken) return null;
 
   return (
-    <>
+    // Exactly the window's height and clipped, so the document never scrolls: the
+    // in-flow skip link would otherwise add to it, and so would `sr-only` text.
+    <div className="relative flex h-screen flex-col overflow-clip max-md:h-dvh">
       {/* Deliberately not the shared `sr-only` utility: `<body>` is a flex
           container (see app/layout.tsx), and Chromium orders sequential focus
           navigation within a flex container by layout position — an
@@ -231,7 +234,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
       >
         Skip to main content
       </a>
-      <div className="flex h-screen flex-col max-md:h-dvh">
+      <div className="flex min-h-0 flex-1 flex-col">
         <header
           inert={sheetActive}
           className="flex h-14 shrink-0 items-center justify-between border-b border-white/8 bg-surface/60 px-4 backdrop-blur max-md:gap-2 max-md:px-3"
@@ -239,7 +242,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           <Link href="/" className="flex items-center gap-2 max-md:shrink-0">
             <span className="text-primary">◆</span>
             <span className="text-sm font-semibold tracking-wide text-fg max-md:sr-only">
-              PyTorch Studio AI
+              ID-Torch
             </span>
           </Link>
           <div className="flex items-center gap-3 max-md:min-w-0 max-md:gap-1 max-md:whitespace-nowrap">
@@ -368,7 +371,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
             ref={mainRef}
             tabIndex={-1}
             inert={sheetActive}
-            className="flex-1 overflow-y-auto overflow-x-hidden p-6 focus:outline-none max-md:p-4"
+            className="relative flex-1 overflow-y-auto overflow-x-hidden p-6 focus:outline-none max-md:p-4"
           >
             {children}
           </main>
@@ -379,7 +382,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
               role={sheetActive ? "dialog" : undefined}
               aria-modal={sheetActive || undefined}
               aria-label={sheetActive ? "AI panel" : undefined}
-              className={`flex-col overflow-hidden border-white/8 max-lg:fixed max-lg:inset-0 max-lg:z-40 max-lg:bg-surface lg:w-100 lg:shrink-0 lg:border-l lg:bg-surface/40 ${
+              className={`flex-col overflow-clip border-white/8 max-lg:fixed max-lg:inset-0 max-lg:z-40 max-lg:bg-surface lg:relative lg:w-100 lg:shrink-0 lg:border-l lg:bg-surface/40 ${
                 sheetOpen ? "max-lg:flex" : "max-lg:hidden"
               } ${agentOpen ? "lg:flex" : "lg:hidden"}`}
             >
@@ -420,7 +423,8 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           />
         )}
         {showTour && !palette && <Tour onDone={finishTour} />}
+        <ConnectionBanner />
       </div>
-    </>
+    </div>
   );
 }

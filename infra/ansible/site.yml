@@ -1,24 +1,32 @@
-# Host provisioning for PyTorch Studio AI (docs/10-devops-deployment.md §4).
+# Host provisioning for ID-Torch (docs/10-devops-deployment.md §4).
 #   ansible-playbook -i inventory.ini site.yml
 ---
-- name: Base provisioning (all hosts)
+- name: Check the inventory (only a single host is supported)
+  hosts: all
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Require exactly one app host and no separate workers
+      ansible.builtin.assert:
+        that:
+          - groups['app'] | default([]) | length == 1
+          - groups['worker_cpu'] | default([]) | length == 0
+          - groups['worker_gpu'] | default([]) | length == 0
+        fail_msg: >-
+          compose.prod.yaml runs postgres, redis and minio next to the app, so
+          only one host in [app] is supported (it runs the worker and beat too).
+
+- name: Base provisioning
   hosts: all
   become: true
   roles:
     - common # base packages, node_exporter, promtail log shipping
     - docker # Docker Engine + compose plugin + gVisor runtime
 
-- name: App tier (web, api, gateway)
+- name: The host (web, api, worker, beat, data services)
   hosts: app
   become: true
   roles:
     - role: app
       app_profile: app
-    - nginx # TLS edge in front of web/api + the ws gateway
-
-- name: CPU worker tier
-  hosts: worker_cpu
-  become: true
-  roles:
-    - role: app
-      app_profile: worker-cpu
+    - nginx # TLS edge in front of web/api/ws and object storage

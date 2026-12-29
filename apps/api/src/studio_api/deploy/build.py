@@ -18,6 +18,7 @@ from studio_api import sandbox_runner
 from studio_api.deploy import bundle
 from studio_api.deploy.build_script import EXPORT_SCRIPT
 from studio_api.events.service import emit
+from studio_api.jobs import abandoned
 from studio_api.jobs.runtime import JobCancelled, JobContext, job_handler
 from studio_api.mlmodels.service import load_snapshot
 from studio_api.models import (
@@ -39,6 +40,10 @@ def _sessions() -> tuple[Any, async_sessionmaker[AsyncSession]]:
     from studio_api.datasets.ingest import _sessions as make
 
     return make()
+
+
+# A build in one of these is over; running its job again must change nothing.
+_FINISHED = (BuildStatus.ready, BuildStatus.failed)
 
 
 @job_handler("build.deployment")
@@ -66,7 +71,7 @@ async def _build(
 ) -> None:
     async with sessions() as session:
         build = await session.get(DeploymentBuild, build_id)
-        if build is None:
+        if build is None or build.status in _FINISHED:  # superseded, or a re-run
             return
         deployment = await session.get(Deployment, build.deployment_id)
         registry_version = await session.get(
@@ -97,11 +102,8 @@ async def _build(
 
     # `trusted` is never visible to the sandbox: what export.py wrote is copied
     # there before it is read, and nothing is written back into the workspace.
-    with (
-        tempfile.TemporaryDirectory() as ws_str,
-        tempfile.TemporaryDirectory() as trusted_str,
-    ):
-        workspace, trusted = Path(ws_str), Path(trusted_str)
+    with sandbox_runner.workspace() as workspace, tempfile.TemporaryDirectory() as trusted_str:
+        trusted = Path(trusted_str)
         (workspace / "outputs").mkdir()
         for path, content in files.items():
             target = workspace / path
@@ -217,8 +219,11 @@ async def _set_build(
     sessions: async_sessionmaker[AsyncSession], build_id: uuid.UUID, status: BuildStatus
 ) -> None:
     async with sessions() as session:
+        # Never revives a finished build: superseded, or activated by an earlier run.
         await session.execute(
-            update(DeploymentBuild).where(DeploymentBuild.id == build_id).values(status=status)
+            update(DeploymentBuild)
+            .where(DeploymentBuild.id == build_id, DeploymentBuild.status.not_in(_FINISHED))
+            .values(status=status)
         )
         await session.commit()
 
@@ -233,26 +238,21 @@ async def _fail_build(
         build = await session.get(DeploymentBuild, build_id)
         if build is None:
             return
-        build.status = BuildStatus.failed
-        build.error = error[:2000]
-        session.add(build)
-        deployment = await session.get(Deployment, build.deployment_id)
-        # A failed FIRST build fails the deployment; a failed re-deploy must
-        # fall back to the still-healthy previous build rather than leaving
-        # `redeploy()`'s `deploying` status stuck forever — `_load_active`
-        # (the serving path) refuses to serve anything but `healthy`, so
-        # without this an endpoint with a perfectly good previous build
-        # would 503 indefinitely after any failed redeploy (R3.2).
-        if deployment is not None:
-            deployment.status = (
-                DeployStatus.failed if deployment.active_build_id is None
-                else DeployStatus.healthy
-            )
-            session.add(deployment)
-        project_id = deployment.project_id if deployment else None
+        # Deployment before build, the order rollback and the cutover lock in.
+        await session.get(Deployment, build.deployment_id, with_for_update=True)
+        await session.refresh(build)  # a rollback may have committed meanwhile
+        finished = build.status in _FINISHED
+        if not finished:
+            build.status = BuildStatus.failed
+            build.error = error[:2000]
+            session.add(build)
         deployment_id = build.deployment_id
+        await abandoned.release_deployment(session, deployment_id, build.created_at)
+        project_id = await session.scalar(
+            select(Deployment.project_id).where(Deployment.id == deployment_id)
+        )
         await session.commit()
-    if project_id is not None:
+    if project_id is not None and not finished:
         await emit(
             None, event="deployment.status_changed", project_id=project_id,
             payload={"deployment_id": str(deployment_id), "status": "build_failed"},
@@ -279,11 +279,16 @@ async def _ready_and_activate(
         job_status = await session.scalar(
             select(Job.status).where(Job.id == ctx.job_id).with_for_update()
         )
-        if job_status == JobStatus.cancelled:
+        # failed: the reaper gave up on this handler and closed out the build.
+        if job_status in (JobStatus.cancelled, JobStatus.failed):
             raise JobCancelled()
+        # Locked too: a stop or rollback lands before this, or after the cutover.
+        deployment = await session.get(Deployment, deployment_id, with_for_update=True)
+        # Read under that lock, so a rollback's "superseded" is seen.
         build = await session.get(DeploymentBuild, build_id)
-        deployment = await session.get(Deployment, deployment_id)
         assert build is not None and deployment is not None
+        if build.status in _FINISHED:
+            return
         build.status = BuildStatus.ready
         build.torchscript_key = ts_key
         build.onnx_key = onnx_key
@@ -292,14 +297,36 @@ async def _ready_and_activate(
         build.signature = signature
         build.smoke_report = report
         session.add(build)
+        # A newer request that already activated wins, however long this one
+        # took. Read under the deployment lock, which its cutover held.
+        newer = await session.scalar(
+            select(DeploymentBuild.id)
+            .where(
+                DeploymentBuild.deployment_id == deployment_id,
+                DeploymentBuild.created_at > build.created_at,
+                DeploymentBuild.status == BuildStatus.ready,
+            )
+            .limit(1)
+        )
+        if newer is not None:
+            build.status = BuildStatus.failed
+            build.error = "Superseded: a newer build was activated while this one ran."
+            await abandoned.release_deployment(session, deployment_id, build.created_at)
+            await session.commit()
+            return
         # Blue/green cutover: the previous active becomes previous_build.
         deployment.previous_build_id = deployment.active_build_id
         deployment.active_build_id = build.id
-        deployment.status = DeployStatus.healthy
+        deployment.registry_version_id = build.registry_version_id
+        # Stopped during the build: take the new build, stay off. Redeploying a
+        # stopped endpoint starts it, but that reads "building" here.
+        if deployment.status != DeployStatus.stopped:
+            deployment.status = DeployStatus.healthy
+        status = deployment.status.value
         session.add(deployment)
         await session.commit()
     await emit(
         None, event="deployment.status_changed", project_id=project_id,
-        payload={"deployment_id": str(deployment_id), "status": "healthy"},
+        payload={"deployment_id": str(deployment_id), "status": status},
         record_activity=False,
     )

@@ -147,7 +147,7 @@ async def get_chart(
     await resolve_dataset(
         session, version.dataset_id, user.id, Role.viewer, "Dataset version not found."
     )
-    url = storage.presign_get("viz", f"{version_id}/{chart_key}.json")
+    url = storage.presign_get("viz", await service.chart_object_key(session, version, chart_key))
     return RedirectResponse(url, status_code=307)
 
 

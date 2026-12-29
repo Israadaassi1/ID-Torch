@@ -25,6 +25,7 @@ from studio_api import sandbox_runner
 from studio_api.deploy import build
 from studio_api.errors import ApiError
 from studio_api.explain import predict, worker
+from studio_api.models import BuildStatus
 from studio_api.sandbox_runner import UnsafeWorkspaceFile, copy_output, read_output
 from studio_api.settings import Settings
 from studio_api.training import executor
@@ -250,6 +251,7 @@ def export_build(monkeypatch: pytest.MonkeyPatch, uploads: list[str]) -> dict[st
         deployment_id=uuid.uuid4(), registry_version_id=None, model_version_id=None,
         id=uuid.uuid4(), project_id=None, slug="m", checkpoint_key="k", ir=None,
         code_snapshot_key="s", entrypoint="model.py:Model", shape_report=None,
+        status=BuildStatus.queued,
     )
     state: dict[str, Any] = {"uploads": uploads}
 

@@ -13,7 +13,7 @@ import contextlib
 import logging
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import boto3
 from botocore.client import Config
@@ -45,10 +45,11 @@ BUCKETS: tuple[Bucket, ...] = (
 DEFAULT_URL_TTL_SECONDS = 15 * 60  # docs/08-security.md §4: short-lived presigned URLs
 
 _client: "S3Client | None" = None
+_bounded_client: "S3Client | None" = None
 _presign_client: "S3Client | None" = None
 
 
-def _build_client(endpoint: str) -> "S3Client":
+def _build_client(endpoint: str, **limits: Any) -> "S3Client":
     settings = get_settings()
     return boto3.client(
         "s3",
@@ -56,7 +57,7 @@ def _build_client(endpoint: str) -> "S3Client":
         aws_access_key_id=settings.s3_access_key,
         aws_secret_access_key=settings.s3_secret_key,
         region_name="us-east-1",
-        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}, **limits),
     )
 
 
@@ -66,6 +67,20 @@ def s3() -> "S3Client":
     if _client is None:
         _client = _build_client(get_settings().s3_endpoint)
     return _client
+
+
+def bounded_s3() -> "S3Client":
+    """For a fetch that a request waits on (model serving): a stalled connection
+    fails in seconds. `s3()` keeps botocore's longer limits for large transfers."""
+    global _bounded_client
+    if _bounded_client is None:
+        _bounded_client = _build_client(
+            get_settings().s3_endpoint,
+            connect_timeout=3,
+            read_timeout=5,
+            retries={"total_max_attempts": 2},
+        )
+    return _bounded_client
 
 
 def _presigner() -> "S3Client":

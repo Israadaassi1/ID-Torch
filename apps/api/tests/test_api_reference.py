@@ -4,7 +4,7 @@ to markdown. Pure — a hand-built schema fixture, no FastAPI app needed."""
 from studio_api.docs.api_reference import render_openapi_markdown
 
 SCHEMA = {
-    "info": {"title": "PyTorch Studio AI", "version": "1.0"},
+    "info": {"title": "ID-Torch", "version": "1.0"},
     "paths": {
         "/api/v1/projects/{project_id}/runs": {
             "get": {
@@ -39,7 +39,7 @@ SCHEMA = {
 class TestRenderOpenapiMarkdown:
     def test_titles_the_document_from_info(self) -> None:
         md = render_openapi_markdown(SCHEMA)
-        assert md.startswith("# PyTorch Studio AI — API Reference\n")
+        assert md.startswith("# ID-Torch — API Reference\n")
         assert "Version `1.0`." in md
 
     def test_groups_endpoints_by_tag_as_headings(self) -> None:

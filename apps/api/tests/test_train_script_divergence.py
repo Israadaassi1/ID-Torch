@@ -6,6 +6,7 @@ classifier to recognize) and that ordinary, well-behaved training is left
 alone (no false positives)."""
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -187,10 +188,13 @@ def test_a_diverged_run_still_reports_the_epoch_it_diverged_on(
 
     assert result.returncode != 0
     metrics = _metrics(tmp_path)
-    # The run failed before completing every configured epoch, but at least
-    # the epoch(s) leading up to the divergence were emitted for the chart.
+    # The run failed before completing every configured epoch, but the epoch(s)
+    # up to the divergence were emitted for the chart. A NaN is not a point on
+    # it (and cannot be served as JSON), so NaN_MODEL has no loss to show.
+    assert metrics and all(math.isfinite(float(str(m["value"]))) for m in metrics)
     train_losses = [m for m in metrics if m["split"] == "train" and m["name"] == "loss"]
-    assert 1 <= len(train_losses) < 6
+    assert len(train_losses) < 6
+    assert bool(train_losses) is (model_source != NAN_MODEL)
 
 
 # --- Resume and convergence -------------------------------------------------
@@ -463,3 +467,22 @@ def test_a_resume_without_saved_progress_cannot_clobber_a_better_best(
         _prepare_resume(tmp_path, {**resumed, "epochs": 4, "start_epoch": 3})
         assert _run(tmp_path).returncode == 0
         assert not (tmp_path / "outputs" / "best.pt").exists()
+
+
+@pytest.mark.parametrize("task", ["classification", "regression"])
+def test_a_nan_in_a_validation_row_stops_the_run_with_a_clear_message(
+    tmp_path: Path, task: str
+) -> None:
+    config = {**BASE_CONFIG, "task": task, "epochs": 2, "lr": 0.01}
+    model = SIMPLE_MODEL if task == "classification" else SIMPLE_MODEL.replace("4, 2", "4, 1")
+    _write_workspace(tmp_path, model, config)
+    val_row = torch.randperm(N_ROWS, generator=torch.Generator().manual_seed(42)).tolist()[0]
+    data = (tmp_path / "data.csv").read_text(encoding="utf-8").splitlines()
+    data[val_row + 1] = "," + data[val_row + 1].split(",", 1)[1]  # one missing feature
+    (tmp_path / "data.csv").write_text("\n".join(data), encoding="utf-8")
+
+    result = _run(tmp_path)
+
+    assert result.returncode != 0
+    assert "validation loss is nan/inf at epoch 1" in result.stderr
+    assert "NaN" not in (tmp_path / "metrics.jsonl").read_text(encoding="utf-8")
