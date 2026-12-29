@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-29
+
+- **MinIO now comes from `pgsty/minio` and `pgsty/mc`,** a community-maintained fork, at fixed releases. `minio/minio` and `minio/mc` can no longer be downloaded from Docker Hub. The new server read a volume written by the old image, with its version history; back up a production volume before switching.
+- Next.js 16.3.8 to 16.4.6 and Vite 8.1.5 to 8.1.7, which fix three critical vulnerabilities.
+- Security updates in the API: certifi, dnspython, filelock, Pillow (12.3.0 to 13.0.0) and setuptools.
+
 ## 2026-12-28
 
 Changes since commit `ed9a647`, including work not yet committed.
