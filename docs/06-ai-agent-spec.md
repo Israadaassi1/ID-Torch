@@ -1,4 +1,6 @@
-# PyTorch Studio AI — AI Agent Specification
+# ID-Torch — AI Agent Specification
+
+> **Design document, written 2026-07-12.** It describes the target, not what is built. For what is built today see [ARCHITECTURE.md](../ARCHITECTURE.md) and [STATUS.md](STATUS.md). The code is in `apps/api/src/studio_api/agent/`.
 
 | Field    | Value,                                                                                                                    |
 |----------|---------------------------------------------------------------------------------------------------------------------------|
@@ -33,7 +35,7 @@ Rules baked into `llm_client`:
 
 ## 3. Agent Loop
 
-Built on the Anthropic SDK **Tool Runner** (`client.beta.messages.tool_runner` with `@beta_tool`-decorated tools). Per-turn interception implements our gates:
+**Today:** a hand-written loop (`agent/orchestrator.py`) calling `messages.stream`, at most 15 iterations per turn, inside the HTTP request. Turns with a mutating tool call become a plan. There is no interrupt endpoint. Long conversations are compacted by `agent/compaction.py`, not by the server-side beta. The context block is not cached in Redis. The diagram is the design:
 
 ```
 user message
@@ -72,6 +74,8 @@ Anything deeper the model fetches itself via read tools (keeps the standing cont
 
 ## 5. Tool Catalog
 
+**Today** (`agent/tools.py`; names below in the tables are the design and differ in places): `list_datasets`, `get_dataset_analysis`, `get_dataset_samples`, `list_models`, `get_model`, `read_code`, `list_runs`, `get_run`, `get_run_metrics`, `get_run_logs_tail`, `compare_runs`, `get_hpo_study`, `get_registry`, `get_deployment`, `get_drift_report`, `get_hardware_profile`, `get_layer_explainer`, `search_project`, `predict_sample`, `create_model`, `create_training_run`, `stop_run`, `pause_run`, `resume_run`, `create_dataset_splits`, `update_model_ir`, `write_code`, `generate_code`, `create_hpo_study`, `run_explanation`, `register_model`, `set_stage`, `create_deployment`, `rollback_deployment`, `generate_document`, `run_sandbox`.
+
 All tools are Pydantic-typed; **read-only** tools execute immediately, **mutating** tools go through the plan gate. Tools call internal service interfaces — never raw SQL, never shell.
 
 ### Read-only
@@ -106,13 +110,13 @@ All tools are Pydantic-typed; **read-only** tools execute immediately, **mutatin
 | `register_model(run_id, checkpoint)` / `set_stage(version_id, stage)` | registry                                                                              |
 | `create_deployment(...)` / `rollback_deployment(id)`                  | deploy                                                                                |
 | `generate_document(kind, target_id)`                                  | docs                                                                                  |
-| `run_sandbox(code, inputs)`                                           | scratch computation in sandbox (analysis snippets); network-isolated, resource-capped |
+| `run_sandbox(code, inputs)`                                           | scratch computation in sandbox (analysis snippets); isolated only in `container` sandbox mode |
 
 Tool results are summarized before entering context when large (e.g., metric series are downsampled + statistically summarized).
 
 ## 6. System Prompt (stable, cached — outline)
 
-1. Identity: expert PyTorch engineer + teacher inside PyTorch Studio AI.
+1. Identity: expert PyTorch engineer + teacher inside ID-Torch.
 2. Operating rules: propose plans for mutations; never claim unverified results; cite entities touched; prefer reading real data via tools over assumption; say "I don't have that data" when true.
 3. Code standards: PyTorch ≥2.4 idioms, typed, seeded, AMP-aware, matches FR-6 deliverables list.
 4. Pedagogy switch: if `learning_mode`, explain reasoning, add intuition and doc links; else be concise and action-first.
@@ -145,6 +149,8 @@ These run outside the chat loop as jobs, using the same `llm_client`:
 - All agent activity lands in `activity_events` (actor_type `agent`) and token usage in `ai_usage`.
 
 ## 9. Evaluation
+
+**Not built.** There is no golden-set suite or live evaluation in the repository. Planned:
 
 - Golden-set regression suite (see [09-testing-strategy.md](09-testing-strategy.md)): ~50 scripted scenarios (plan quality, codegen compiles+trains, debugger accuracy on seeded failures) run against recorded fixtures in CI and against the live API nightly.
 - Metrics tracked: plan approval rate, codegen sandbox-pass rate, debugger correct-diagnosis rate (labeled corpus), tokens/turn, cache hit rate, first-token latency.

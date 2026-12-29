@@ -1,4 +1,4 @@
-# PyTorch Studio AI — Software Requirements Specification (SRS)
+# ID-Torch — Software Requirements Specification (SRS)
 
 | Field       | Value                                                                           |
 |-------------|---------------------------------------------------------------------------------|
@@ -13,7 +13,7 @@
 ## 1. Introduction
 
 ### 1.1 Purpose
-Defines the functional and non-functional requirements for PyTorch Studio AI v1.0. This is the contract between product vision and implementation; every roadmap task in [ROADMAP.md](ROADMAP.md) traces to requirement IDs here.
+Defines the functional and non-functional requirements for ID-Torch v1.0. This is the contract between product vision and implementation; every roadmap task in [ROADMAP.md](ROADMAP.md) traces to requirement IDs here.
 
 ### 1.2 Scope
 A web platform (SPA + API + workers) covering the complete ML lifecycle: project creation, dataset management and analysis, model authoring (code / visual / natural language), training with live monitoring, experiment tracking, debugging, hyperparameter optimization, explainability, model registry, deployment, production monitoring, documentation generation, collaboration, and learning mode — all orchestrated by an AI assistant.

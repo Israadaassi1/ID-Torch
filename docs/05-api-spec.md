@@ -1,11 +1,11 @@
-# PyTorch Studio AI — API Specification
+# ID-Torch — API Specification
 
 | Field           | Value                                                                                                     |
 |-----------------|-----------------------------------------------------------------------------------------------------------|
 | Document        | REST + WebSocket API                                                                                      |
 | Version         | 1.0                                                                                                       |
 | Base URL        | `/api/v1`                                                                                                 |
-| Auth            | `Authorization: Bearer <JWT access token>` or `X-API-Key`                                                 |
+| Auth            | `Authorization: Bearer <JWT access token or project API key (psa_…)>`                                     |
 | Source of truth | FastAPI OpenAPI schema (this doc defines the contract shape; generated schema wins on field-level detail) |
 | Related         | [04-data-model.md](04-data-model.md), [06-ai-agent-spec.md](06-ai-agent-spec.md)                          |
 
@@ -13,187 +13,139 @@
 
 ## 1. Conventions
 
-- JSON everywhere; `snake_case` fields; timestamps ISO 8601 UTC.
-- Errors: `{ "error": { "code": "string", "message": "human readable", "details": {...} } }` with proper HTTP status. Codes are stable and documented.
-- Pagination: `?cursor=<opaque>&limit=<n≤100>` → `{ "items": [...], "next_cursor": "..."|null }`.
-- Mutations accept `Idempotency-Key` header.
-- All project-scoped routes enforce RBAC (FR-1.3): `viewer` = GET only; `editor` += mutations except member/stage/deploy-prod actions; `admin` += those; `owner` += delete project.
-- Rate limits: 100 req/min per user default; AI endpoints 20 req/min; `429` with `Retry-After`.
+- JSON; `snake_case` fields; timestamps ISO 8601 UTC.
+- Errors: `{ "error": { "code": "string", "message": "human readable", "details": {...} } }` with a matching HTTP status.
+- Pagination: cursor-based on the activity feed (`cursor`, `limit` → `items`, `next_cursor`); logs use `after_seq`.
+- Roles: `viewer`, `editor`, `admin`, `owner`. Non-members get 404.
+- Rate limits: 100 requests/min per user, 10/min per IP on sign-in, sign-up and OAuth; `/auth/refresh` and `/auth/logout`: 10/min per refresh token and 300/min per IP; `429` with `Retry-After`.
+- `Idempotency-Key` is not implemented.
 
 ## 2. REST Endpoints
 
-### 2.1 Auth & Users
+### 2.1 Auth, users, projects
 ```
-POST   /auth/register                 {email, password, name}
-POST   /auth/login                    {email, password} → {access_token, refresh_token}
-POST   /auth/refresh                  {refresh_token} → rotated pair
-POST   /auth/logout
-GET    /auth/oauth/{provider}/start   provider ∈ github|google (redirect)
-GET    /auth/oauth/{provider}/callback
-GET    /me
-PATCH  /me                            {name?, avatar_url?, learning_mode_default?}
-GET    /me/api-keys | POST /me/api-keys | DELETE /me/api-keys/{id}
-GET    /me/notifications | POST /me/notifications/{id}/read
-GET    /me/usage                      quotas + consumption (storage, gpu_hours, ai_tokens)
-```
-
-### 2.2 Projects & Collaboration
-```
-GET    /projects | POST /projects | GET /projects/{id} | PATCH /projects/{id} | DELETE /projects/{id}
-GET    /projects/{id}/members | POST .../members (invite) | PATCH .../members/{user_id} | DELETE .../members/{user_id}
+POST   /auth/register | /auth/login | /auth/refresh | /auth/logout
+GET    /auth/oauth/github/login | /auth/oauth/github/callback
+GET    /me | PATCH /me
+GET    /projects | POST /projects | GET, PATCH, DELETE /projects/{id}
+PATCH  /projects/{id}/settings | GET /projects/{id}/settings/history | GET /projects/{id}/usage
+GET    /projects/{id}/members | POST (invite) | PATCH, DELETE .../members/{user_id}
 POST   /invitations/{token}/accept
-GET    /projects/{id}/activity        cursor-paginated activity feed
-GET    /projects/{id}/comments?target_type=&target_id=
-POST   /projects/{id}/comments        {target_type, target_id, anchor?, body_md, parent_id?}
-PATCH  /comments/{id}                 resolve/edit
+GET    /projects/{id}/api-keys | POST | POST .../api-keys/{key_id}/revoke
+GET    /projects/{id}/activity | GET /projects/{id}/presence
+GET    /projects/{id}/comments | POST | POST .../comments/summarize
+POST   /comments/{id}/resolve
 ```
 
-### 2.3 Datasets
+### 2.2 Datasets
 ```
-GET    /projects/{id}/datasets | POST /projects/{id}/datasets     {name, modality, source, source_ref?}
-GET    /datasets/{id} | DELETE /datasets/{id}
-POST   /datasets/{id}/upload-sessions            {total_bytes, filename} → {session_id, part_urls[] (presigned)}
-POST   /upload-sessions/{id}/complete            → creates dataset_version (status=processing) + analysis job
-GET    /datasets/{id}/versions | GET /dataset-versions/{id}
-GET    /dataset-versions/{id}/analysis           summary, findings, report_md, viz_manifest
-GET    /dataset-versions/{id}/viz/{chart_key}    presigned redirect to precomputed chart payload
-POST   /dataset-versions/{id}/splits             {train:{fraction,seed}|{manifest}, val:…, test:…} → new version
-GET    /dataset-versions/{id}/samples?split=&offset=&limit=   sample preview (presigned thumbnails for images)
+GET    /projects/{id}/datasets | POST {name, source: upload|url|torchvision, source_ref?}
+GET    /datasets/{id} | GET /datasets/{id}/versions
+POST   /datasets/{id}/upload-sessions
+GET    /upload-sessions/{id}/resume | POST /upload-sessions/{id}/complete
+GET    /dataset-versions/{id} | .../analysis | .../viz/{chart_key}
+POST   /dataset-versions/{id}/splits
 ```
 
-### 2.4 Models & Codegen
+### 2.3 Models
 ```
-GET    /projects/{id}/models | POST /projects/{id}/models        {name, task, template?}
-GET    /models/{id} | DELETE /models/{id}
-GET    /models/{id}/versions | GET /model-versions/{id}
-PUT    /models/{id}/code                {files: [{path, content}]} → parses → new version {ir?, shape_report}
-PUT    /models/{id}/ir                  {ir} → codegen → new version
-POST   /models/{id}/generate            {instruction, dataset_version_id?} → returns plan (agent path)
-GET    /model-versions/{id}/files | GET /model-versions/{id}/files/{path}
-GET    /model-versions/{id}/shape-report
-GET    /layer-explainers/{layer_type}   learning mode content (FR-17)
+GET    /model-templates
+GET    /projects/{id}/models | POST
+GET    /models/{id} | GET /models/{id}/versions
+PUT    /models/{id}/code | PUT /models/{id}/ir
+POST   /models/{id}/code/edit | POST /models/{id}/generate-project
+GET    /model-versions/{id} | .../files | .../cost
+GET    /layer-explainers/{layer_type}
 ```
 
-### 2.5 Runs, Metrics, HPO
+### 2.4 Runs, experiments, HPO
 ```
-POST   /projects/{id}/runs             {model_version_id, dataset_version_id, config, name?, seed?}
-GET    /projects/{id}/runs?status=&model_id=&q=          list/search
-GET    /runs/{id} | DELETE /runs/{id}
-POST   /runs/{id}/stop | POST /runs/{id}/pause | POST /runs/{id}/resume
-GET    /runs/{id}/metrics?split=&name=&after_step=&downsample=   time series (downsampled server-side)
-GET    /runs/{id}/logs?after_seq=
-GET    /runs/{id}/artifacts | GET /artifacts/{id}/download        (presigned)
-GET    /runs/{id}/diagnosis            AI diagnosis for failed runs (FR-9)
-POST   /runs/{id}/reproduce            → new run with identical snapshot/config/seed (FR-8.5)
-POST   /runs/compare                   {run_ids: [...]} → config diff + metric deltas + AI narrative
-
-POST   /projects/{id}/hpo-studies      {model_id, objective, search_space?|auto, algorithm?, max_trials}
-GET    /hpo-studies/{id} | POST /hpo-studies/{id}/stop
-GET    /hpo-studies/{id}/trials
-POST   /hpo-studies/{id}/promote-best  → creates full training run
+GET    /projects/{id}/runs | POST
+GET    /runs/{id} | .../metrics?after_step= | .../logs?after_seq=&limit= | .../diagnosis
+POST   /runs/{id}/stop | pause | resume | reproduce | apply-fix
+POST   /projects/{id}/runs/compare | POST /projects/{id}/nl-search
+GET    /projects/{id}/hpo-studies | POST
+GET    /hpo-studies/{id} | .../trials
+POST   /hpo-studies/{id}/promote
 ```
 
-### 2.6 Explainability
+### 2.5 Explainability
 ```
-POST   /model-versions/{id}/explain    {method: gradcam|saliency|shap|attention|embeddings, checkpoint_ref,
-                                        sample_refs|dataset_version_id, params?} → job
-GET    /explanations/{job_id}          result manifest (image overlays / shap payloads / projection coords)
-POST   /registry-versions/{id}/predict-inspect   {input} → prediction + confidence + applicable explanations
+POST   /registry-versions/{id}/explain | GET /registry-versions/{id}/explanations
+POST   /registry-versions/{id}/predict-sample
 ```
 
-### 2.7 Registry & Deployments
+### 2.6 Registry, deployments, monitoring
 ```
-GET    /projects/{id}/registry | POST /projects/{id}/registry      {name, description}
-POST   /registry/{id}/versions          {run_id, checkpoint_artifact_id} → immutable version
-GET    /registry/{id}/versions | GET /registry-versions/{id}
-POST   /registry-versions/{id}/stage    {stage} (production may require approval per project settings)
-GET    /registry-versions/{id}/download (presigned checkpoint)
-
-POST   /projects/{id}/deployments       {registry_version_id, target, runtime, config}
-GET    /projects/{id}/deployments | GET /deployments/{id}
-POST   /deployments/{id}/rollback | POST /deployments/{id}/stop | DELETE /deployments/{id}
-POST   /deployments/{id}/keys | DELETE /endpoint-keys/{id}
-GET    /deployments/{id}/builds | GET /deployment-builds/{id}/log
-GET    /deployments/{id}/bundle         self-host bundle (presigned zip)
-GET    /deployments/{id}/metrics?window=
-GET    /deployments/{id}/drift-reports | GET /drift-reports/{id}
+GET    /projects/{id}/registry | POST
+GET    /registry/{id}/versions | POST | GET /registry-versions/{id} | .../download
+POST   /registry-versions/{id}/stage | request-promotion | reject-promotion
+GET    /projects/{id}/deployments | POST | GET /deployments/{id}
+GET    /deployments/{id}/builds | .../builds/{build_id}/torchscript|onnx|mar | .../bundle
+POST   /deployments/{id}/redeploy | rollback | stop
+PATCH  /deployments/{id}/rate-limit | .../sampling-rate
+GET    /deployments/{id}/keys | POST | POST .../keys/{key_id}/revoke
+GET    /deployments/{id}/metrics | .../feature-statistics | .../drift-reports
+POST   /deployments/{id}/drift-check | .../serving-alert-check
 GET    /projects/{id}/alerts | POST /alerts/{id}/ack
 ```
 
-Deployed endpoints themselves (serving plane, separate host/path):
+Deployed endpoints:
 ```
-POST   {endpoint_base}/predict          auth: X-Endpoint-Key
-GET    {endpoint_base}/health
-GET    {endpoint_base}/metadata         signature, model name/version, runtime
-GET    {endpoint_base}/docs             OpenAPI UI
+GET    /api/v1/endpoints/{slug}/health | metadata | openapi.json
+POST   /api/v1/endpoints/{slug}/predict      auth: X-Endpoint-Key
 ```
 
-### 2.8 AI Conversations & Plans
+### 2.7 AI conversations and plans
 ```
-GET    /projects/{id}/conversations | POST /projects/{id}/conversations
-GET    /conversations/{id}/messages?cursor=
-POST   /conversations/{id}/messages     {content} → 202; assistant reply streams over WS (see §3)
-POST   /conversations/{id}/interrupt
-GET    /plans/{id}
-POST   /plans/{id}/approve              {step_ids?: [...]}    all or per-step (FR-2.3)
-POST   /plans/{id}/reject
-PATCH  /plans/{id}/steps/{step_id}      edit tool_args before approval
+GET    /projects/{id}/conversations | POST
+GET    /conversations/{id}/messages | POST {content}   (returns when the turn ends; text streams over WS)
+GET    /conversations/{id}/plans
+GET    /plans/{id} | POST /plans/{id}/approve | reject
+PATCH  /plans/{id}/steps/{step_id}
 ```
 
-### 2.9 Documents & Search
+### 2.8 Documents, jobs, health
 ```
-POST   /projects/{id}/documents/generate   {kind, target_id?} → job
-GET    /projects/{id}/documents | GET /documents/{id} | GET /documents/{id}/export?format=md|pdf
-PATCH  /documents/{id}/pins
-GET    /projects/{id}/search?q=            unified search (datasets, runs, models, docs)
-POST   /projects/{id}/nl-query             {question} → structured result (agent-translated, FR-8.4)
-```
-
-### 2.10 Jobs (generic)
-```
-GET    /jobs/{id}                       status/progress/error
-POST   /jobs/{id}/cancel
+POST   /projects/{id}/documents/generate
+GET    /projects/{id}/documents | .../documents/{kind}/history | GET /documents/{id}
+POST   /documents/{id}/pin
+GET    /jobs/{id} | POST /jobs/{id}/cancel
+GET    /health | /health/ready
 ```
 
 ## 3. WebSocket Protocol
 
 ```
-GET /api/v1/ws/ticket                   → {ticket}          (REST, authenticated)
-WSS /ws?ticket=...                      single multiplexed socket per client
+GET /api/v1/ws/ticket                   → {ticket}          (authenticated, one use, 60 s)
+WSS /api/v1/ws?ticket=...               one multiplexed socket per client
 ```
 
 Client → server frames:
 ```json
-{ "op": "subscribe",   "channels": ["project:UUID", "run:UUID", "conv:UUID", "endpoint:UUID"] }
+{ "op": "subscribe",   "channels": ["project:UUID", "conv:UUID"] }
 { "op": "unsubscribe", "channels": [...] }
 { "op": "ping" }
 ```
 
-Server → client frames — all share the envelope `{ "channel": "...", "event": "...", "data": {...}, "ts": "..." }`.
+Server → client events use the envelope `{ "channel": "...", "event": "...", "data": {...}, "ts": "..." }`.
 
-| Channel         | Events (`event`)                                                                                         | `data` payload                                                                                   |
-|-----------------|----------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------|
-| `project:{id}`  | `activity`, `entity.updated`, `presence`, `alert`                                                        | activity row; `{entity, id, patch?}` for TanStack cache sync; presence list                      |
-| `run:{id}`      | `metrics`, `log`, `status`, `diagnosis`                                                                  | `{step, split, values:{loss:…, acc:…}}` batched ≤1 Hz; log lines; status transitions             |
-| `conv:{id}`     | `message.start`, `message.delta`, `message.tool_use`, `message.done`, `plan.created`, `plan.step_update` | deltas carry `{text}`; tool_use carries `{tool, summary}`; plan events carry plan/step snapshots |
-| `endpoint:{id}` | `metrics`, `status`, `drift`                                                                             | rolled-up serving metrics; health transitions                                                    |
+| Channel        | Events |
+|----------------|--------|
+| `project:{id}` | domain events such as `dataset.version_status`, `model.version_created`, `run.created`, `run.status`, `run.metrics`, `run.log`, `job.progress`, `job.status_changed`, `hpo.trial_completed`, `deployment.status_changed`, `deployment.drift`, `comment.created` |
+| `conv:{id}`    | `message.start`, `message.delta`, `message.tool_use`, `message.done`, `plan.created`, `plan.step_update` |
 
-Reconnect contract: client resubscribes, then backfills via REST (`after_step`, `after_seq`, `cursor`) — events are fire-and-forget, REST is the source of truth.
+Events are best-effort; REST is the source of truth.
 
-## 4. Error Codes (stable subset)
+## 4. Error Codes (main ones)
 
-| Code                       | HTTP| Meaning                                                                     |
-|----------------------------|-----|-----------------------------------------------------------------------------|
-| `auth.invalid_credentials` | 401 |                                                                             |
-| `auth.token_expired`       | 401 | refresh flow                                                                |
-| `rbac.forbidden`           | 403 | role insufficient                                                           |
-| `quota.exceeded`           | 402 | storage / gpu_hours / ai_tokens; details name the quota                     |
-| `resource.not_found`       | 404 |                                                                             |
-| `resource.conflict`        | 409 | version conflicts, duplicate names                                          |
-| `validation.failed`        | 422 | Pydantic detail passthrough                                                 |
-| `plan.not_approved`        | 409 | execution attempted on unapproved plan                                      |
-| `run.not_pausable`         | 409 | invalid state transition                                                    |
-| `sandbox.failed`           | 502 | sandbox infrastructure error (vs. user code error, reported in run.failure) |
-| `ai.overloaded`            | 503 | upstream AI provider throttling; retryable                                  |
-| `rate.limited`             | 429 | with `Retry-After`                                                          |
-```
+| Code                                                                        | HTTP | Meaning |
+|-----------------------------------------------------------------------------|------|---------|
+| `auth.missing_token`, `auth.invalid_token`, `auth.token_expired`             | 401  | |
+| `auth.invalid_credentials`                                                  | 401  | |
+| `rbac.forbidden`                                                            | 403  | role too low, or an API key on a sign-in-only action |
+| `resource.not_found`                                                        | 404  | |
+| `resource.conflict`, `plan.not_approved`, `run.not_pausable`, `run.not_resumable` | 409 | |
+| `validation.failed`                                                         | 422  | |
+| `rate.limited`, `quota.ai_tokens_exceeded`, `quota.storage_exceeded`, `quota.training_exceeded` | 429 | |
+| `ai.not_configured`, `ai.overloaded`, `jobs.unavailable`                    | 503  | |

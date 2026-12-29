@@ -1,0 +1,101 @@
+# Changelog
+
+## 2026-12-28
+
+Changes since commit `ed9a647`, including work not yet committed.
+
+### Read before upgrading
+
+- **Run the database migrations.** There are two: `a7c3e91d4f20` (a `mar_key` column on deployment builds) and `e5b2f08a6c31` (`model_version_id` on HPO studies, `reason` on HPO trials). All new columns are nullable. Use `pnpm db:migrate`; the compose stack migrates on API start.
+- **API keys work in one project only.** A key sees no other project, on REST and on WebSocket tickets.
+- **API keys cannot do account actions.** These need a sign-in and return 403: create a project, update your profile, accept an invitation, create or revoke API keys, invite, change or remove members, delete a project, create or revoke endpoint keys.
+- **Job access follows current membership.** Creating a job no longer gives a lasting right to it. Viewers cannot cancel a project's jobs.
+- **Unknown HPO parameter names are rejected** with 422. A study on your own model accepts `lr`, `epochs` and `batch_size`; a study without one also accepts `hidden_dim`.
+- **HPO objective:** `minimize` now optimizes `val_loss`, `maximize` optimizes `val_accuracy`. An older `minimize` study that optimized accuracy can no longer be promoted; run it again.
+- **The development JWT secret is refused outside `dev`.** With `STUDIO_ENV` set to anything else, a `STUDIO_JWT_SECRET` starting with `dev-only-` stops the app at startup.
+- **Dataset URLs must point at a public address.** Localhost and private networks are refused, including after a redirect. A server that compresses the file although asked not to is refused. A download stops after 2 hours. For local development only: `STUDIO_FETCH_ALLOW_PRIVATE_HOSTS=true`.
+- **A redeploy no longer takes the endpoint down.** The deployment keeps reporting the old registry version until the new build is activated.
+- **A production install needs more settings.** `STUDIO_CORS_ORIGINS`, `STUDIO_WEB_BASE_URL` and `STUDIO_API_BASE_URL` are now required, and object storage needs its own host name. The stack is single-host. Read [infra/ansible/README.md](infra/ansible/README.md).
+- **Oversized or unsafe output files fail the job.** The per-file limit is `STUDIO_SANDBOX_MAX_OUTPUT_BYTES` (1 GiB). Parsed result and metrics files are limited to 32 MiB.
+- **The production stack has a new service, `sandbox-broker`,** and needs Docker Engine 26 or newer. Run Ansible with the new `image_tag` before `deploy.yaml`. A rollback to an older release needs that release's compose file. Each user job is now limited to 2 GB of memory and 2 CPUs by default. Read [infra/ansible/README.md](infra/ansible/README.md).
+- **An unknown `STUDIO_SANDBOX_MODE` stops the app at startup.** It used to mean `subprocess`.
+- **`pnpm stack:up` starts infrastructure only.** It no longer starts the API, worker, beat or web containers.
+- **The web container has no source mount.** For live editing in the Docker dev stack run `docker compose -f infra/compose.dev.yaml watch web`.
+- **A refresh token rotated at most 10 s ago is accepted again.** `STUDIO_REFRESH_REUSE_GRACE_SECONDS=0` turns this off. A stolen token used inside that window is not flagged at once. Logout now ends every token of that sign-in.
+
+### Added
+
+- Audio, video and single-image ingest, with statistics and waveforms for audio.
+- An audio classifier template, its trainer and audio input in the prediction inspector.
+- HPO on your own model version, using the real trainer, from the API and the Tune page: model and version, search space, live trials, cancel and promote. Failed trials say why.
+- `job_id` on HPO study responses, and an `hpo.created` event.
+- A banner in the web app while the server cannot be reached or the session cannot be renewed. It retries and reloads what failed.
+- A TorchServe `.mar` archive per build, with a download route.
+- `GET /conversations/{id}/plans`, so a waiting plan survives a reload and is visible to teammates.
+- `Custom` IR nodes: a layer the parser does not know no longer makes a file unparseable. Code generation refuses it.
+- Narrow-screen layout for the web app.
+- `pnpm dev:worker`, `dev:beat`, `db:migrate` and `test:ir`; a `test` image target used by `make test`; an API healthcheck that the worker and beat wait for; Mailpit wired to the compose stack.
+- Container-sandbox tests and a CI step for them.
+- `broker` sandbox mode, used by the production stack.
+
+### Changed
+
+- Every run of user or generated code goes through one sandbox module. Container mode now sets a non-root user, drops capabilities, uses a read-only root and limits processes and swap.
+- Pausing saves optimizer, scaler and best-score state, so a resumed run continues from the same state.
+- Malformed, non-finite or wrongly shaped prediction inputs return 422 instead of a server error. The self-host bundle and the TorchServe handler behave the same way. The handler has not been run in a real TorchServe.
+- Refresh and logout have their own rate limits, per refresh token and per IP, not the sign-in limit.
+- Training output is read in chunks: a line is cut at 4000 bytes, a progress bar keeps its last state, NUL characters are replaced, and the kept log tail is bounded. Log lines are stored in batches.
+- A non-finite validation loss ends a run as diverged. NaN and infinite metric points are not stored. A repeated metric point overwrites the old one.
+- Deployed models run in sandboxes, not in the API process: at most 4 per API process, stopped after 10 idle minutes. Waiting for a model and the prediction together are limited to 50 seconds, the forward pass itself to 20. When no sandbox is available the endpoint answers 503 `sandbox.unavailable`, after a timeout 500 `sandbox.timeout`. A batch whose output is too large gets a 422.
+- Rollback supersedes a build in flight and leaves a stopped endpoint stopped.
+- A cancelled build never goes live. When two redeploys overlap, the newer one wins. A stopped endpoint stays stopped if it was stopped during a build.
+- Drift and alert checks also run during a redeploy.
+- A sweep in which no trial finishes now fails its job. Promoting a built-in-network sweep to a regression model returns 422.
+- The assistant's stop, pause and resume tools go through the run routes. Each tool call uses its own database session.
+- The Runs, project overview and Deploy pages update live. The Tune page shows load and input errors.
+- The web app shell no longer scrolls as a whole page.
+- Production setup: one host, beat included, all `.env` settings reach the API, worker and beat, buckets (backups too) are versioned.
+- The upload allow-list is derived from what ingest can read.
+- `dev:api`, `lint:api`, `typecheck:api`, `test:api` and `gen:api` now run from `apps/api`.
+- The runtime image no longer stores the virtual environment twice.
+
+### Fixed
+
+- Running jobs send a heartbeat, so long epochs are not reaped as dead.
+- Lost queue messages are sent again.
+- A job's outcome and the row it drives are saved in one transaction.
+- A resume that cannot be queued leaves the run paused.
+- Only a 401 from refresh signs the user out. Outages, 429 and server errors keep the session. Browser tabs take turns refreshing and follow each other's sign-in and sign-out.
+- 429 and 500 answers carry CORS headers, so the web app can read them.
+- A sign-in or sign-up submitted before the page's JavaScript has loaded is replayed after it loads, not sent as a plain form request.
+- The live-update socket retries when its first connection fails.
+- Checkpoint files are uploaded in an order that leaves a run resumable if the worker dies between two. A pause no longer adds a second artifact row for the same file.
+- A build that was reaped or superseded cannot be activated.
+- Completing an upload again after a quota refusal returns 409. A wrong part list, or one that repeats a part, returns 422 and can be retried.
+- A process left behind by training code no longer blocks the end, stop or pause of a run.
+- NaN in the validation data is diagnosed as a data problem, not as a learning rate that is too high.
+- Running a build job twice no longer loses the version to roll back to.
+- Requests that arrive together load a deployed model once.
+- A new sign-in token is no longer refused when the server clock steps back slightly.
+- A message sent, or a run diagnosis posted, while a plan waits for approval no longer breaks the conversation. The history is made valid before each model request, which also repairs conversations already affected.
+- Conversation messages keep their order when the server clock steps back.
+- A plan can be approved or rejected only once, also when two people answer at the same moment.
+- Only one worker handles a run at a time, and checkpoints are written atomically.
+- Overlapping dataset uploads no longer mix their files, and two requests cannot get the same version number.
+- Charts show on split dataset versions.
+- A cancel can no longer be overwritten by a worker claiming the job.
+- A dead or cancelled job no longer leaves its run, build, study or dataset version "running".
+- A failed database restore is reported as failed.
+- Predictions stamped ahead of the host clock are counted by monitoring.
+- Pause, resume and stop no longer overwrite each other's run status.
+- The test suite uses local test settings whatever the shell or `.env` says.
+
+### Security
+
+- Dataset URL downloads cannot reach private or cloud-internal addresses (SSRF).
+- The public development JWT secret is refused outside `dev`.
+- API keys are limited to their project at the database session, for every route.
+- Ids in request bodies are checked against the project. A foreign id answers like one that does not exist.
+- The agent's tools check project ownership.
+- In the production stack, user and generated code runs in containers without network, secrets or write access to the application. Before, training code there could read the database password and signing key and reach every service.
+- Files written by sandboxed code are read without following links, and are size-capped.
