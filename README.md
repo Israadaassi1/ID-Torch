@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="#status"><img alt="Status: in development" src="https://img.shields.io/badge/status-in%20development-f59e0b?style=flat-square&labelColor=11141b"></a>
   <img alt="PyTorch 2.13" src="https://img.shields.io/badge/PyTorch-2.13-7c5cff?style=flat-square&logo=pytorch&logoColor=white&labelColor=11141b">
   <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12+-7c5cff?style=flat-square&logo=python&logoColor=white&labelColor=11141b">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-async-22d3ee?style=flat-square&logo=fastapi&logoColor=white&labelColor=11141b">
@@ -20,6 +21,9 @@
   <a href="#skills-developed">Skills</a> ·
   <a href="#status">Status</a>
 </p>
+
+> [!NOTE]
+> **ID-Torch is in active development.** The main workflow runs today in the development stack, but it is not ready for production. See [Status](#status) for what is done and what is not.
 
 **ID-Torch is a web platform that takes a PyTorch model from raw data to a monitored endpoint.** You upload a dataset, build a network, train it and watch the curves live, compare and tune runs, explain predictions, then deploy the model and get told when its input data drifts. An optional AI engineer can do the same work, and proposes its changes as a plan you approve.
 
@@ -392,7 +396,7 @@ Building ID-Torch end to end meant working across machine learning, backend, fro
 
 ## Status
 
-The full loop above works today in the development stack. ID-Torch is not production-ready, and its limits are written down in [docs/STATUS.md](docs/STATUS.md). The main ones:
+**In development.** The full loop above works today in the development stack. ID-Torch is not production-ready, and its limits are written down in [docs/STATUS.md](docs/STATUS.md). The main ones:
 
 - **AI features** are tested with stand-in responses only. They have not yet run against the real Claude API.
 - **Production deployment** is written and partly checked locally, but has never run on a real host.

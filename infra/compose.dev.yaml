@@ -32,7 +32,7 @@ services:
       retries: 10
 
   minio:
-    image: minio/minio:latest
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: studio
@@ -50,7 +50,7 @@ services:
 
   # One-shot job: create the buckets from docs/04-data-model.md §4
   minio-init:
-    image: minio/mc:latest
+    image: pgsty/mc:RELEASE.2026-12-26T00-00-00Z
     depends_on:
       minio:
         condition: service_healthy
