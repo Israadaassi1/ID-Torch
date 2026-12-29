@@ -1,29 +1,62 @@
-# Production compose stack (docs/10-devops-deployment.md §4–5). Deployed to a
-# host by the `app` Ansible role; the `studio` systemd unit brings up only this
-# host's services (web/api on app hosts, worker on worker hosts).
+# Production compose stack (docs/10-devops-deployment.md §4–5). Deployed by the
+# `app` Ansible role to ONE host: postgres, redis and minio are addressed by
+# service name, so a second host would get its own empty copies.
 #
-# App images come from the registry, tagged by the deploy pipeline. Secrets and
-# the image tag come from the Ansible-rendered .env (never committed):
-#   STUDIO_IMAGE_REGISTRY, STUDIO_IMAGE_TAG, POSTGRES_PASSWORD,
-#   STUDIO_JWT_SECRET, STUDIO_S3_SECRET_KEY, STUDIO_ANTHROPIC_API_KEY, ...
+# .env (rendered by Ansible, never committed) feeds two things: the ${...}
+# substitutions below, and `env_file`, which passes every variable in it to the
+# API containers. So any STUDIO_ setting from settings.py can be set there.
+# `environment` wins over `env_file`: what is listed below cannot be overridden
+# by a plain .env entry.
 #
 # App ports bind to localhost only — nginx terminates TLS and proxies (§4).
 
+#
+# User and AI-generated code runs in throwaway containers without network or
+# secrets. api and worker ask `sandbox-broker` for them over a unix socket; only
+# the broker has the Docker socket. Needs Docker Engine 26+ (volume-subpath).
+# Optional .env settings: STUDIO_SANDBOX_MEMORY_LIMIT, _CPU_LIMIT, _PIDS_LIMIT,
+# _TMP_SIZE, _MAX_CONCURRENT, _SERVE_MEMORY_LIMIT (deployed models) and
+# _CONTAINER_RUNTIME=runsc (gVisor).
+
 name: studio-prod
 
-x-app-env: &app-env
-  STUDIO_ENV: prod
-  STUDIO_DEBUG: "false"
-  STUDIO_DATABASE_URL: postgresql+asyncpg://studio:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/studio
-  STUDIO_REDIS_URL: redis://redis:6379/0
-  STUDIO_S3_ENDPOINT: http://minio:9000
-  # Public storage URL the browser can reach (presigned upload/download URLs).
-  STUDIO_S3_PUBLIC_ENDPOINT: ${STUDIO_S3_PUBLIC_ENDPOINT:?set in .env (e.g. https://storage.example.com)}
-  STUDIO_S3_ACCESS_KEY: ${STUDIO_S3_ACCESS_KEY:-studio}
-  STUDIO_S3_SECRET_KEY: ${STUDIO_S3_SECRET_KEY:?set in .env}
-  STUDIO_JWT_SECRET: ${STUDIO_JWT_SECRET:?set in .env}
-  STUDIO_CORS_ORIGINS: ${STUDIO_CORS_ORIGINS:-["https://app.example.com"]}
-  STUDIO_ANTHROPIC_API_KEY: ${STUDIO_ANTHROPIC_API_KEY:-}
+x-image: &image ${STUDIO_IMAGE_REGISTRY:-ghcr.io/your-org}/studio-api:${STUDIO_IMAGE_TAG:-latest}
+
+x-app: &app
+  image: *image
+  env_file: .env
+  environment: &app-env
+    STUDIO_ENV: prod
+    STUDIO_DEBUG: "false"
+    STUDIO_CELERY_EAGER: "false"
+    STUDIO_FETCH_ALLOW_PRIVATE_HOSTS: "false"
+    # The password goes into a URL: use URL-safe characters.
+    STUDIO_DATABASE_URL: postgresql+asyncpg://studio:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/studio
+    STUDIO_REDIS_URL: redis://redis:6379/0
+    STUDIO_S3_ENDPOINT: http://minio:9000
+    # Public storage URL the browser can reach (presigned upload/download URLs).
+    STUDIO_S3_PUBLIC_ENDPOINT: ${STUDIO_S3_PUBLIC_ENDPOINT:?set in .env (e.g. https://storage.example.com)}
+    STUDIO_S3_ACCESS_KEY: ${STUDIO_S3_ACCESS_KEY:-studio}
+    STUDIO_S3_SECRET_KEY: ${STUDIO_S3_SECRET_KEY:?set in .env}
+    STUDIO_JWT_SECRET: ${STUDIO_JWT_SECRET:?set in .env}
+    STUDIO_CORS_ORIGINS: ${STUDIO_CORS_ORIGINS:?set in .env (e.g. ["https://app.example.com"])}
+    # Invite links and the GitHub OAuth callback; both default to localhost.
+    STUDIO_WEB_BASE_URL: ${STUDIO_WEB_BASE_URL:?set in .env (e.g. https://app.example.com)}
+    STUDIO_API_BASE_URL: ${STUDIO_API_BASE_URL:?set in .env (e.g. https://app.example.com)}
+
+# For the services that run sandboxes. Merge it before *app: the first wins.
+x-sandboxing: &sandboxing
+  environment:
+    <<: *app-env
+    # Here, not in .env, so that .env cannot switch the isolation off.
+    STUDIO_SANDBOX_MODE: broker
+    STUDIO_SANDBOX_BROKER_SOCKET: /run/studio-sandbox/broker.sock
+    # The sandbox mounts its workspace from this volume. Only workspaces go there:
+    # other temp files (database dumps) stay in the container's own /tmp.
+    STUDIO_SANDBOX_WORKSPACE_ROOT: /app/sandbox-workspaces
+  volumes:
+    - sandbox_socket:/run/studio-sandbox:ro
+    - sandbox_workspaces:/app/sandbox-workspaces
 
 services:
   postgres:
@@ -54,13 +87,15 @@ services:
       retries: 10
 
   minio:
-    image: minio/minio:latest
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: ${STUDIO_S3_ACCESS_KEY:-studio}
       MINIO_ROOT_PASSWORD: ${STUDIO_S3_SECRET_KEY:?set in .env}
     volumes:
       - minio_data:/data
+    ports:
+      - "127.0.0.1:9000:9000" # nginx serves it as the public storage URL
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "mc", "ready", "local"]
@@ -68,32 +103,82 @@ services:
       timeout: 3s
       retries: 10
 
+  # Creates every bucket in storage/service.py `BUCKETS`, versioned (R1.4).
   minio-init:
-    image: minio/mc:latest
+    image: pgsty/mc:RELEASE.2026-12-26T00-00-00Z
     depends_on:
       minio:
         condition: service_healthy
-    entrypoint: >
-      /bin/sh -c "
-      mc alias set local http://minio:9000 ${STUDIO_S3_ACCESS_KEY:-studio} ${STUDIO_S3_SECRET_KEY:?set in .env} &&
-      for b in datasets code runs viz exports bundles predlogs docs; do
-        mc mb --ignore-existing local/$$b;
-      done"
+    environment:
+      MINIO_ROOT_USER: ${STUDIO_S3_ACCESS_KEY:-studio}
+      MINIO_ROOT_PASSWORD: ${STUDIO_S3_SECRET_KEY:?set in .env}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        for b in datasets code runs viz exports bundles predlogs docs backups; do
+          mc mb --ignore-existing local/$$b
+          mc version enable local/$$b
+        done
     restart: "no"
 
   # Forward-only migrations as a pre-start job (idempotent; also run by deploy.yaml).
+  # After a rollback the database is newer than the image, which alembic reports
+  # as an unknown revision; that must not stop the older release from starting.
   migrate:
-    image: ${STUDIO_IMAGE_REGISTRY:-ghcr.io/your-org}/studio-api:${STUDIO_IMAGE_TAG:-latest}
-    environment: *app-env
-    command: ["alembic", "upgrade", "head"]
+    <<: *app
+    command:
+      - /bin/sh
+      - -c
+      - |
+        out=$$(alembic upgrade head 2>&1); code=$$?
+        echo "$$out"
+        case "$$code:$$out" in
+          0:*) exit 0 ;;
+          *"Can't locate revision"*) echo "Database is newer than this image (rollback): not migrating."; exit 0 ;;
+        esac
+        exit "$$code"
     depends_on:
       postgres:
         condition: service_healthy
     restart: "no"
 
+  # Root on the host in effect (it holds the Docker socket): no env_file, no
+  # secrets, no network. It never mounts the workspaces itself.
+  sandbox-broker:
+    image: *image
+    command: ["python", "-m", "studio_api.sandbox_broker"]
+    user: "0:0"
+    network_mode: none
+    cap_drop: [ALL]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # Sandboxes run the image that is deployed.
+      STUDIO_SANDBOX_IMAGE: *image
+      STUDIO_SANDBOX_WORKSPACES_VOLUME: ${COMPOSE_PROJECT_NAME}_sandbox_workspaces
+      STUDIO_SANDBOX_MEMORY_LIMIT: ${STUDIO_SANDBOX_MEMORY_LIMIT:-2g}
+      STUDIO_SANDBOX_CPU_LIMIT: ${STUDIO_SANDBOX_CPU_LIMIT:-2}
+      STUDIO_SANDBOX_PIDS_LIMIT: ${STUDIO_SANDBOX_PIDS_LIMIT:-512}
+      STUDIO_SANDBOX_TMP_SIZE: ${STUDIO_SANDBOX_TMP_SIZE:-512m}
+      STUDIO_SANDBOX_MAX_CONCURRENT: ${STUDIO_SANDBOX_MAX_CONCURRENT:-16}
+      STUDIO_SANDBOX_SERVE_MEMORY_LIMIT: ${STUDIO_SANDBOX_SERVE_MEMORY_LIMIT:-1g}
+      STUDIO_SANDBOX_CONTAINER_RUNTIME: ${STUDIO_SANDBOX_CONTAINER_RUNTIME:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - sandbox_socket:/run/studio-sandbox
+    restart: unless-stopped
+    stop_grace_period: 45s # it removes the running sandboxes first
+    healthcheck:
+      test: ["CMD", "python", "-m", "studio_api.sandbox_broker", "--check"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
   api:
-    image: ${STUDIO_IMAGE_REGISTRY:-ghcr.io/your-org}/studio-api:${STUDIO_IMAGE_TAG:-latest}
-    environment: *app-env
+    <<: [*sandboxing, *app]
     command:
       - uvicorn
       - studio_api.main:app
@@ -103,6 +188,11 @@ services:
       - "8000"
       - --workers
       - "2"
+      # From outside only nginx reaches the port, so its X-Forwarded-For is the
+      # real client address. Without this every user shares one rate limit.
+      # Containers on this network can reach it too, and could fake the address.
+      - --forwarded-allow-ips
+      - "*"
     ports:
       - "127.0.0.1:8000:8000"
     restart: unless-stopped
@@ -115,6 +205,8 @@ services:
         condition: service_completed_successfully
       migrate:
         condition: service_completed_successfully
+      sandbox-broker:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/v1/health"]
       interval: 15s
@@ -122,8 +214,9 @@ services:
       retries: 5
 
   worker:
-    image: ${STUDIO_IMAGE_REGISTRY:-ghcr.io/your-org}/studio-api:${STUDIO_IMAGE_TAG:-latest}
-    environment: *app-env
+    <<: [*sandboxing, *app]
+    # On SIGTERM the running jobs get this long to finish.
+    stop_grace_period: 2m
     command:
       - celery
       - -A
@@ -139,16 +232,19 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
       migrate:
         condition: service_completed_successfully
+      sandbox-broker:
+        condition: service_healthy
 
   # celery_app.py's beat_schedule (drift checks, the job reaper, project
   # purge, daily DB backups — R1.4) only fires if something runs `celery
   # beat` somewhere. Exactly one instance must ever run — a second beat
   # process double-fires every scheduled task.
   beat:
-    image: ${STUDIO_IMAGE_REGISTRY:-ghcr.io/your-org}/studio-api:${STUDIO_IMAGE_TAG:-latest}
-    environment: *app-env
+    <<: *app
     command:
       - celery
       - -A
@@ -179,3 +275,7 @@ volumes:
   pg_data:
   redis_data:
   minio_data:
+  sandbox_socket:
+  # Named after the project, so that a second stack on the host has its own.
+  sandbox_workspaces:
+    name: ${COMPOSE_PROJECT_NAME}_sandbox_workspaces

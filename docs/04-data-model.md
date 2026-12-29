@@ -1,4 +1,10 @@
-# PyTorch Studio AI — Data Model
+# ID-Torch — Data Model
+
+> **Design document, written 2026-07-12.** It describes the target, not what is built. For what is built today see [ARCHITECTURE.md](../ARCHITECTURE.md) and [STATUS.md](STATUS.md). The schema of record is `apps/api/src/studio_api/models/` and `apps/api/migrations/`.
+>
+> **Main differences today:** no `notifications` table; no partitioning or trigram indexes; `api_keys` has no `scopes` and always has a project; `runs` has no `hpo_trial_id`; `hpo_studies` has `dataset_version_id` and an optional `model_version_id` instead of `ml_model_id`; `conversations` store `compacted_summary` and `compacted_through_id`; `deployments` has no `runtime` column and `target` is `managed_cpu` or `download_bundle`; `refresh_tokens` also has `family_id`; extra tables `prediction_logs`, `explanations` and `layer_explainers`.
+>
+> **Object storage today:** datasets `datasets/{project}/{dataset}/{random id}/{file}` for uploads and `.../v{n}/{file}` for URL and torchvision fetches; code `code/{project}/{sha256}.json`; checkpoints `runs/{run}/checkpoints/{name}`; charts `viz/{version}/{chart}.json`; exports `exports/{deployment}/{build}/model.ts|.onnx`; bundles `bundles/{deployment}/{build}/self-host.zip|model.mar`; backups `backups/db/`. Prediction logs are in Postgres. Of the retention table, only the 30-day project purge and backup pruning were found in the code.
 
 | Field       | Value                                                                                                                                                                                 |
 |-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -160,8 +166,12 @@ deployments (
   active_build_id FK NULL, previous_build_id FK NULL   -- blue/green + rollback (FR-13.5)
 )
 
-deployment_builds ( id, deployment_id FK, image_ref TEXT, build_log_key TEXT,
-                    status ENUM(queued,building,testing,ready,failed), smoke_report JSONB )
+deployment_builds ( id, deployment_id FK, registry_version_id FK,
+                    status ENUM(queued,building,testing,ready,failed),
+                    -- export artifacts, one object-storage key each:
+                    torchscript_key, onnx_key, bundle_key (self-host zip),
+                    mar_key (TorchServe archive),
+                    signature JSONB, smoke_report JSONB (parity, latency), error )
 
 endpoint_keys ( id, deployment_id FK, name, key_hash UNIQUE, revoked_at )
 

@@ -1,10 +1,9 @@
 """Training run executor (roadmap P4.1/4.2, FR-7.1–7.5).
 
-Dev-mode sandbox: the trainer runs as a subprocess of the worker with a
-scratch workspace. This is the sandbox seam — docs/08-security.md §3
-requires container isolation in production; `settings.sandbox_mode`
-currently supports only "subprocess" and the Docker runner slots in
-behind the same interface.
+The trainer runs through the sandbox seam (`sandbox_runner`) on a scratch
+workspace: a plain subprocess of the worker by default, or an isolated
+container when `settings.sandbox_mode` is "container", which
+docs/08-security.md §3 requires in production.
 
 Pipeline per run:
   materialize workspace (model.py + train.py + config.json + data.csv)
@@ -16,17 +15,30 @@ Pipeline per run:
 import asyncio
 import contextlib
 import json
+import logging
+import math
+import re
 import sys
 import tempfile
 import uuid
+from collections import Counter, deque
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.pool import NullPool
 
+from studio_api import sandbox_runner
+from studio_api.datasets.media import AUDIO_EXTENSIONS
 from studio_api.events.service import project_channel, publish
 from studio_api.jobs.runtime import JobCancelled, JobContext, job_handler
 from studio_api.mlmodels.service import load_snapshot
@@ -42,15 +54,41 @@ from studio_api.models import (
     RunMetric,
     RunStatus,
 )
-from studio_api.sandbox_env import child_env
-from studio_api.sandbox_runner import resolve_launch
 from studio_api.settings import get_settings
 from studio_api.storage import service as storage
 from studio_api.training.environment import collect_environment
-from studio_api.training.train_script import TRAIN_IMAGE, TRAIN_TABULAR, TRAIN_TEXT
+from studio_api.training.train_script import (
+    TRAIN_AUDIO,
+    TRAIN_IMAGE,
+    TRAIN_TABULAR,
+    TRAIN_TEXT,
+)
 
 POLL_SECONDS = 0.5
 LOG_TAIL_FOR_FAILURE = 30
+LOG_LINE_MAX = 4000  # bytes kept of one output line
+# After the trainer exits, something it started can still hold its pipes open:
+# stop reading one that has been silent this long, or all of them after this
+# much reading or this many lines. Waiting for the database counts for nothing.
+DRAIN_IDLE_SECONDS = 10.0
+DRAIN_MAX_SECONDS = 120.0
+DRAIN_MAX_LINES = 200_000
+# Output is read apart from being stored. Reading waits only for a full backlog.
+LOG_BACKLOG_LINES = 2000
+LOG_BATCH_LINES = 500
+LOG_BATCH_SECONDS = 0.25
+LOG_PUBLISH_SECONDS = 5.0  # per batch: the live view is best effort
+logger = logging.getLogger("studio.training")
+
+# The states a handler may move a run out of. Anything else was decided after
+# the handler's view of the run (pause, stop, resume, reaper) and stands.
+_MAY_FOLLOW = {
+    RunStatus.starting: (RunStatus.queued, RunStatus.starting, RunStatus.running),
+    RunStatus.running: (RunStatus.starting, RunStatus.running),
+    RunStatus.stopped: (RunStatus.starting, RunStatus.running),
+    RunStatus.succeeded: (RunStatus.starting, RunStatus.running, RunStatus.paused),
+    RunStatus.failed: (RunStatus.starting, RunStatus.running, RunStatus.paused),
+}
 
 
 def _sessions() -> tuple[Any, async_sessionmaker[AsyncSession]]:
@@ -81,10 +119,123 @@ async def _resume_state(
     return int(last_epoch or 0)
 
 
+async def _known_best(
+    sessions: async_sessionmaker[AsyncSession], run_id: uuid.UUID
+) -> dict[str, Any] | None:
+    """The best score behind the stored best.pt, for a run paused by a trainer
+    that saved no progress: its summary was never written, so the metrics are
+    often all there is."""
+    async with sessions() as session:
+        run = await session.get(Run, run_id)
+        if run is not None and run.best_metric and "score" in run.best_metric:
+            return run.best_metric
+        rows = (
+            await session.execute(
+                select(RunMetric.name, RunMetric.value, RunMetric.step)
+                .where(RunMetric.run_id == run_id, RunMetric.split == MetricSplit.val)
+                .order_by(RunMetric.step)
+            )
+        ).all()
+    # The headline and its direction, as train_script.py scores them.
+    for name, metric, sign in (("accuracy", "accuracy", 1.0), ("mse", "loss", -1.0)):
+        if not any(row.name == name for row in rows):
+            continue
+        best = max((r for r in rows if r.name == metric), key=lambda r: sign * r.value)
+        return {"score": sign * best.value, "name": f"val_{name}",
+                "value": best.value, "step": best.step}
+    return None
+
+
+@contextlib.asynccontextmanager
+async def _one_handler_per_run(
+    engine: AsyncEngine, ctx: JobContext, run_id: uuid.UUID
+) -> AsyncIterator[None]:
+    """A resume can be claimed while the paused handler is still saving its
+    checkpoint; wait for it. The lock goes with the connection, so a dead
+    worker does not keep it."""
+    key = func.hashtextextended(str(run_id), 0)
+    async with engine.connect() as connection:
+        connection = await connection.execution_options(isolation_level="AUTOCOMMIT")
+        while not await connection.scalar(select(func.pg_try_advisory_lock(key))):
+            if await ctx.is_cancelled():
+                raise JobCancelled()
+            await asyncio.sleep(POLL_SECONDS)
+        yield
+
+
+def trainer_inputs(
+    version: ModelVersion,
+    dataset_version: DatasetVersion | None,
+    modality: Modality | None,
+    config: dict[str, Any],
+) -> str:
+    """Adds what the trainer needs to know about the model and data to `config`
+    (in place) and returns the train script for this kind of data."""
+    config["entrypoint"] = version.entrypoint
+    if modality in (Modality.image, Modality.audio) and dataset_version is not None:
+        config["input_shape"] = (version.shape_report or {}).get("input_shape")
+        config["classes"] = (dataset_version.schema_info or {}).get("classes") or []
+    if modality == Modality.text:
+        shape_report = version.shape_report or {}
+        config["seq_len"] = (shape_report.get("input_shape") or [32])[0]
+        config["vocab_size"] = _embedding_vocab_size(version.ir or {})
+    # R4.4: a dataset version created via "create splits" carries
+    # real {seed, fractions, strategy} metadata — train_script.py's
+    # _split_indices honors it deterministically instead of the
+    # fresh random split every run used to do, ignoring it
+    # entirely. A version with no configured splits (every
+    # dataset before this feature, and any that never called
+    # create_splits) is unaffected — splits stays unset.
+    if dataset_version is not None and dataset_version.splits:
+        config["splits"] = dataset_version.splits
+    return (
+        TRAIN_IMAGE if modality == Modality.image
+        else TRAIN_AUDIO if modality == Modality.audio
+        else TRAIN_TEXT if modality == Modality.text
+        else TRAIN_TABULAR
+    )
+
+
+def write_workspace(
+    workspace: Path, files: dict[str, str], train_script: str, config: dict[str, Any]
+) -> None:
+    """The model's code, the trainer and its config."""
+    for path, content in files.items():
+        target = workspace / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    (workspace / "train.py").write_text(train_script, encoding="utf-8")
+    (workspace / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+
+async def fetch_training_data(
+    version: DatasetVersion, modality: Modality | None, workspace: Path
+) -> None:
+    """Puts the dataset where the trainer for `modality` looks for it."""
+    if modality == Modality.image:
+        await _fetch_dataset_images(version, workspace / "images")
+    elif modality == Modality.audio:
+        await _fetch_dataset_media(version, workspace / "audio", AUDIO_EXTENSIONS)
+    elif modality == Modality.text:
+        await _fetch_dataset_text(version, workspace / "data.jsonl")
+    else:
+        await _fetch_dataset_csv(version, workspace / "data.csv")
+
+
 @job_handler("training.run")
 async def execute_training(ctx: JobContext) -> None:
     run_id = uuid.UUID(str(ctx.args["run_id"]))
     engine, sessions = _sessions()
+    try:
+        async with _one_handler_per_run(engine, ctx, run_id):
+            await _train(ctx, sessions, run_id)
+    finally:
+        await engine.dispose()
+
+
+async def _train(
+    ctx: JobContext, sessions: async_sessionmaker[AsyncSession], run_id: uuid.UUID
+) -> None:
     try:
         async with sessions() as session:
             run = await session.get(Run, run_id)
@@ -102,34 +253,20 @@ async def execute_training(ctx: JobContext) -> None:
                 if dataset_version is not None
                 else None
             )
-            is_image = dataset is not None and dataset.modality == Modality.image
-            is_text = dataset is not None and dataset.modality == Modality.text
+            modality = dataset.modality if dataset is not None else None
+            is_text = modality == Modality.text
             files = await load_snapshot(version.code_snapshot_key)
             config = dict(run.config)
             config.setdefault("seed", run.seed)
-            config["entrypoint"] = version.entrypoint
-            if is_image and dataset_version is not None:
-                config["input_shape"] = (version.shape_report or {}).get("input_shape")
-                config["classes"] = (dataset_version.schema_info or {}).get("classes") or []
-            if is_text:
-                shape_report = version.shape_report or {}
-                config["seq_len"] = (shape_report.get("input_shape") or [32])[0]
-                config["vocab_size"] = _embedding_vocab_size(version.ir or {})
-            # R4.4: a dataset version created via "create splits" carries
-            # real {seed, fractions, strategy} metadata — train_script.py's
-            # _split_indices honors it deterministically instead of the
-            # fresh random split every run used to do, ignoring it
-            # entirely. A version with no configured splits (every
-            # dataset before this feature, and any that never called
-            # create_splits) is unaffected — splits stays unset.
-            if dataset_version is not None and dataset_version.splits:
-                config["splits"] = dataset_version.splits
+            train_script = trainer_inputs(version, dataset_version, modality, config)
 
         start_epoch = await _resume_state(sessions, run_id)
         if start_epoch is not None:
             config["start_epoch"] = start_epoch
+            config["best_metric"] = await _known_best(sessions, run_id)
 
-        await _set_status(sessions, ctx, run_id, RunStatus.starting)
+        if not await _set_status(sessions, ctx, run_id, RunStatus.starting):
+            raise JobCancelled()  # stopped, or finished, before this job got here
         # R2.4: the trainer subprocess inherits this same interpreter (see
         # _run_and_stream), so this is exactly what it will run under —
         # skipped on resume, since the environment was already recorded then.
@@ -140,26 +277,20 @@ async def execute_training(ctx: JobContext) -> None:
                 )
                 await session.commit()
 
-        with tempfile.TemporaryDirectory() as workspace_str:
-            workspace = Path(workspace_str)
-            for path, content in files.items():
-                target = workspace / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
-            train_script = TRAIN_IMAGE if is_image else TRAIN_TEXT if is_text else TRAIN_TABULAR
-            (workspace / "train.py").write_text(train_script, encoding="utf-8")
-            (workspace / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with sandbox_runner.workspace() as workspace:
+            write_workspace(workspace, files, train_script, config)
             if dataset_version is not None:
-                if is_image:
-                    await _fetch_dataset_images(dataset_version, workspace / "images")
-                elif is_text:
-                    await _fetch_dataset_text(dataset_version, workspace / "data.jsonl")
-                else:
-                    await _fetch_dataset_csv(dataset_version, workspace / "data.csv")
+                await fetch_training_data(dataset_version, modality, workspace)
             if start_epoch is not None:
                 await storage.download_to(
                     "runs", _checkpoint_key(run_id, "last.pt"), str(workspace / "resume.pt")
                 )
+                # Runs paused before optimizer state was saved have none.
+                optimizer_key = _checkpoint_key(run_id, "optimizer.pt")
+                if await storage.stat_object("runs", optimizer_key) is not None:
+                    await storage.download_to(
+                        "runs", optimizer_key, str(workspace / "resume_optimizer.pt")
+                    )
                 if is_text:
                     await storage.download_to(
                         "runs",
@@ -172,7 +303,11 @@ async def execute_training(ctx: JobContext) -> None:
             if outcome == "cancelled":
                 async with sessions() as session:
                     current = await session.get(Run, run_id)
-                    is_pause = current is not None and current.status == RunStatus.paused
+                    # "queued" is a pause already resumed: that job is waiting
+                    # for this one's checkpoint.
+                    is_pause = current is not None and current.status in (
+                        RunStatus.paused, RunStatus.queued,
+                    )
                 if is_pause:
                     # Checkpoint + suspend (FR-7.3): preserve whatever epochs
                     # completed so resume_run can continue from here.
@@ -186,8 +321,21 @@ async def execute_training(ctx: JobContext) -> None:
 
             await _collect_outputs(sessions, ctx, run_id, workspace)
         await _set_status(sessions, ctx, run_id, RunStatus.succeeded)
-    finally:
-        await engine.dispose()
+    except sandbox_runner.UnsafeWorkspaceFile as exc:
+        await _record_failure(sessions, run_id, "unsafe_output", str(exc))
+        await _fail(sessions, ctx, run_id, "unsafe_output")
+
+
+async def _record_failure(
+    sessions: async_sessionmaker[AsyncSession], run_id: uuid.UUID, code: str, message: str
+) -> None:
+    async with sessions() as session:
+        await session.execute(
+            update(Run)
+            .where(Run.id == run_id, Run.status.in_(_MAY_FOLLOW[RunStatus.failed]))
+            .values(failure={"exit_code": code, "tail": [message]})
+        )
+        await session.commit()
 
 
 def _embedding_vocab_size(ir: dict[str, Any]) -> int:
@@ -214,15 +362,22 @@ async def _fetch_dataset_text(version: DatasetVersion, dest: Path) -> None:
 
 
 async def _fetch_dataset_images(version: DatasetVersion, dest: Path) -> None:
-    """Download the dataset zip and re-extract it as dest/<class>/<file>,
-    matching datasets/ingest.py's folder-per-class convention regardless
-    of how deeply the original archive nested its class folders."""
     from studio_api.datasets.ingest import IMAGE_EXTENSIONS
 
+    await _fetch_dataset_media(version, dest, IMAGE_EXTENSIONS)
+
+
+async def _fetch_dataset_media(version: DatasetVersion, dest: Path, extensions: set[str]) -> None:
+    """Download the dataset zip and re-extract its `extensions` members as
+    dest/<class>/<file>, matching datasets/ingest.py's folder-per-class
+    convention regardless of how deeply the archive nested its class folders.
+    Used for image and audio folders alike (R4.8)."""
     keys = await storage.list_keys("datasets", version.storage_prefix)
     zip_keys = [k for k in keys if k.endswith(".zip")]
     if not zip_keys:
-        raise ValueError("dataset version has no zip archive (v1 trains image-folder zips)")
+        raise ValueError(
+            "dataset version has no zip archive (training needs a folder-per-class zip)"
+        )
 
     def _extract(zip_path: Path) -> None:
         import zipfile
@@ -233,7 +388,7 @@ async def _fetch_dataset_images(version: DatasetVersion, dest: Path) -> None:
                 if info.is_dir():
                     continue
                 entry = PurePosixPath(info.filename.replace("\\", "/"))
-                if entry.suffix.lower() not in IMAGE_EXTENSIONS or len(entry.parts) < 2:
+                if entry.suffix.lower() not in extensions or len(entry.parts) < 2:
                     continue
                 # Independent re-check (defense in depth): don't assume the
                 # ingest-time validate_zip_safety gate is the only way a
@@ -253,6 +408,59 @@ async def _fetch_dataset_images(version: DatasetVersion, dest: Path) -> None:
         await asyncio.to_thread(_extract, zip_path)
 
 
+def _printable(raw: bytes | bytearray) -> str:
+    # Postgres takes no NUL, in text or in JSONB.
+    return raw.decode(errors="replace").replace("\x00", "\ufffd").rstrip()
+
+
+class _Pipe:
+    """One of the trainer's pipes. close() ends it as if at EOF, so that what
+    was already read is still handed on."""
+
+    def __init__(self, stream: asyncio.StreamReader) -> None:
+        self._stream = stream
+        self._read: asyncio.Task[bytes] | None = None
+        self.closed = False
+        self.blocked = False  # the pump is waiting for room in the backlog
+        self.silent_since: float | None = None  # set while waiting for output
+
+    async def read(self, size: int) -> bytes:
+        if self.closed:
+            return b""
+        self.silent_since = asyncio.get_running_loop().time()
+        self._read = asyncio.create_task(self._stream.read(size))
+        try:
+            await asyncio.wait([self._read])
+            return b"" if self._read.cancelled() else self._read.result()
+        finally:
+            self.silent_since = None
+            self._read.cancel()
+
+    def close(self) -> None:
+        self.closed = True
+        if self._read is not None:
+            self._read.cancel()
+
+
+async def _log_lines(stream: "asyncio.StreamReader | _Pipe") -> AsyncIterator[str]:
+    """The stream's lines, however they are written: read in chunks (readline
+    gives up at 64 KiB), each cut at LOG_LINE_MAX, and of a line redrawn with
+    \\r (a progress bar) only the last state."""
+    line, drawn = bytearray(), b""
+    while chunk := await stream.read(65536):
+        for part in re.split(rb"([\r\n])", chunk):
+            if part == b"\n":
+                yield _printable(line or drawn)
+                line, drawn = bytearray(), b""
+            elif part == b"\r":
+                if line:
+                    drawn, line = bytes(line), bytearray()
+            else:
+                line += part[: LOG_LINE_MAX - len(line)]
+    if line or drawn:
+        yield _printable(line or drawn)
+
+
 async def _run_and_stream(
     ctx: JobContext,
     sessions: async_sessionmaker[AsyncSession],
@@ -265,76 +473,144 @@ async def _run_and_stream(
     # both subprocess mode (cwd=workspace) and container mode (the image's
     # -w /workspace) — an absolute host path here would point nowhere
     # inside a container, which only ever sees the workspace at /workspace.
-    metrics_path = workspace / "metrics.jsonl"
-    launch = resolve_launch(
-        workspace, [sys.executable, "train.py"], {"PYTHONUNBUFFERED": "1"}
-    )
+    try:
+        launch = sandbox_runner.resolve_launch(
+            workspace, [sys.executable, "train.py"], {"PYTHONUNBUFFERED": "1"}
+        )
+    except sandbox_runner.SandboxUnavailable as exc:
+        await _record_failure(sessions, run_id, "sandbox_unavailable", str(exc))
+        return "sandbox_unavailable"
     process = await asyncio.create_subprocess_exec(
         *launch.argv,
         cwd=launch.cwd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=child_env(launch.extra_env),
+        env=launch.env(),
     )
-    await _set_status(sessions, ctx, run_id, RunStatus.running)
+    pumps: list[asyncio.Task[None]] = []
+    writer: asyncio.Task[None] | None = None
+    # (stream, line), then None once nothing more will come
+    backlog: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue(LOG_BACKLOG_LINES)
 
-    # A resumed run appends to the same run_logs (run_id, seq) space rather
-    # than restarting it, so continue the sequence from where it left off.
-    async with sessions() as session:
-        log_seq = (
-            await session.scalar(select(func.max(RunLog.seq)).where(RunLog.run_id == run_id)) or 0
-        )
-    metrics_offset = 0
-    stdout_lines: list[str] = []
-    stderr_lines: list[str] = []
+    async def finish_log(writer: asyncio.Task[None]) -> None:
+        await backlog.put(None)
+        await asyncio.shield(writer)  # a cancel must not drop lines
 
-    async def pump(stream: asyncio.StreamReader | None, name: str, sink: list[str]) -> None:
-        nonlocal log_seq
-        if stream is None:
-            return
+    try:
+        await _set_status(sessions, ctx, run_id, RunStatus.running)
+
+        # A resumed run appends to the same run_logs (run_id, seq) space rather
+        # than restarting it, so continue the sequence from where it left off.
+        async with sessions() as session:
+            log_seq = (
+                await session.scalar(
+                    select(func.max(RunLog.seq)).where(RunLog.run_id == run_id)
+                )
+                or 0
+            )
+        metrics_offset = 0
+        stdout_lines: deque[str] = deque(maxlen=LOG_TAIL_FOR_FAILURE)
+        stderr_lines: deque[str] = deque(maxlen=LOG_TAIL_FOR_FAILURE)
+        lines_read = 0
+        pipes: list[_Pipe] = []
+
+        async def pump(pipe: _Pipe, name: str, tail: deque[str]) -> None:
+            nonlocal lines_read
+            async for line in _log_lines(pipe):
+                tail.append(line)
+                lines_read += 1
+                pipe.blocked = backlog.full()
+                await backlog.put((name, line))
+                pipe.blocked = False
+
+        writer = asyncio.create_task(_store_logs(sessions, ctx, run_id, backlog, log_seq))
+        for stream, name, kept in (
+            (process.stdout, "stdout", stdout_lines),
+            (process.stderr, "stderr", stderr_lines),
+        ):
+            if stream is not None:
+                pipes.append(_Pipe(stream))
+                pumps.append(asyncio.create_task(pump(pipes[-1], name, kept)))
+
+        cancelled = False
         while True:
-            raw = await stream.readline()
-            if not raw:
-                return
-            line = raw.decode(errors="replace").rstrip()
-            sink.append(line)
-            log_seq += 1
-            await _append_log(sessions, ctx, run_id, log_seq, name, line)
+            metrics_offset = await _ingest_metrics(
+                sessions, ctx, run_id, workspace, metrics_offset
+            )
+            for task in pumps:
+                if task.done():
+                    task.result()  # nobody reading a pipe would hang the trainer
+            if process.returncode is not None:
+                break
+            if await ctx.is_cancelled():
+                cancelled = True
+                await sandbox_runner.stop(process, launch)
+                break
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(process.wait(), timeout=POLL_SECONDS)
 
-    pumps = [
-        asyncio.create_task(pump(process.stdout, "stdout", stdout_lines)),
-        asyncio.create_task(pump(process.stderr, "stderr", stderr_lines)),
-    ]
-
-    cancelled = False
-    while True:
-        metrics_offset = await _ingest_metrics(sessions, ctx, run_id, metrics_path, metrics_offset)
-        if process.returncode is not None:
-            break
-        if await ctx.is_cancelled():
-            cancelled = True
-            process.terminate()
-            try:
-                await asyncio.wait_for(process.wait(), timeout=10)
-            except TimeoutError:
-                process.kill()
-            break
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(process.wait(), timeout=POLL_SECONDS)
-
-    await process.wait()
-    await asyncio.gather(*pumps)
-    await _ingest_metrics(sessions, ctx, run_id, metrics_path, metrics_offset)
+        await process.wait()
+        loop = asyncio.get_running_loop()
+        exited = checked = loop.time()
+        reading = 0.0
+        lines_at_exit = lines_read
+        left = set(pumps)
+        while left:
+            done, left = await asyncio.wait(left, timeout=min(DRAIN_IDLE_SECONDS / 4, 1.0))
+            for task in done:
+                task.result()
+            now = loop.time()
+            if not any(pipe.blocked for pipe in pipes):
+                reading += now - checked
+            checked = now
+            too_much = (
+                reading > DRAIN_MAX_SECONDS or lines_read - lines_at_exit > DRAIN_MAX_LINES
+            )
+            for pipe, task in zip(pipes, pumps, strict=True):
+                if task.done() or pipe.closed:
+                    continue
+                since = pipe.silent_since
+                if too_much or (
+                    since is not None and now - max(since, exited) >= DRAIN_IDLE_SECONDS
+                ):
+                    logger.warning(
+                        "run %s: output pipe still open after the trainer exited", run_id
+                    )
+                    pipe.close()
+        await finish_log(writer)
+        await _ingest_metrics(sessions, ctx, run_id, workspace, metrics_offset)
+    except BaseException:
+        # Whatever went wrong, the trainer must not outlive its handler.
+        await sandbox_runner.stop(process, launch)
+        await process.wait()
+        # A failed pump ends this at once; otherwise let the last output in.
+        if pumps:
+            await asyncio.wait(pumps, timeout=10, return_when=asyncio.FIRST_EXCEPTION)
+        for task in pumps:
+            task.cancel()
+        await asyncio.gather(*pumps, return_exceptions=True)
+        if writer is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(finish_log(writer), timeout=10)
+            writer.cancel()  # still storing after that: the database is stuck
+            await asyncio.gather(writer, return_exceptions=True)
+        raise
 
     if cancelled:
         return "cancelled"
     if process.returncode != 0:
+        unavailable = sandbox_runner.launch_failure(
+            launch, process.returncode or 0, "\n".join(stderr_lines)
+        )
+        if unavailable:
+            await _record_failure(sessions, run_id, "sandbox_unavailable", unavailable)
+            return "sandbox_unavailable"
         # Preserve the tail for the failure record (FR-9.1 capture).
-        tail = (stderr_lines or stdout_lines)[-LOG_TAIL_FOR_FAILURE:]
+        tail = list(stderr_lines or stdout_lines)
         async with sessions() as session:
             await session.execute(
                 update(Run)
-                .where(Run.id == run_id)
+                .where(Run.id == run_id, Run.status.in_(_MAY_FOLLOW[RunStatus.failed]))
                 .values(failure={"exit_code": process.returncode, "tail": tail})
             )
             await session.commit()
@@ -345,13 +621,14 @@ async def _ingest_metrics(
     sessions: async_sessionmaker[AsyncSession],
     ctx: JobContext,
     run_id: uuid.UUID,
-    path: Path,
+    workspace: Path,
     offset: int,
 ) -> int:
     def _read_lines() -> list[str]:
-        if not path.exists():
-            return []
-        return path.read_text(encoding="utf-8").splitlines()
+        raw = sandbox_runner.read_output(workspace, "metrics.jsonl")
+        # "replace": a poll can land halfway through a multi-byte character.
+        # Whole lines only: a half-written one is counted once it is finished.
+        return [] if raw is None else raw.decode("utf-8", errors="replace").split("\n")[:-1]
 
     lines = await asyncio.to_thread(_read_lines)
     if not lines:
@@ -359,26 +636,32 @@ async def _ingest_metrics(
     new = lines[offset:]
     if not new:
         return offset
-    rows: list[RunMetric] = []
+    # Keyed: a resume that replays or repeats an epoch overwrites it.
+    rows: dict[tuple[MetricSplit, str, int], dict[str, Any]] = {}
     points: list[dict[str, Any]] = []
     for line in new:
         try:
             item = json.loads(line)
-            rows.append(
-                RunMetric(
-                    run_id=run_id,
-                    split=MetricSplit(item["split"]),
-                    name=str(item["name"])[:64],
-                    step=int(item["step"]),
-                    value=float(item["value"]),
-                )
-            )
+            split, name = MetricSplit(item["split"]), str(item["name"])[:64]
+            step, value = int(item["step"]), float(item["value"])
+            if not math.isfinite(value):
+                continue  # NaN cannot be published or served as JSON
+            rows[(split, name, step)] = {
+                "run_id": run_id, "split": split, "name": name, "step": step, "value": value
+            }
             points.append(item)
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, TypeError):
             continue
     if rows:
         async with sessions() as session:
-            session.add_all(rows)
+            statement = insert(RunMetric)
+            await session.execute(
+                statement.on_conflict_do_update(
+                    index_elements=["run_id", "split", "name", "step"],
+                    set_={"value": statement.excluded["value"]},
+                ),
+                list(rows.values()),
+            )
             await session.commit()
         if ctx.project_id is not None:
             await publish(
@@ -389,23 +672,71 @@ async def _ingest_metrics(
     return len(lines)
 
 
+async def _store_logs(
+    sessions: async_sessionmaker[AsyncSession],
+    ctx: JobContext,
+    run_id: uuid.UUID,
+    backlog: "asyncio.Queue[tuple[str, str] | None]",
+    seq: int,
+) -> None:
+    """Number and store the backlog in batches, until it yields None. Never
+    stops on a failed write: the readers would fill up and stall the trainer."""
+    lost: Counter[str] = Counter()
+    ended = False
+    while not ended:
+        item = await backlog.get()
+        if item is not None and backlog.qsize() < LOG_BATCH_LINES - 1:
+            await asyncio.sleep(LOG_BATCH_SECONDS)  # let a batch build up
+        rows: list[dict[str, Any]] = []
+        while True:
+            if item is None:
+                ended = True
+                break
+            seq += 1
+            rows.append({"run_id": run_id, "seq": seq, "stream": item[0], "line": item[1]})
+            if len(rows) >= LOG_BATCH_LINES or backlog.empty():
+                break
+            item = backlog.get_nowait()
+        if not rows:
+            continue
+        try:
+            await _append_log(sessions, ctx, run_id, rows)
+        except Exception:  # noqa: BLE001
+            if not lost:
+                logger.warning("could not log output of run %s", run_id, exc_info=True)
+            lost.update(row["stream"] for row in rows)
+    for name, count in lost.items():
+        logger.warning("run %s: %d %s lines were not logged", run_id, count, name)
+
+
 async def _append_log(
     sessions: async_sessionmaker[AsyncSession],
     ctx: JobContext,
     run_id: uuid.UUID,
-    seq: int,
-    stream: str,
-    line: str,
+    rows: list[dict[str, Any]],
 ) -> None:
     async with sessions() as session:
-        session.add(RunLog(run_id=run_id, seq=seq, stream=stream, line=line[:4000]))
+        await session.execute(insert(RunLog), rows)
         await session.commit()
-    if ctx.project_id is not None:
-        await publish(
-            project_channel(ctx.project_id),
-            "run.log",
-            {"run_id": str(run_id), "seq": seq, "stream": stream, "line": line[:500]},
-        )
+    if ctx.project_id is None:
+        return
+    channel = project_channel(ctx.project_id)
+
+    async def announce() -> None:
+        for row in rows:
+            await publish(
+                channel,
+                "run.log",
+                {"run_id": str(run_id), "seq": row["seq"], "stream": row["stream"],
+                 "line": row["line"][:500]},
+            )
+
+    with contextlib.suppress(TimeoutError):  # stored: only the live view misses out
+        await asyncio.wait_for(announce(), LOG_PUBLISH_SECONDS)
+
+
+def _not_json(constant: str) -> float:
+    raise ValueError(f"{constant} cannot be stored")  # JSONB takes no NaN
 
 
 async def _collect_outputs(
@@ -414,43 +745,74 @@ async def _collect_outputs(
     run_id: uuid.UUID,
     workspace: Path,
 ) -> None:
-    outputs = workspace / "outputs"
-    summary_path = outputs / "summary.json"
-    best: dict[str, Any] | None = None
-    if summary_path.exists():
-        try:
-            best = json.loads(summary_path.read_text())["best"]
-        except (ValueError, KeyError):
-            best = None
-
-    async with sessions() as session:
-        run = await session.get(Run, run_id)
-        assert run is not None
-        for name in ("best.pt", "last.pt", "vocab.json"):
-            artifact_file = outputs / name
-            if not artifact_file.exists():
-                continue
-            key = f"{run_id}/checkpoints/{name}"
-            await storage.upload_file("runs", key, str(artifact_file))
-            session.add(
-                Artifact(
-                    project_id=run.project_id,
-                    run_id=run_id,
-                    kind="vocab" if name == "vocab.json" else "checkpoint",
-                    storage_key=key,
-                    size_bytes=artifact_file.stat().st_size,
-                    meta={"filename": name},
-                )
+    with tempfile.TemporaryDirectory() as trusted_str:
+        trusted = Path(trusted_str)
+        # Read and copy out everything before uploading anything, so that one
+        # rejected file leaves nothing behind.
+        best: dict[str, Any] | None = None
+        summary = sandbox_runner.read_output(workspace, "outputs/summary.json")
+        if summary is not None:
+            try:
+                best = json.loads(summary, parse_constant=_not_json)["best"]
+            except (ValueError, KeyError):
+                best = None
+        copies: dict[str, Path] = {}
+        # Uploaded in this order, and a worker can die between any two.
+        # last.pt is what makes a run resumable (_resume_state), so what a
+        # resume needs goes first; optimizer.pt holds the best weights and
+        # rewrites best.pt from them, so it goes ahead of best.pt.
+        for name in ("vocab.json", "audio_features.json", "optimizer.pt", "best.pt", "last.pt"):
+            copy = await asyncio.to_thread(
+                sandbox_runner.copy_output, workspace, f"outputs/{name}", trusted
             )
-        if best is not None:
-            prev = run.best_metric
-            # `score` is direction-normalized by train_script.py (higher is
-            # always better), so a resumed segment's best only overwrites
-            # the pre-pause best if it's a genuine improvement.
-            if prev is None or best.get("score", float("-inf")) > prev.get("score", float("-inf")):
-                run.best_metric = best
-                session.add(run)
-        await session.commit()
+            if copy is not None:
+                copies[name] = copy
+
+        async with sessions() as session:
+            run = await session.get(Run, run_id)
+            assert run is not None
+            # audio_features.json: the audio trainer's input recipe (R4.8), kept
+            # beside the checkpoint because the model is meaningless without it.
+            # optimizer.pt is resume state, not a model: it needs its own kind so
+            # nothing picks it up as a checkpoint.
+            kinds = {
+                "vocab.json": "vocab",
+                "audio_features.json": "preprocessing",
+                "optimizer.pt": "optimizer",
+            }
+            for name, artifact_file in copies.items():
+                key = f"{run_id}/checkpoints/{name}"
+                await storage.upload_file("runs", key, str(artifact_file))
+                size = artifact_file.stat().st_size
+                # One row for one object, or the quota counts it at every pause.
+                existing = await session.scalar(
+                    select(Artifact)
+                    .where(Artifact.run_id == run_id, Artifact.storage_key == key)
+                    .limit(1)
+                )
+                if existing is not None:
+                    existing.size_bytes = size
+                    continue
+                session.add(
+                    Artifact(
+                        project_id=run.project_id,
+                        run_id=run_id,
+                        kind=kinds.get(name, "checkpoint"),
+                        storage_key=key,
+                        size_bytes=size,
+                        meta={"filename": name},
+                    )
+                )
+            if best is not None:
+                prev = run.best_metric
+                # `score` is direction-normalized by train_script.py (higher is
+                # always better), so a resumed segment's best only overwrites
+                # the pre-pause best if it's a genuine improvement.
+                worst = float("-inf")
+                if prev is None or best.get("score", worst) > prev.get("score", worst):
+                    run.best_metric = best
+                    session.add(run)
+            await session.commit()
 
 
 async def _set_status(
@@ -458,21 +820,29 @@ async def _set_status(
     ctx: JobContext,
     run_id: uuid.UUID,
     status: RunStatus,
-) -> None:
+) -> bool:
+    """False, and nothing said, if the run has moved on (_MAY_FOLLOW)."""
     values: dict[str, Any] = {"status": status}
     if status == RunStatus.running:
         values["started_at"] = datetime.now(UTC)
     if status in (RunStatus.succeeded, RunStatus.failed, RunStatus.stopped):
         values["finished_at"] = datetime.now(UTC)
     async with sessions() as session:
-        await session.execute(update(Run).where(Run.id == run_id).values(**values))
+        moved = await session.execute(
+            update(Run)
+            .where(Run.id == run_id, Run.status.in_(_MAY_FOLLOW[status]))
+            .values(**values)
+        )
         await session.commit()
+    if not getattr(moved, "rowcount", 0):
+        return False
     if ctx.project_id is not None:
         await publish(
             project_channel(ctx.project_id),
             "run.status",
             {"run_id": str(run_id), "status": status.value},
         )
+    return True
 
 
 async def _fail(
@@ -481,13 +851,17 @@ async def _fail(
     run_id: uuid.UUID,
     exit_code: int | str,
 ) -> None:
-    await _set_status(sessions, ctx, run_id, RunStatus.failed)
+    if not await _set_status(sessions, ctx, run_id, RunStatus.failed):
+        return
     async with sessions() as session:
         run = await session.get(Run, run_id)
         if run is not None and run.failure is None:
             run.failure = {"exit_code": exit_code}
             session.add(run)
             await session.commit()
+
+    if exit_code == "sandbox_unavailable":
+        return  # the platform's fault: nothing in the run to diagnose
 
     # AI Debugger (FR-9): enqueue a diagnosis for the failure. Rule-based
     # classification runs even without a key; the LLM explanation is gated.

@@ -16,10 +16,15 @@ built here.
 """
 
 import asyncio
+import contextlib
 import io
+import socket
 import tempfile
+import threading
+import time
 import uuid
 import zipfile
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -30,9 +35,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from studio_api import quotas
 from studio_api.datasets.ingest import IngestError
 from studio_api.datasets.service import ALLOWED_EXTENSIONS, MAX_DATASET_BYTES
-from studio_api.jobs.runtime import JobContext, job_handler
+from studio_api.jobs.runtime import JobCancelled, JobContext, job_handler
 from studio_api.jobs.service import enqueue_job
 from studio_api.models import Dataset, DatasetVersion, VersionStatus
+from studio_api.safe_http import BlockedURLError, public_client
 from studio_api.storage import service as storage
 
 # Small, well-known, consistently (image, label)-shaped — a deliberately
@@ -41,7 +47,11 @@ from studio_api.storage import service as storage
 # generic path can't guess (and some have no `download=True` support at all).
 SUPPORTED_TORCHVISION_DATASETS = ("MNIST", "FashionMNIST", "KMNIST", "CIFAR10", "CIFAR100")
 
-DOWNLOAD_TIMEOUT_SECONDS = 300.0
+DOWNLOAD_TIMEOUT_SECONDS = 300.0  # one connect or read
+# The whole download. A 10 GB file needs about 12 Mbit/s to finish in this.
+DOWNLOAD_DEADLINE_SECONDS = 2 * 60 * 60.0
+WATCH_SECONDS = 2.0  # how often the deadline and the job's cancel are checked
+MAX_FILENAME_BYTES = 150
 
 
 def _sessions() -> tuple[Any, async_sessionmaker[AsyncSession]]:
@@ -62,15 +72,44 @@ async def _mark_failed(
             await session.commit()
 
 
+def _fetch_failure(exc: Exception) -> str:
+    """What the version shows. Transport errors carry addresses and socket
+    detail from the server's side, so those are not repeated."""
+    if isinstance(exc, IngestError | BlockedURLError):
+        return str(exc)
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"the server answered {exc.response.status_code}."
+    if isinstance(exc, httpx.TooManyRedirects):
+        return "too many redirects."
+    if isinstance(exc, OSError):  # names a path on the worker
+        return "the downloaded file could not be saved."
+    return "the server could not be reached or the download was interrupted."
+
+
 def _filename_from_url(url: str, content_type: str | None) -> str:
     name = Path(urlsplit(url).path).name
     if name and "." in name:
+        suffix = Path(name).suffix
+        if suffix.lower() in ALLOWED_EXTENSIONS:  # otherwise refused anyway
+            room = MAX_FILENAME_BYTES - len(suffix)
+            stem = name.removesuffix(suffix).encode()[:room].decode(errors="ignore")
+            return stem + suffix
         return name
     ext = {
         "text/csv": ".csv",
         "application/json": ".json",
         "application/x-ndjson": ".jsonl",
         "application/zip": ".zip",
+        "audio/wav": ".wav",
+        "audio/x-wav": ".wav",
+        "audio/mpeg": ".mp3",
+        "audio/flac": ".flac",
+        "video/mp4": ".mp4",
+        "video/webm": ".webm",
+        "video/quicktime": ".mov",
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/webp": ".webp",
     }.get((content_type or "").split(";")[0].strip(), "")
     return f"data{ext or '.csv'}"
 
@@ -123,24 +162,105 @@ async def fetch_from_url(ctx: JobContext) -> None:
 
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                local_path = await asyncio.to_thread(_download_url_sync, url, Path(tmp))
+                local_path = await _download(url, Path(tmp), ctx.is_cancelled)
                 await ctx.report_progress(0.5)
                 object_key = f"{project_id}/{dataset_id}/v{ver_num}/{local_path.name}"
                 await _finish_fetch(sessions, version_id, project_id, local_path, object_key)
-        except (httpx.HTTPError, IngestError) as exc:
-            await _mark_failed(sessions, version_id, f"Could not fetch {url}: {exc}")
+        except (httpx.HTTPError, httpx.InvalidURL, IngestError, OSError) as exc:
+            message = f"Could not fetch {url}: {_fetch_failure(exc)}"
+            await _mark_failed(sessions, version_id, message)
     finally:
         await engine.dispose()
 
 
-def _download_url_sync(url: str, workspace: Path) -> Path:
+class _Abort:
+    """Stops a download from another thread. Shutting its socket down wakes a
+    read that a slow server could otherwise keep alive forever, whether it is
+    dripping the TLS handshake, the headers or the body."""
+
+    def __init__(self) -> None:
+        self.stopped = False
+        self._sockets: list[socket.socket] = []
+        self._lock = threading.Lock()
+
+    def trace(self, event: str, info: dict[str, Any]) -> None:
+        """httpcore's trace hook, the one place that hands over the socket."""
+        if event == "connection.connect_tcp.complete":
+            # A duplicate: TLS takes the original socket over before its
+            # handshake, and this one still reaches the same connection.
+            sock = info["return_value"].get_extra_info("socket").dup()
+            with self._lock:
+                self._sockets.append(sock)
+            if self.stopped:
+                self.stop()
+
+    def close(self) -> None:
+        with self._lock:
+            for sock in self._sockets:
+                sock.close()
+            self._sockets.clear()
+
+    def stop(self) -> None:
+        with self._lock:
+            self.stopped = True
+            for sock in self._sockets:
+                with contextlib.suppress(OSError):  # already closed
+                    sock.shutdown(socket.SHUT_RDWR)
+
+
+async def _download(
+    url: str, workspace: Path, is_cancelled: Callable[[], Awaitable[bool]]
+) -> Path:
+    """`_download_url_sync` under a total deadline and the job's cancel."""
+    abort = _Abort()
+    deadline = time.monotonic() + DOWNLOAD_DEADLINE_SECONDS
+    task = asyncio.create_task(asyncio.to_thread(_download_url_sync, url, workspace, abort))
+    cancelled = False
+    try:
+        while not (await asyncio.wait({task}, timeout=WATCH_SECONDS))[0]:
+            if time.monotonic() > deadline:
+                abort.stop()
+            elif await is_cancelled():
+                cancelled = True
+                abort.stop()
+    except BaseException:  # never leave the thread downloading with no watcher
+        abort.stop()
+        raise
+    finally:
+        if task.done():
+            abort.close()
+        else:
+            task.add_done_callback(lambda _: abort.close())
+    if abort.stopped:
+        task.exception()  # whatever the cut connection caused, if anything
+        if cancelled:
+            raise JobCancelled()
+        raise IngestError("the download took too long.")
+    return task.result()
+
+
+def _download_url_sync(url: str, workspace: Path, abort: _Abort | None = None) -> Path:
     """Sync by design (run via asyncio.to_thread), matching this codebase's
     own convention for anything that mixes network/disk I/O with CPU work
     (training/executor.py, explain/predict.py) rather than hand-rolling
     async file writes alongside an async HTTP stream."""
-    client = httpx.Client(follow_redirects=True, timeout=DOWNLOAD_TIMEOUT_SECONDS)
-    with client, client.stream("GET", url) as response:
+    abort = abort or _Abort()
+    client = public_client(timeout=DOWNLOAD_TIMEOUT_SECONDS)
+    # No compression: a few hundred bytes of it can expand past any limit
+    # before the size check below sees the first chunk.
+    with client, client.stream(
+        "GET",
+        url,
+        headers={"Accept-Encoding": "identity"},
+        extensions={"trace": abort.trace},
+    ) as response:
         response.raise_for_status()
+        encoding = response.headers.get("content-encoding", "").strip().lower()
+        if encoding not in ("", "identity"):
+            raise IngestError(
+                f"the server compressed the file (Content-Encoding: {encoding[:40]}) "
+                "although asked not to. Use a URL that serves it as it is."
+            )
         content_type = response.headers.get("content-type")
         filename = _filename_from_url(url, content_type)
         suffix = Path(filename).suffix.lower()
@@ -152,7 +272,9 @@ def _download_url_sync(url: str, workspace: Path) -> Path:
         local_path = workspace / filename
         size = 0
         with open(local_path, "wb") as fh:
-            for chunk in response.iter_bytes():
+            for chunk in response.iter_raw():
+                if abort.stopped:
+                    break
                 size += len(chunk)
                 if size > MAX_DATASET_BYTES:
                     raise IngestError("Download exceeds the 10 GB dataset size limit.")

@@ -38,7 +38,7 @@ export default async function Home() {
     <main className="flex flex-1 flex-col items-center justify-center gap-10 px-6 py-24">
       <div className="text-center">
         <p className="mb-3 text-sm font-medium tracking-widest text-primary uppercase">
-          PyTorch Studio AI
+          ID-Torch
         </p>
         <h1 className="max-w-2xl text-4xl font-semibold tracking-tight text-fg sm:text-5xl">
           The intelligent operating system for{" "}

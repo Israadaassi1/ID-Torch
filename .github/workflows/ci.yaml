@@ -42,12 +42,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # GH service containers can't override the image command, which
-      # minio/minio needs — run it as a plain container instead.
+      # MinIO needs — run it as a plain container instead.
       - name: Start MinIO
         run: |
           docker run -d --name minio -p 9000:9000 \
             -e MINIO_ROOT_USER=studio -e MINIO_ROOT_PASSWORD=studio-secret \
-            minio/minio server /data
+            pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data
           timeout 60 bash -c 'until curl -sf http://localhost:9000/minio/health/live; do sleep 1; done'
       - uses: astral-sh/setup-uv@v5
         with:
@@ -68,6 +68,14 @@ jobs:
         run: uv run mypy
       - name: Pytest
         run: uv run pytest -q
+      - name: Container sandbox tests (real Docker)
+        # Skipped in the run above: they need an image with `python` in it,
+        # and the sandbox never pulls one itself.
+        env:
+          STUDIO_TEST_SANDBOX_IMAGE: python:3.12-slim
+        run: |
+          docker pull "$STUDIO_TEST_SANDBOX_IMAGE"
+          uv run pytest -q tests/test_sandbox_container.py
       - name: OpenAPI contract diff
         run: uv run python scripts/check_openapi_contract.py
       - name: Dependency vulnerability scan
@@ -103,9 +111,9 @@ jobs:
         # postcss) with no independently-patchable version this project
         # controls — gating on those would keep this red until Next.js
         # itself re-vendors them, for CVEs this repo can't act on. critical
-        # is 0 today (verified after bumping next to 16.3.8, which fixed
-        # the one critical/real runtime CVE here, a Next.js image-optimization
-        # SSRF) and dev-only tooling (eslint-plugin-import, tailwindcss) is
+        # was 0 on 2026-12-29, after bumping next to 16.4.6 and vite to 8.1.7.
+        # vite is a direct devDependency only to hold that version: Sentry
+        # brings it in as a peer. Dev-only tooling (eslint-plugin-import, tailwindcss) is
         # excluded by --prod since those never ship to users.
         run: pnpm audit --audit-level=critical --prod
 
@@ -146,7 +154,7 @@ jobs:
         run: |
           docker run -d --name minio -p 9000:9000 \
             -e MINIO_ROOT_USER=studio -e MINIO_ROOT_PASSWORD=studio-secret \
-            minio/minio server /data
+            pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data
           timeout 60 bash -c 'until curl -sf http://localhost:9000/minio/health/live; do sleep 1; done'
       - uses: astral-sh/setup-uv@v5
         with:

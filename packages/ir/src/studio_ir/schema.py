@@ -4,11 +4,14 @@ v1 scope: sequential chains of the supported layer set (docs/01-srs.md
 Appendix A), plus composite Sequential/Residual/Concat blocks (R4.6):
 `Add`/`Concat` nodes may take 2+ inputs, letting a branch split off an
 earlier node and merge back later (a ResNet-style skip connection, or a
-channel-concat block). This is deliberately short of general DAG graphs
-or an opaque custom-module node (both still open) — every node, merge or
-not, still names its input(s) by id by referencing already-declared
-nodes, so the graph is always a DAG by construction (no cycle check
-needed) and always has one linear declaration order to generate code in.
+channel-concat block). Plus the opaque `Custom` node (R4.6, FR-5.4): a
+layer whose implementation the IR cannot express, so that one
+hand-written module no longer costs a model its entire diagram. This is
+deliberately short of general DAG graphs (still open) — every node,
+merge or not, still names its input(s) by id by referencing
+already-declared nodes, so the graph is always a DAG by construction (no
+cycle check needed) and always has one linear declaration order to
+generate code in.
 """
 
 import keyword
@@ -76,6 +79,18 @@ class ModelIR(BaseModel):
                     f"Node {node.id!r} ({node.type}) has unknown parameters: {unknown}."
                 )
 
+            if node.type == CUSTOM_LAYER_TYPE:
+                name = node.params.get("class_name")
+                if not isinstance(name, str) or not CUSTOM_CLASS_NAME.fullmatch(name):
+                    raise IrValidationError(
+                        f"Node {node.id!r} (Custom) needs a class_name that is a "
+                        f"Python name or dotted path (got {name!r})."
+                    )
+                if len(name) > 120:
+                    raise IrValidationError(
+                        f"Node {node.id!r} (Custom) has an implausibly long class_name."
+                    )
+
             if node.type in MERGE_LAYER_TYPES:
                 # A merge node always combines already-computed branches —
                 # "the raw model input" isn't one of `declared`, by design:
@@ -113,6 +128,13 @@ class ModelIR(BaseModel):
         for node in self.nodes:
             if node.id != self.output and node.id not in used:
                 raise IrValidationError(f"Node {node.id!r} is never used by a later node.")
+
+
+    def has_custom_nodes(self) -> bool:
+        """True when any node is opaque, which makes this IR **lossy**: it
+        describes the model's structure but not all of its implementation.
+        Codegen refuses such an IR, and the source stays authoritative."""
+        return any(node.type == CUSTOM_LAYER_TYPE for node in self.nodes)
 
 
 class LayerSpec(BaseModel):
@@ -170,6 +192,15 @@ LAYER_SPECS: dict[str, LayerSpec] = {
     # their own — codegen renders them as a plain tensor expression in
     # forward() rather than a self.<id> = nn.<Type>(...) line.
     "Add": LayerSpec(),
+    # The opaque custom-module node (R4.6, FR-5.4). Carries the callable's
+    # name exactly as the source wrote it (`MyBlock`, `nn.Conv3d`,
+    # `blocks.Residual`) and deliberately *not* its constructor arguments:
+    # those are precisely what the IR could not represent, and a node that
+    # recorded half of them would invite codegen to reconstruct the layer
+    # wrongly rather than refuse. Produced only by `parse_model_code`, for
+    # the direction that matters: a model with one hand-written block keeps
+    # a real diagram for the rest of its layers instead of showing none.
+    "Custom": LayerSpec(required=["class_name"]),
     # `dim` is the axis to concatenate along in *batchless* shape-space
     # (e.g. 0 for channel-concat on a (C, H, W) feature map) — codegen
     # adds 1 for the real batched tensor, the same convention Flatten's
@@ -189,6 +220,14 @@ LAYER_SPECS: dict[str, LayerSpec] = {
 # Layer types that merge 2+ branches back together instead of taking exactly
 # one input — see validate_structure and the comment on LAYER_SPECS["Add"].
 MERGE_LAYER_TYPES = {"Add", "Concat"}
+
+CUSTOM_LAYER_TYPE = "Custom"
+
+# A dotted Python attribute path, which is all a custom layer's name can
+# legitimately be. Validated rather than trusted because the value comes
+# from parsing user source and is rendered in the diagram: free text here
+# would put arbitrary source into a label.
+CUSTOM_CLASS_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 
 # These layer types are always rendered batch-first (our tensor convention
 # throughout the platform, which PyTorch does not default to) — forced at

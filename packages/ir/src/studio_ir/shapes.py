@@ -8,7 +8,13 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from studio_ir.schema import MERGE_LAYER_TYPES, IrValidationError, LayerNode, ModelIR
+from studio_ir.schema import (
+    CUSTOM_LAYER_TYPE,
+    MERGE_LAYER_TYPES,
+    IrValidationError,
+    LayerNode,
+    ModelIR,
+)
 
 Shape = tuple[int, ...]
 
@@ -20,15 +26,23 @@ class ShapeError(ValueError):
 class NodeReport(BaseModel):
     id: str
     type: str
-    output_shape: list[int]
-    param_count: int
+    # None means genuinely unknown, which happens from an opaque `Custom`
+    # node onward (R4.6, FR-5.4). Deliberately not a placeholder shape: a
+    # fabricated number here would flow into the cost report and the
+    # builder's footer as though it had been inferred.
+    output_shape: list[int] | None
+    param_count: int | None
 
 
 class ShapeReport(BaseModel):
     input_shape: list[int]
     nodes: list[NodeReport]
-    output_shape: list[int]
+    output_shape: list[int] | None
+    # The sum of the *known* parameter counts only, which is why `complete`
+    # travels with it — a total that silently omits an opaque block's
+    # weights must not be read as the model's parameter count.
     total_params: int
+    complete: bool = True
 
 
 def _pair(value: Any) -> tuple[int, int]:
@@ -342,28 +356,53 @@ def infer_merge_node(node: LayerNode, shapes: list[Shape]) -> tuple[Shape, int]:
 def build_shape_report(ir: ModelIR) -> ShapeReport:
     ir.validate_structure()
     model_input: Shape = tuple(int(d) for d in ir.input_shape)
-    shapes_by_id: dict[str, Shape] = {}
+    # A missing entry means "unknown", which is why this is Shape | None
+    # rather than a dict that simply lacks the key: a node downstream of an
+    # opaque block has a *known* answer — that its input is unknowable —
+    # and that has to propagate rather than look like a lookup bug.
+    shapes_by_id: dict[str, Shape | None] = {}
     nodes: list[NodeReport] = []
     total = 0
     for node in ir.nodes:
-        if node.type in MERGE_LAYER_TYPES:
+        shape: Shape | None
+        params: int | None
+        if node.type == CUSTOM_LAYER_TYPE:
+            # The whole point of the opaque node: its output shape and its
+            # weight count are both unknowable from the source alone.
+            shape, params = None, None
+        elif node.type in MERGE_LAYER_TYPES:
             branch_shapes = [shapes_by_id[i] for i in node.inputs]
-            shape, params = infer_merge_node(node, branch_shapes)
+            if any(s is None for s in branch_shapes):
+                shape, params = None, None
+            else:
+                shape, params = infer_merge_node(
+                    node, [s for s in branch_shapes if s is not None]
+                )
         else:
             in_shape = model_input if not node.inputs else shapes_by_id[node.inputs[0]]
-            shape, params = infer_node(node, in_shape)
+            if in_shape is None:
+                # Unknown in, unknown out. Inference cannot resume after an
+                # opaque node, so everything downstream of one is unknown
+                # too — not an error, just not knowable.
+                shape, params = None, None
+            else:
+                shape, params = infer_node(node, in_shape)
 
         shapes_by_id[node.id] = shape
-        total += params
+        total += params or 0
         nodes.append(
             NodeReport(
-                id=node.id, type=node.type, output_shape=list(shape), param_count=params
+                id=node.id,
+                type=node.type,
+                output_shape=None if shape is None else list(shape),
+                param_count=params,
             )
         )
     output_shape = shapes_by_id[ir.output]
     return ShapeReport(
         input_shape=list(ir.input_shape),
         nodes=nodes,
-        output_shape=list(output_shape),
+        output_shape=None if output_shape is None else list(output_shape),
         total_params=total,
+        complete=all(n.output_shape is not None for n in nodes),
     )

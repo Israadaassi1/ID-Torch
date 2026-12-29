@@ -18,6 +18,7 @@ from studio_api.datasets.splits import (
     stratified_counts,
     stratified_splits,
 )
+from studio_api.storage import service as storage
 from studio_api.training.train_script import TRAIN_TABULAR
 from test_datasets import create_dataset, upload_and_complete
 
@@ -60,6 +61,53 @@ async def test_splits_create_new_immutable_version(client: httpx.AsyncClient) ->
         )
         assert r.status_code == 200
         assert r.json()["summary"]["num_rows"] == 4
+
+
+async def test_split_versions_serve_the_charts_of_their_source(
+    client: httpx.AsyncClient,
+) -> None:
+    csv = b"a,b,label\n" + b"".join(f"{i},{i * i},{'xy'[i % 2]}\n".encode() for i in range(12))
+    body = {
+        "train": {"fraction": 0.8},
+        "val": {"fraction": 0.1},
+        "test": {"fraction": 0.1},
+        "seed": 7,
+    }
+    async with client, httpx.AsyncClient() as raw:
+        user = await make_user(client, "splitcharts")
+        pid = await make_project(client, user)
+        dataset = await create_dataset(client, user["headers"], pid, "charted")
+        r = await upload_and_complete(client, user["headers"], dataset["id"], "d.csv", csv)
+        ids = [r.json()["id"]]
+        for _ in range(2):  # a split, then a split of the split
+            r = await client.post(
+                f"/api/v1/dataset-versions/{ids[-1]}/splits", json=body, headers=user["headers"]
+            )
+            assert r.status_code == 201, r.text
+            ids.append(r.json()["id"])
+
+        async def chart(version_id: str, key: str) -> httpx.Response:
+            url = f"/api/v1/dataset-versions/{version_id}/viz/{key}"
+            return await client.get(url, headers=user["headers"])
+
+        r = await client.get(
+            f"/api/v1/dataset-versions/{ids[-1]}/analysis", headers=user["headers"]
+        )
+        keys = [c["key"] for c in r.json()["viz_manifest"]["charts"]]
+        assert "feature_projection" in keys
+        for version_id in ids:
+            for key in keys:
+                r = await chart(version_id, key)
+                assert r.status_code == 307, r.text
+                stored = await raw.get(r.headers["location"])
+                assert stored.status_code == 200, stored.text
+                assert stored.json()["key"] == key
+
+        r = await chart(ids[-1], "no_such_chart")
+        assert r.status_code == 404
+        assert r.json()["error"]["code"] == "resource.not_found"
+        await storage.delete_object("viz", f"{ids[0]}/{keys[0]}.json")
+        assert (await chart(ids[-1], keys[0])).status_code == 404
 
 
 async def test_split_fraction_validation(client: httpx.AsyncClient) -> None:

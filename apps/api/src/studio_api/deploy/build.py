@@ -4,29 +4,34 @@ TorchScript + ONNX, validate parity, then flip the endpoint to healthy
 
 import asyncio
 import json
+import subprocess
 import sys
 import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from studio_api import sandbox_runner
 from studio_api.deploy import bundle
 from studio_api.deploy.build_script import EXPORT_SCRIPT
 from studio_api.events.service import emit
-from studio_api.jobs.runtime import JobContext, job_handler
+from studio_api.jobs import abandoned
+from studio_api.jobs.runtime import JobCancelled, JobContext, job_handler
 from studio_api.mlmodels.service import load_snapshot
 from studio_api.models import (
     BuildStatus,
     Deployment,
     DeploymentBuild,
     DeployStatus,
+    Job,
+    JobStatus,
     ModelVersion,
     RegistryVersion,
 )
-from studio_api.sandbox_env import child_env
+from studio_api.settings import get_settings
 from studio_api.storage import service as storage
 from studio_api.training.executor import _embedding_vocab_size
 
@@ -37,6 +42,10 @@ def _sessions() -> tuple[Any, async_sessionmaker[AsyncSession]]:
     return make()
 
 
+# A build in one of these is over; running its job again must change nothing.
+_FINISHED = (BuildStatus.ready, BuildStatus.failed)
+
+
 @job_handler("build.deployment")
 async def build_deployment(ctx: JobContext) -> None:
     build_id = uuid.UUID(str(ctx.args["build_id"]))
@@ -44,6 +53,8 @@ async def build_deployment(ctx: JobContext) -> None:
     try:
         try:
             await _build(ctx, sessions, build_id)
+        except JobCancelled:
+            raise  # the job runtime closes out the build and the deployment
         except Exception as exc:  # noqa: BLE001 — surface build errors as data
             import traceback
 
@@ -60,7 +71,7 @@ async def _build(
 ) -> None:
     async with sessions() as session:
         build = await session.get(DeploymentBuild, build_id)
-        if build is None:
+        if build is None or build.status in _FINISHED:  # superseded, or a re-run
             return
         deployment = await session.get(Deployment, build.deployment_id)
         registry_version = await session.get(
@@ -86,10 +97,13 @@ async def _build(
         await _fail_build(sessions, ctx, build_id, "registry version has no checkpoint")
         return
 
+    await _stop_if_cancelled(ctx)
     await _set_build(sessions, build_id, BuildStatus.building)
 
-    with tempfile.TemporaryDirectory() as ws_str:
-        workspace = Path(ws_str)
+    # `trusted` is never visible to the sandbox: what export.py wrote is copied
+    # there before it is read, and nothing is written back into the workspace.
+    with sandbox_runner.workspace() as workspace, tempfile.TemporaryDirectory() as trusted_str:
+        trusted = Path(trusted_str)
         (workspace / "outputs").mkdir()
         for path, content in files.items():
             target = workspace / path
@@ -107,8 +121,10 @@ async def _build(
         )
         (workspace / "export.py").write_text(EXPORT_SCRIPT, encoding="utf-8")
 
+        await _stop_if_cancelled(ctx)
         await _set_build(sessions, build_id, BuildStatus.testing)
         report, stderr = await _run_export(workspace)
+        await _stop_if_cancelled(ctx)
         if report is None or not report.get("ok"):
             await _fail_build(
                 sessions, ctx, build_id,
@@ -116,12 +132,20 @@ async def _build(
             )
             return
 
+        ts_path = await asyncio.to_thread(
+            sandbox_runner.copy_output, workspace, "outputs/model.ts", trusted
+        )
+        onnx_path = await asyncio.to_thread(
+            sandbox_runner.copy_output, workspace, "outputs/model.onnx", trusted
+        )
+        if ts_path is None:
+            await _fail_build(sessions, ctx, build_id, "export wrote no outputs/model.ts")
+            return
+
         ts_key = f"{build.deployment_id}/{build_id}/model.ts"
-        ts_path = workspace / "outputs" / "model.ts"
         await storage.upload_file("exports", ts_key, str(ts_path))
         onnx_key: str | None = None
-        onnx_path = workspace / "outputs" / "model.onnx"
-        if onnx_path.exists():
+        if onnx_path is not None:
             onnx_key = f"{build.deployment_id}/{build_id}/model.onnx"
             await storage.upload_file("exports", onnx_key, str(onnx_path))
 
@@ -140,43 +164,66 @@ async def _build(
             slug=deployment.slug,
             model_bytes=ts_path.read_bytes(),
             signature=signature,
-            onnx_bytes=onnx_path.read_bytes() if onnx_path.exists() else None,
+            onnx_bytes=onnx_path.read_bytes() if onnx_path is not None else None,
         )
-        bundle_path = workspace / "outputs" / "self-host.zip"
+        bundle_path = trusted / "self-host.zip"
         bundle_path.write_bytes(bundle_bytes)
         await storage.upload_file("bundles", bundle_key, str(bundle_path))
 
+        # R3.3, FR-13.2: a TorchServe `.mar` for an operator who already
+        # runs TorchServe. Built from the same TorchScript artifact as the
+        # bundle above, so all three download routes (raw artifact, bundle,
+        # archive) describe the same model by construction.
+        mar_key = f"{build.deployment_id}/{build_id}/model.mar"
+        mar_path = trusted / "model.mar"
+        mar_path.write_bytes(
+            bundle.build_mar(
+                model_name=deployment.slug.replace("-", "_"),
+                model_bytes=ts_path.read_bytes(),
+                signature=signature,
+            )
+        )
+        await storage.upload_file("bundles", mar_key, str(mar_path))
+
     await _ready_and_activate(
         sessions, ctx, build_id, deployment.id, project_id,
-        ts_key, onnx_key, bundle_key, signature, report,
+        ts_key, onnx_key, bundle_key, mar_key, signature, report,
     )
+
+
+async def _stop_if_cancelled(ctx: JobContext) -> None:
+    if await ctx.is_cancelled():
+        raise JobCancelled()
 
 
 async def _run_export(workspace: Path) -> tuple[dict[str, Any] | None, str]:
-    process = await asyncio.create_subprocess_exec(
-        sys.executable, "export.py", str(workspace),
-        cwd=str(workspace),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        # export.py imports the user's model code: no credentials in its environment.
-        env=child_env(),
-    )
-    stdout_b, stderr_b = await process.communicate()
-    stderr = stderr_b.decode(errors="replace")
-    if process.returncode != 0:
-        return None, stderr
-    for line in reversed(stdout_b.decode(errors="replace").splitlines()):
+    # export.py imports the user's model code, so it goes through the sandbox
+    # seam. "." and not the workspace's host path, which a container never sees.
+    launch = sandbox_runner.resolve_launch(workspace, [sys.executable, "export.py", "."])
+    timeout = get_settings().export_timeout_seconds
+    try:
+        proc = await asyncio.to_thread(
+            sandbox_runner.run, launch, timeout=timeout, encoding="utf-8"
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"export timed out after {timeout}s"
+    if proc.returncode != 0:
+        return None, proc.stderr
+    for line in reversed(proc.stdout.splitlines()):
         if line.startswith("STUDIO_EXPORT_REPORT "):
-            return json.loads(line[len("STUDIO_EXPORT_REPORT "):]), stderr
-    return None, stderr
+            return json.loads(line[len("STUDIO_EXPORT_REPORT "):]), proc.stderr
+    return None, proc.stderr
 
 
 async def _set_build(
     sessions: async_sessionmaker[AsyncSession], build_id: uuid.UUID, status: BuildStatus
 ) -> None:
     async with sessions() as session:
+        # Never revives a finished build: superseded, or activated by an earlier run.
         await session.execute(
-            update(DeploymentBuild).where(DeploymentBuild.id == build_id).values(status=status)
+            update(DeploymentBuild)
+            .where(DeploymentBuild.id == build_id, DeploymentBuild.status.not_in(_FINISHED))
+            .values(status=status)
         )
         await session.commit()
 
@@ -191,26 +238,21 @@ async def _fail_build(
         build = await session.get(DeploymentBuild, build_id)
         if build is None:
             return
-        build.status = BuildStatus.failed
-        build.error = error[:2000]
-        session.add(build)
-        deployment = await session.get(Deployment, build.deployment_id)
-        # A failed FIRST build fails the deployment; a failed re-deploy must
-        # fall back to the still-healthy previous build rather than leaving
-        # `redeploy()`'s `deploying` status stuck forever — `_load_active`
-        # (the serving path) refuses to serve anything but `healthy`, so
-        # without this an endpoint with a perfectly good previous build
-        # would 503 indefinitely after any failed redeploy (R3.2).
-        if deployment is not None:
-            deployment.status = (
-                DeployStatus.failed if deployment.active_build_id is None
-                else DeployStatus.healthy
-            )
-            session.add(deployment)
-        project_id = deployment.project_id if deployment else None
+        # Deployment before build, the order rollback and the cutover lock in.
+        await session.get(Deployment, build.deployment_id, with_for_update=True)
+        await session.refresh(build)  # a rollback may have committed meanwhile
+        finished = build.status in _FINISHED
+        if not finished:
+            build.status = BuildStatus.failed
+            build.error = error[:2000]
+            session.add(build)
         deployment_id = build.deployment_id
+        await abandoned.release_deployment(session, deployment_id, build.created_at)
+        project_id = await session.scalar(
+            select(Deployment.project_id).where(Deployment.id == deployment_id)
+        )
         await session.commit()
-    if project_id is not None:
+    if project_id is not None and not finished:
         await emit(
             None, event="deployment.status_changed", project_id=project_id,
             payload={"deployment_id": str(deployment_id), "status": "build_failed"},
@@ -227,28 +269,64 @@ async def _ready_and_activate(
     ts_key: str,
     onnx_key: str | None,
     bundle_key: str,
+    mar_key: str,
     signature: dict[str, Any],
     report: dict[str, Any],
 ) -> None:
     async with sessions() as session:
+        # Locked until the cutover commits: a cancel either lands before this
+        # read and stops the activation, or waits and finds the job finished.
+        job_status = await session.scalar(
+            select(Job.status).where(Job.id == ctx.job_id).with_for_update()
+        )
+        # failed: the reaper gave up on this handler and closed out the build.
+        if job_status in (JobStatus.cancelled, JobStatus.failed):
+            raise JobCancelled()
+        # Locked too: a stop or rollback lands before this, or after the cutover.
+        deployment = await session.get(Deployment, deployment_id, with_for_update=True)
+        # Read under that lock, so a rollback's "superseded" is seen.
         build = await session.get(DeploymentBuild, build_id)
-        deployment = await session.get(Deployment, deployment_id)
         assert build is not None and deployment is not None
+        if build.status in _FINISHED:
+            return
         build.status = BuildStatus.ready
         build.torchscript_key = ts_key
         build.onnx_key = onnx_key
         build.bundle_key = bundle_key
+        build.mar_key = mar_key
         build.signature = signature
         build.smoke_report = report
         session.add(build)
+        # A newer request that already activated wins, however long this one
+        # took. Read under the deployment lock, which its cutover held.
+        newer = await session.scalar(
+            select(DeploymentBuild.id)
+            .where(
+                DeploymentBuild.deployment_id == deployment_id,
+                DeploymentBuild.created_at > build.created_at,
+                DeploymentBuild.status == BuildStatus.ready,
+            )
+            .limit(1)
+        )
+        if newer is not None:
+            build.status = BuildStatus.failed
+            build.error = "Superseded: a newer build was activated while this one ran."
+            await abandoned.release_deployment(session, deployment_id, build.created_at)
+            await session.commit()
+            return
         # Blue/green cutover: the previous active becomes previous_build.
         deployment.previous_build_id = deployment.active_build_id
         deployment.active_build_id = build.id
-        deployment.status = DeployStatus.healthy
+        deployment.registry_version_id = build.registry_version_id
+        # Stopped during the build: take the new build, stay off. Redeploying a
+        # stopped endpoint starts it, but that reads "building" here.
+        if deployment.status != DeployStatus.stopped:
+            deployment.status = DeployStatus.healthy
+        status = deployment.status.value
         session.add(deployment)
         await session.commit()
     await emit(
         None, event="deployment.status_changed", project_id=project_id,
-        payload={"deployment_id": str(deployment_id), "status": "healthy"},
+        payload={"deployment_id": str(deployment_id), "status": status},
         record_activity=False,
     )

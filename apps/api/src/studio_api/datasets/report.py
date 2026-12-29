@@ -38,7 +38,7 @@ class DatasetReport(BaseModel):
     )
 
 
-SYSTEM_PROMPT = """You are the dataset analyst inside PyTorch Studio AI, writing for a user \
+SYSTEM_PROMPT = """You are the dataset analyst inside ID-Torch, writing for a user \
 who just uploaded a dataset and is about to train a PyTorch model on it.
 
 Rules:

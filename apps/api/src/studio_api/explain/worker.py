@@ -35,13 +35,13 @@ import asyncio
 import json
 import subprocess
 import sys
-import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from studio_api import sandbox_runner
 from studio_api.explain.explain_script import EXPLAIN_SCRIPT
 from studio_api.jobs.runtime import JobContext, job_handler
 from studio_api.mlmodels.service import load_snapshot
@@ -54,8 +54,6 @@ from studio_api.models import (
     ModelVersion,
     RegistryVersion,
 )
-from studio_api.sandbox_env import child_env
-from studio_api.sandbox_runner import resolve_launch
 from studio_api.settings import get_settings
 from studio_api.storage import service as storage
 
@@ -89,22 +87,19 @@ def _run_explain_script(workspace: Path, inputs: dict[str, Any]) -> dict[str, An
     itself rather than later, anonymously, as a reaped job."""
     (workspace / "inputs.json").write_text(json.dumps(inputs, default=str), encoding="utf-8")
     (workspace / "explain_runner.py").write_text(EXPLAIN_SCRIPT, encoding="utf-8")
-    launch = resolve_launch(workspace, [sys.executable, "explain_runner.py"])
+    launch = sandbox_runner.resolve_launch(workspace, [sys.executable, "explain_runner.py"])
     timeout = get_settings().explain_timeout_seconds
     try:
-        proc = subprocess.run(
-            launch.argv, cwd=launch.cwd, capture_output=True, text=True,
-            timeout=timeout, env=child_env(launch.extra_env),
-        )
+        proc = sandbox_runner.run(launch, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError(f"explanation timed out after {timeout}s") from exc
 
-    result_path = workspace / "result.json"
-    if proc.returncode != 0 or not result_path.exists():
+    raw = sandbox_runner.read_output(workspace, "result.json") if proc.returncode == 0 else None
+    if raw is None:
         detail = proc.stderr[-MAX_STDERR_CHARS:].strip() or f"exit code {proc.returncode}"
         raise RuntimeError(f"the model's own code failed during explanation: {detail}")
 
-    result: dict[str, Any] = json.loads(result_path.read_text(encoding="utf-8"))
+    result: dict[str, Any] = json.loads(raw.decode("utf-8"))
     if result.get("validation_error"):
         # Re-raised as the ValueError it was before the subprocess conversion,
         # so `compute_explanation` records the same "ValueError: ..." text.
@@ -166,11 +161,16 @@ async def _run(
 
         method = explanation.method
         modality = dataset.modality or Modality.tabular
-        valid_methods = METHODS_BY_MODALITY.get(modality, TABULAR_METHODS)
-        if method not in valid_methods:
+        valid_methods = METHODS_BY_MODALITY.get(modality)
+        if valid_methods is None or method not in valid_methods:
             explanation.status = ExplanationStatus.failed
+            # An audio/video model used to fall through to the tabular
+            # methods and then fail on "requires a tabular dataset", which
+            # blamed the wrong thing (R4.8).
             explanation.error = (
-                f"{method!r} does not apply to a {modality.value} dataset "
+                f"Explanations aren't available for {modality.value} datasets yet."
+                if valid_methods is None
+                else f"{method!r} does not apply to a {modality.value} dataset "
                 f"(valid here: {sorted(valid_methods)})"
             )
             session.add(explanation)
@@ -186,8 +186,7 @@ async def _run(
             (dataset_version.schema_info or {}).get("label_column") or "label"
         )
 
-    with tempfile.TemporaryDirectory() as tmp:
-        workspace = Path(tmp)
+    with sandbox_runner.workspace() as workspace:
         for path, content in files.items():
             target = workspace / path
             target.parent.mkdir(parents=True, exist_ok=True)

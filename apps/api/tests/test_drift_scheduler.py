@@ -22,4 +22,6 @@ def test_beat_fires_the_drift_scheduler_hourly() -> None:
 
 def test_monitored_statuses_are_exactly_the_traffic_serving_ones() -> None:
     # building/deploying: no live traffic yet. stopped/failed: none any more.
-    assert (DeployStatus.healthy, DeployStatus.degraded) == _MONITORED_STATUSES
+    assert set(_MONITORED_STATUSES) == {
+        DeployStatus.healthy, DeployStatus.deploying, DeployStatus.degraded,
+    }

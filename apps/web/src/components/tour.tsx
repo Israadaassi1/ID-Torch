@@ -90,8 +90,10 @@ export function Tour({ onDone }: { onDone: () => void }) {
     const width = 320;
     const gap = 12;
     if (!rect) return { top: 80, left: 80 };
-    let top = step.placement === "right" ? rect.top : rect.bottom + gap;
-    let left = step.placement === "right" ? rect.right + gap : rect.left;
+    // On a phone the rail is a full-width strip: no room beside it, so go below.
+    const beside = step.placement === "right" && rect.right + gap + width <= window.innerWidth;
+    let top = beside ? rect.top : rect.bottom + gap;
+    let left = beside ? rect.right + gap : rect.left;
     if (typeof window !== "undefined") {
       left = Math.min(left, window.innerWidth - width - 16);
       top = Math.min(top, window.innerHeight - 220);

@@ -3,6 +3,7 @@
 /endpoints/{slug}/...               — serving plane (endpoint-key auth)
 """
 
+import math
 import uuid
 from datetime import datetime
 from typing import Annotated, Any
@@ -109,6 +110,8 @@ class BuildResponse(BaseModel):
     smoke_report: dict[str, Any] | None
     has_torchscript: bool
     has_onnx: bool
+    # R3.3: a TorchServe archive exists for this build.
+    has_mar: bool = False
 
     @classmethod
     def from_build(cls, build: DeploymentBuild) -> "BuildResponse":
@@ -121,6 +124,7 @@ class BuildResponse(BaseModel):
             smoke_report=build.smoke_report,
             has_torchscript=bool(build.torchscript_key),
             has_onnx=bool(build.onnx_key),
+            has_mar=bool(build.mar_key),
         )
 
 
@@ -252,6 +256,23 @@ async def download_torchscript(
     return RedirectResponse(url, status_code=307)
 
 
+@router.get("/deployments/{deployment_id}/builds/{build_id}/mar")
+async def download_mar(
+    deployment_id: uuid.UUID, build_id: uuid.UUID, user: CurrentUser, session: Session
+) -> RedirectResponse:
+    """R3.3, FR-13.2: the TorchServe model archive for one build.
+
+    Per-build rather than active-build-only, like the TorchScript and ONNX
+    routes above and unlike the self-host bundle: an operator registering a
+    model with TorchServe may well want the archive for the build they
+    already validated, not whichever one happens to be serving now."""
+    key = await _resolve_build_artifact(
+        session, deployment_id, build_id, user.id, "mar_key", "TorchServe archive"
+    )
+    url = storage.presign_get("bundles", key, download_name="model.mar")
+    return RedirectResponse(url, status_code=307)
+
+
 @router.get("/deployments/{deployment_id}/builds/{build_id}/onnx")
 async def download_onnx(
     deployment_id: uuid.UUID, build_id: uuid.UUID, user: CurrentUser, session: Session
@@ -350,7 +371,8 @@ async def _load_active(session: AsyncSession, slug: str) -> tuple[Deployment, De
     deployment = await session.scalar(select(Deployment).where(Deployment.slug == slug))
     if deployment is None:
         raise ApiError("resource.not_found", "Endpoint not found.", 404)
-    if deployment.status != DeployStatus.healthy or deployment.active_build_id is None:
+    serving = deploy_service.SERVING_STATUSES
+    if deployment.status not in serving or deployment.active_build_id is None:
         raise ApiError("resource.conflict", f"Endpoint is {deployment.status.value}.", 503)
     build = await session.get(DeploymentBuild, deployment.active_build_id)
     if build is None or not build.torchscript_key:
@@ -381,6 +403,14 @@ async def endpoint_openapi(slug: str, session: Session) -> dict[str, Any]:
 
     _deployment, build = await _load_active(session, slug)
     return build_endpoint_openapi(slug, build.signature, get_settings().api_base_url)
+
+
+def _storable(value: Any) -> Any:
+    """The request as the prediction log can keep it: JSONB has no NaN or
+    Infinity, and a rejected request must still be logged."""
+    if isinstance(value, list):
+        return [_storable(item) for item in value]
+    return value if math.isfinite(value) else None
 
 
 @serving.post("/endpoints/{slug}/predict")
@@ -419,19 +449,31 @@ async def endpoint_predict(
                 {"retry_after_seconds": decision.retry_after_seconds},
             )
 
+    # Nothing to write yet: don't hold a database connection while the model runs.
+    deployment_id, sampling_rate = deployment.id, deployment.sampling_rate
+    build_id, torchscript_key = build.id, build.torchscript_key
+    signature = build.signature or {}
+    await session.commit()
+
     started = time.perf_counter()
     is_error = False
     result: dict[str, Any] = {}
     try:
-        dtype = (build.signature or {}).get("dtype", "float32")
-        result = await inference.predict(build.id, build.torchscript_key, body.inputs, dtype)
+        result = await inference.predict(
+            build_id,
+            torchscript_key,
+            body.inputs,
+            signature.get("dtype", "float32"),
+            signature.get("input_shape"),
+        )
     except Exception:  # noqa: BLE001 — record the error before surfacing
         is_error = True
         raise
     finally:
-        latency_ms = (time.perf_counter() - started) * 1000
+        waited = inference.start_wait_seconds.get()
+        latency_ms = max(0.0, time.perf_counter() - started - waited) * 1000
         await log_prediction(
-            session, deployment.id, body.inputs, result, latency_ms, is_error,
-            deployment.sampling_rate,
+            session, deployment_id, _storable(body.inputs), result, latency_ms, is_error,
+            sampling_rate,
         )
     return result

@@ -2,9 +2,8 @@
 
 Not a separate identity: a key always resolves back to its owning user
 (authenticate_api_key), so it can never grant more than that user's own
-current ProjectMember role on the one project it's scoped to — enforced at
-the auth layer (auth/deps.py + projects/deps.py), transparently to every
-existing project-scoped route."""
+current ProjectMember role on the one project it's scoped to — enforced for
+every route at once by projects/scope.py."""
 
 import hashlib
 import secrets

@@ -46,6 +46,9 @@ class PredictSampleRequest(BaseModel):
     # (e.g. SendMessageRequest.content, agent/router.py).
     image_base64: str | None = Field(default=None, max_length=8_000_000)
     text: str | None = Field(default=None, max_length=20_000)
+    # R4.8: one PCM WAV clip, same budget as an image (~6 MB is ~3 min of
+    # 16 kHz mono — far more than a classifier's window reads).
+    audio_base64: str | None = Field(default=None, max_length=8_000_000)
     # FR-11.5: opt-in — Grad-CAM/saliency/attention each add a real extra
     # pass, and not every model has the layer each one needs (a Conv2d for
     # grad_cam, a TransformerEncoderLayer for attention), so this stays

@@ -79,7 +79,7 @@ def compute_config_diff(runs: list[Run]) -> list[ConfigDiff]:
     return diffs
 
 
-SYSTEM_PROMPT = """You are the experiment analyst inside PyTorch Studio AI, comparing \
+SYSTEM_PROMPT = """You are the experiment analyst inside ID-Torch, comparing \
 training runs for the user.
 
 Rules:

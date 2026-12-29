@@ -177,3 +177,13 @@ describe("formatAxisValue", () => {
     expect(formatAxisValue(12)).toBe("12");
   });
 });
+
+describe("parallelModel best trial", () => {
+  it("is never a pruned one, whose value is only where it was cut off", () => {
+    const model = parallelModel(
+      [trial(0, { lr: 0.1 }, 0.9, "pruned"), trial(1, { lr: 0.2 }, 0.8, "complete")],
+      "maximize",
+    );
+    expect(model.lines.filter((l) => l.isBest).map((l) => l.number)).toEqual([1]);
+  });
+});

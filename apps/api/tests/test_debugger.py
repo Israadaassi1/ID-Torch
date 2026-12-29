@@ -6,6 +6,7 @@ key, LLM-refined with a stubbed key.
 """
 
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -16,16 +17,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from helpers import make_project, make_user
 from studio_api.agent import llm_client
 from studio_api.agent.llm_client import LlmUsage
-from studio_api.models import Diagnosis
+from studio_api.models import Conversation, Diagnosis, Message, MessageRole, Run
 from studio_api.training.debugger import (
     Fix,
     RunDiagnosis,
     build_fixes,
     classify_error,
+    post_diagnosis_message,
 )
 from test_datasets import create_dataset, upload_and_complete
 
 # --- Layer 1: rule-based classifier (pure) ----------------------------------
+
+
+def test_nan_validation_loss_is_a_data_problem_not_a_learning_rate_one() -> None:
+    result = classify_error(
+        ["training diverged: validation loss is nan/inf at epoch 1 (look for missing or "
+         "infinite values in the validation rows)"],
+        exit_code=1,
+    )
+    assert result.slug == "config_error"
+    assert "validation data" in result.title
+    assert result.config_patch_fn is None
 
 
 @pytest.mark.parametrize(
@@ -335,3 +348,35 @@ async def test_apply_fix_relaunches_with_the_patched_config(
             f"/api/v1/runs/{run_id}/apply-fix", json={"fix_index": 9}, headers=user["headers"]
         )
         assert r.status_code == 422, r.text
+
+
+async def test_a_diagnosis_reads_back_after_the_message_before_it(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """The clock can step back: the diagnosis goes through add_message like the rest."""
+    async with client:
+        user = await make_user(client, "stepped")
+        pid = await make_project(client, user)
+        r = await client.post(f"/api/v1/projects/{pid}/conversations", headers=user["headers"])
+        conversation = await db_session.get(Conversation, uuid.UUID(r.json()["id"]))
+        assert conversation is not None
+        db_session.add(
+            Message(
+                conversation_id=conversation.id,
+                role=MessageRole.user,
+                content=[{"type": "text", "text": "earlier"}],
+                created_at=datetime.now(UTC) + timedelta(seconds=30),
+            )
+        )
+        await db_session.commit()
+
+        await post_diagnosis_message(
+            db_session,
+            Run(project_id=uuid.UUID(pid), name="r1"),
+            Diagnosis(root_cause="bad label", explanation_md="No such column.", fixes=[]),
+        )
+
+        r = await client.get(
+            f"/api/v1/conversations/{conversation.id}/messages", headers=user["headers"]
+        )
+        assert [m["role"] for m in r.json()] == ["user", "assistant"]

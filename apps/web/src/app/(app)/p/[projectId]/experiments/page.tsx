@@ -1,15 +1,16 @@
 "use client";
 
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion } from "motion/react";
 import { useParams } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
 import { CompareResults } from "@/components/compare-results";
 import { LiveRegion } from "@/components/live-region";
 import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
+import { studioSocket } from "@/lib/ws";
 
 const STATUS_TONE: Record<string, Tone> = {
   queued: "default",
@@ -33,6 +34,15 @@ export default function ExperimentsPage() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [nlResult, setNlResult] = useState<Run[] | null>(null);
   const [comparing, setComparing] = useState(false);
+  const queryClient = useQueryClient();
+
+  useEffect(() => {
+    return studioSocket.subscribe(`project:${projectId}`, (envelope) => {
+      if (envelope.event === "run.status" || envelope.event === "run.created") {
+        void queryClient.invalidateQueries({ queryKey: ["runs", projectId] });
+      }
+    });
+  }, [projectId, queryClient]);
 
   const runs = useQuery({
     queryKey: ["runs", projectId],
@@ -45,7 +55,11 @@ export default function ExperimentsPage() {
     },
   });
 
-  const rows = nlResult ?? runs.data ?? [];
+  // Search results are a snapshot: show each match as the live list has it.
+  const rows =
+    nlResult?.map((found) => runs.data?.find((r) => r.id === found.id) ?? found) ??
+    runs.data ??
+    [];
 
   function toggle(id: string) {
     setSelected((prev) => {

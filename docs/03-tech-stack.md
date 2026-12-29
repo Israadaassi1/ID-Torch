@@ -1,4 +1,8 @@
-# PyTorch Studio AI — Technology Stack
+# ID-Torch — Technology Stack
+
+> **Design document, written 2026-07-12.** It describes the target, not what is built. For what is built today see [ARCHITECTURE.md](../ARCHITECTURE.md) and [STATUS.md](STATUS.md).
+>
+> **Listed below but not in the code today:** shadcn/ui, React Flow, Recharts, uPlot, TanStack Table, react-hook-form, Zod, Shiki, authlib, testcontainers, the SDK Tool Runner, server-side compaction, torchaudio, timm, transformers, datasets, torchmetrics, umap-learn, evidently, TensorRT, pyarrow, Turborepo, pre-commit, husky, `apps/workers`, `packages/studio-sdk`, `packages/ui`, `templates/`. PyTorch is the CPU-only build. Redis is not used as a Celery result backend, and `run_metrics` is not partitioned.
 
 | Field    | Value                                                                                         |
 |----------|-----------------------------------------------------------------------------------------------|
@@ -14,7 +18,7 @@
 
 | Concern                           | Choice                                 | Version     | Rationale |
 |-----------------------------------|----------------------------------------|-------------|---|
-| Framework                         | **Next.js (App Router)** + React       | 15.x / 19.x | Streaming SSR for landing/auth, SPA workspace, best-in-class DX |
+| Framework                         | **Next.js (App Router)** + React       | 16.x / 19.x | Streaming SSR for landing/auth, SPA workspace, best-in-class DX |
 | Language                          | TypeScript (strict)                    | 5.x         | Type safety end-to-end |
 | Styling                           | Tailwind CSS                           | 4.x         | Utility-first, design tokens via CSS variables |
 | Component base                    | shadcn/ui (Radix primitives)           | latest      | Accessible primitives, fully ownable code |

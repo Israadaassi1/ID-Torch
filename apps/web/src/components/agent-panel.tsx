@@ -18,7 +18,7 @@ import {
   pickConversation,
   saveSelectedConversation,
 } from "@/lib/conversations";
-import { loadPendingPlan, savePendingPlan } from "@/lib/plan";
+import { planToShow } from "@/lib/plan";
 import { refLinks } from "@/lib/refs";
 import { studioSocket, type WsEnvelope } from "@/lib/ws";
 
@@ -57,19 +57,29 @@ const STEP_TONE: Record<string, Tone> = {
   rejected: "warning",
 };
 
-export function AgentPanel({ projectId }: { projectId: string }) {
+export function AgentPanel({
+  projectId,
+  visible = true,
+}: {
+  projectId: string;
+  /** False while the shell keeps the panel mounted but hidden. */
+  visible?: boolean;
+}) {
   const queryClient = useQueryClient();
   const [streamingText, setStreamingText] = useState("");
   const [toolActivity, setToolActivity] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [announcement, setAnnouncement] = useState("");
-  const scrollEnd = useRef<HTMLDivElement>(null);
-  // The pending plan is remembered in sessionStorage so it survives a reload;
-  // `planTick` just forces a re-read when it changes.
-  const [, setPlanTick] = useState(0);
+  const messageList = useRef<HTMLDivElement>(null);
+  // The plan this tab is working with (kept so its card can show results
+  // after approval); anything else pending comes from the server below.
+  const [activePlan, setActivePlan] = useState<{
+    conversationId: string;
+    planId: string;
+  } | null>(null);
   const setPendingPlan = (conversationId: string, planId: string | null) => {
-    savePendingPlan(conversationId, planId);
-    setPlanTick((n) => n + 1);
+    setActivePlan(planId === null ? null : { conversationId, planId });
+    void queryClient.invalidateQueries({ queryKey: ["pending-plans", conversationId] });
   };
 
   // All conversations for the project, newest first. A project always has at
@@ -114,7 +124,21 @@ export function AgentPanel({ projectId }: { projectId: string }) {
       selectConversation(created.id);
     },
   });
-  const pendingPlanId = conversationId ? loadPendingPlan(conversationId) : null;
+  const pendingPlans = useQuery({
+    queryKey: ["pending-plans", conversationId],
+    enabled: !!conversationId,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/conversations/{conversation_id}/plans", {
+        params: {
+          path: { conversation_id: conversationId! },
+          query: { status: "awaiting_approval" },
+        },
+      });
+      if (error) throw error;
+      return data.map((plan) => plan.id);
+    },
+  });
+  const pendingPlanId = planToShow(activePlan, conversationId, pendingPlans.data);
 
   const messages = useQuery({
     queryKey: ["messages", conversationId],
@@ -143,7 +167,8 @@ export function AgentPanel({ projectId }: { projectId: string }) {
         void queryClient.invalidateQueries({ queryKey: ["plan"] });
       } else if (envelope.event === "plan.created" && data.auto_approved === false) {
         // Also reaches collaborators in the same conversation.
-        setPendingPlan(conversationId, String(data.plan_id));
+        setActivePlan({ conversationId, planId: String(data.plan_id) });
+        void queryClient.invalidateQueries({ queryKey: ["pending-plans", conversationId] });
       } else if (envelope.event === "message.created") {
         // A message posted outside a live turn — e.g. a run diagnosis (R5.5).
         void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
@@ -153,8 +178,11 @@ export function AgentPanel({ projectId }: { projectId: string }) {
   }, [conversationId, queryClient]);
 
   useEffect(() => {
-    scrollEnd.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.data, streamingText, toolActivity]);
+    // Also on reopen: a hidden element cannot scroll. Not scrollIntoView, which
+    // scrolls every ancestor too, the window included.
+    const list = messageList.current;
+    if (visible && list) list.scrollTop = list.scrollHeight;
+  }, [messages.data, streamingText, toolActivity, visible]);
 
   const send = useMutation({
     mutationFn: async (text: string) => {
@@ -246,7 +274,7 @@ export function AgentPanel({ projectId }: { projectId: string }) {
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-4 py-4">
+      <div ref={messageList} className="flex-1 overflow-y-auto scroll-smooth px-4 py-4">
         <div className="flex flex-col gap-4">
           {messages.data?.map((m) => (
             <MessageBubble key={m.id} message={m} />
@@ -282,7 +310,6 @@ export function AgentPanel({ projectId }: { projectId: string }) {
               }}
             />
           )}
-          <div ref={scrollEnd} />
         </div>
       </div>
 

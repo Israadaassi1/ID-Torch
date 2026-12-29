@@ -8,6 +8,8 @@ proves the IR's predicted output shape and parameter count agree with the
 module the generated code actually builds.
 """
 
+import re
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,6 +19,7 @@ from studio_ir import ModelIR, build_shape_report, parse_model_code, render_mode
 from studio_api.errors import ApiError
 from studio_api.mlmodels.templates import (
     TEMPLATES,
+    audio_classification_cnn,
     build_template,
     segmentation_fcn,
     tabular_regression_mlp,
@@ -153,3 +156,66 @@ def test_segmentation_stays_purely_sequential() -> None:
     for node in ir.nodes:
         assert node.inputs == ([] if previous is None else [previous])
         previous = node.id
+
+
+# --- Audio (R4.8) -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("n_mels", "frames"), [(64, 101), (40, 51), (13, 7), (80, 301)])
+def test_audio_cnn_round_trips_and_runs_in_torch(n_mels: int, frames: int) -> None:
+    """Odd spectrogram sizes too: floor-division pooling plus the global
+    average pool must keep shape inference and real torch in agreement."""
+    ir = audio_classification_cnn(n_mels=n_mels, frames=frames, num_classes=5)
+    assert ir.input_shape == [1, n_mels, frames]
+    _assert_round_trips(ir)
+    _assert_matches_torch(ir)
+    assert build_shape_report(ir).output_shape == [5]
+
+
+def test_audio_cnn_head_does_not_depend_on_clip_length() -> None:
+    short = audio_classification_cnn(frames=51)
+    long = audio_classification_cnn(frames=301)
+    assert build_shape_report(short).total_params == build_shape_report(long).total_params
+
+
+def test_audio_cnn_is_reachable_through_build_template() -> None:
+    ir = build_template(
+        "audio_classification_cnn",
+        ModelTask.audio_classification,
+        {"n_mels": 40, "frames": 81, "num_classes": 12},
+    )
+    assert ir.input_shape == [1, 40, 81]
+    assert build_shape_report(ir).output_shape == [12]
+
+
+# --- Every surface that lists templates agrees with the registry -------------
+#
+# Both checks below were real drift when written: the web picker offered 3 of
+# 5 registered templates and the agent's create_model tool offered 2.
+
+WEB_MODELS_PAGE = (
+    Path(__file__).parents[2] / "web" / "src" / "app" / "(app)" / "p" / "[projectId]"
+    / "models" / "page.tsx"
+)
+# A template with no trainer would let a user build a model the Train page
+# cannot train (its dataset filter would even pick the wrong modality), so
+# the web picker leaves it out on purpose. The agent may still build it.
+NOT_IN_WEB_PICKER = {"segmentation_fcn": "no segmentation trainer or mask dataset format yet"}
+
+
+def test_agent_tool_offers_exactly_the_registered_templates() -> None:
+    from studio_api.agent.tools import TEMPLATE_PARAM_HINTS, _registry
+
+    schema = _registry["create_model"].input_schema["properties"]
+    assert schema["template"]["enum"] == TEMPLATES
+    assert set(TEMPLATE_PARAM_HINTS) == set(TEMPLATES)
+    assert set(schema["task"]["enum"]) == {task.value for task in ModelTask}
+
+
+@pytest.mark.skipif(not WEB_MODELS_PAGE.exists(), reason="web app not checked out alongside")
+def test_web_model_picker_offers_every_trainable_template() -> None:
+    source = WEB_MODELS_PAGE.read_text(encoding="utf-8")
+    block = re.search(r"\nconst TEMPLATES = \{\n(.*?)\n\} satisfies", source, re.DOTALL)
+    assert block is not None, "models/page.tsx no longer declares const TEMPLATES"
+    offered = set(re.findall(r"^  ([a-z0-9_]+): \{", block.group(1), re.MULTILINE))
+    assert offered == set(TEMPLATES) - set(NOT_IN_WEB_PICKER)

@@ -9,8 +9,10 @@ import { api, errorMessage } from "@/lib/api/client";
 import { useAuth } from "@/lib/auth-store";
 import { estimateCost, formatBytes, formatFlops } from "@/lib/ir-cost";
 import {
+  CUSTOM_LAYER_TYPE,
   LAYER_GROUPS,
   LAYERS,
+  customClassName,
   formatParam,
   inferShapes,
   insertLayer,
@@ -27,7 +29,7 @@ import {
   type ParamDef,
 } from "@/lib/ir";
 
-const shapeLabel = (s: number[]) => `(${s.join(", ")})`;
+const shapeLabel = (s: number[] | null) => (s === null ? "unknown" : `(${s.join(", ")})`);
 
 /** Parse "3, 32, 32" into an input shape; null when it isn't 1–4 positive ints. */
 function parseShape(text: string): number[] | null {
@@ -116,6 +118,10 @@ export function ModelBuilder({
           </span>
           <span>
             <strong className="text-fg">{shapes.total_params.toLocaleString()}</strong> parameters
+            {/* An incomplete walk means a custom module's weights are not in
+                this total, so it is labelled rather than shown as if it were
+                the whole model's count. */}
+            {!shapes.complete && <span className="text-fg-muted"> (known layers only)</span>}
           </span>
         </div>
         <div className="ml-auto flex items-center gap-2">
@@ -190,7 +196,7 @@ export function ModelBuilder({
               <NodeCard
                 node={node}
                 shape={shapeByNode.get(node.id)?.output_shape ?? null}
-                params={shapeByNode.get(node.id)?.param_count ?? 0}
+                params={shapeByNode.get(node.id)?.param_count ?? null}
                 failed={shapes.error?.nodeId === node.id}
                 selected={node.id === selected}
                 isFirst={i === 0}
@@ -263,7 +269,7 @@ function NodeCard({
 }: {
   node: IrNode;
   shape: number[] | null;
-  params: number;
+  params: number | null;
   failed: boolean;
   selected: boolean;
   isFirst: boolean;
@@ -281,12 +287,15 @@ function NodeCard({
     >
       <button onClick={onSelect} className="flex min-w-0 items-center gap-2 text-left">
         <span className="truncate font-mono text-sm text-fg">{node.id}</span>
-        <span className="shrink-0 text-xs text-accent">{node.type}</span>
+        <span className="shrink-0 text-xs text-accent">
+          {node.type === CUSTOM_LAYER_TYPE ? customClassName(node) : node.type}
+        </span>
+        {node.type === CUSTOM_LAYER_TYPE && <Badge tone="default">custom module</Badge>}
         {failed && <Badge tone="danger">shape error</Badge>}
       </button>
       <div className="flex shrink-0 items-center gap-3 text-xs text-fg-muted">
         <span className="font-mono">{shape ? shapeLabel(shape) : "—"}</span>
-        {params > 0 && <span>{params.toLocaleString()}</span>}
+        {params !== null && params > 0 && <span>{params.toLocaleString()}</span>}
         <span className="flex">
           <button className={icon} disabled={isFirst} onClick={() => onMove(-1)} title="Move up" aria-label={`Move ${node.id} up`}>
             ↑
@@ -344,9 +353,20 @@ function Inspector({
             onChange={(e) => onRename(e.target.value)}
           />
         </label>
-        {def?.params.map((d) => (
-          <ParamField key={`${node.id}:${d.name}`} def={d} value={node.params[d.name]} onChange={(v) => onParam(d.name, v)} />
-        ))}
+        {def?.params.map((d) => {
+          // Bound before the JSX so the typeof check actually narrows: no
+          // ParamKind renders a string editor, so a string-valued param
+          // (the Custom node's class_name) has no field to fill.
+          const raw = node.params[d.name];
+          return (
+            <ParamField
+              key={`${node.id}:${d.name}`}
+              def={d}
+              value={typeof raw === "string" ? undefined : raw}
+              onChange={(v) => onParam(d.name, v)}
+            />
+          );
+        })}
         {def?.params.length === 0 && (
           <p className="text-xs text-fg-muted">This layer has no parameters.</p>
         )}

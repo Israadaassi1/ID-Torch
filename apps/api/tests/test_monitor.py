@@ -80,6 +80,33 @@ async def test_predictions_are_logged_and_metrics_computed(
         assert metrics["p95_ms"] >= 0
 
 
+async def test_an_open_window_counts_rows_stamped_ahead_of_this_hosts_clock(
+    client: httpx.AsyncClient, db_session: Any,
+) -> None:
+    """created_at comes from the database's clock, which may run ahead."""
+    import uuid as uuid_mod
+    from datetime import UTC, datetime, timedelta
+
+    from studio_api.models import PredictionLog
+    from studio_api.monitor.service import rollup_metrics
+
+    async with client:
+        user = await make_user(client, "monitor-skew")
+        pid = await make_project(client, user)
+        deployment_id, _slug, _key = await _deployed_endpoint(client, user, pid)
+        deployment = uuid_mod.UUID(deployment_id)
+
+        db_session.add(PredictionLog(
+            deployment_id=deployment, inputs=[1.0, 1.0], prediction={}, latency_ms=1.0,
+            is_error=False, created_at=datetime.now(UTC) + timedelta(seconds=30),
+        ))
+        await db_session.commit()
+
+        assert (await rollup_metrics(db_session, deployment)).requests == 1
+        bounded = await rollup_metrics(db_session, deployment, window_end=datetime.now(UTC))
+        assert bounded.requests == 0  # an explicit end still bounds the window
+
+
 async def test_requests_per_minute_is_a_rate_not_a_raw_count(
     client: httpx.AsyncClient,
 ) -> None:

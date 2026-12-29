@@ -4,14 +4,28 @@ Recognizes the shape codegen produces (and hand-written equivalents):
 an nn.Module subclass whose __init__ assigns `self.<id> = nn.<Type>(...)`
 and whose forward is a sequential `x = self.<id>(x)` chain.
 
-Returns None for anything outside that shape — the caller treats the
-model as custom code with an opaque diagram node (never an error).
+Degrades per *node* rather than per model (R4.6, FR-5.4): a layer the
+IR cannot express becomes an opaque `Custom` node, so one hand-written
+block no longer costs a model its entire diagram — previously the first
+such assignment made the whole model unparseable and the UI showed no
+graph at all. Still returns None when the model's *structure* is
+unknowable (no nn.Module class, a forward that is not a straight
+`x = self.<id>(x)` chain, no determinable input shape): there is nothing
+to draw if the wiring itself cannot be read, and guessing one would be
+worse than admitting it.
 """
 
 import ast
 from typing import Any
 
-from studio_ir.schema import FORCE_BATCH_FIRST, LAYER_SPECS, LayerNode, ModelIR
+from studio_ir.schema import (
+    CUSTOM_CLASS_NAME,
+    CUSTOM_LAYER_TYPE,
+    FORCE_BATCH_FIRST,
+    LAYER_SPECS,
+    LayerNode,
+    ModelIR,
+)
 
 
 def parse_model_code(source: str, input_shape: list[int] | None = None) -> ModelIR | None:
@@ -92,25 +106,75 @@ def _parse_init(cls: ast.ClassDef) -> dict[str, tuple[str, dict[str, Any]]] | No
         ):
             continue
         call = stmt.value
+        if not isinstance(call, ast.Call):
+            # Not a constructed layer at all (`self.scale = 0.5`). Skipped
+            # rather than treated as opaque: if forward() actually uses it,
+            # the parse fails later on the layers/order mismatch, and if it
+            # does not, it is simply not part of the graph.
+            continue
         if not (
-            isinstance(call, ast.Call)
-            and isinstance(call.func, ast.Attribute)
+            isinstance(call.func, ast.Attribute)
             and isinstance(call.func.value, ast.Name)
             and call.func.value.id == "nn"
         ):
-            return None  # a non-nn assignment → custom module
+            # A non-nn callable: a user's own module, or one from another
+            # library. Opaque, not fatal.
+            custom = _custom_layer(call)
+            if custom is None:
+                return None
+            layers[target.attr] = custom
+            continue
         layer_type = call.func.attr
-        if layer_type not in LAYER_SPECS:
-            return None
+        if layer_type not in LAYER_SPECS or layer_type in _NON_CONSTRUCTIBLE:
+            # A real torch layer this IR has no spec for (nn.Conv3d), so its
+            # parameters cannot be validated or re-rendered — but its place
+            # in the chain is still known, which is the part worth drawing.
+            custom = _custom_layer(call)
+            if custom is None:
+                return None
+            layers[target.attr] = custom
+            continue
         params = _literal_kwargs(call, layer_type)
         if params is None:
-            return None
+            # A supported layer whose arguments are computed rather than
+            # literal (`nn.Linear(hidden, n_classes)`). The type is known
+            # but its params are not, and a node with half its required
+            # params would fail validation, so it is opaque too.
+            custom = _custom_layer(call)
+            if custom is None:
+                return None
+            layers[target.attr] = custom
+            continue
         if layer_type in FORCE_BATCH_FIRST:
             # Codegen always adds this; it's an implementation detail of
             # this platform's tensor convention, not a real IR param.
             params.pop("batch_first", None)
         layers[target.attr] = (layer_type, params)
     return layers or None
+
+
+# Types that exist in LAYER_SPECS but have no `nn.*` constructor of their
+# own — a merge op rendered as a tensor expression, or the opaque node
+# itself. Seeing `nn.Add(...)` in source therefore means something this
+# parser does not model, not one of these.
+_NON_CONSTRUCTIBLE = {"Add", "Concat", CUSTOM_LAYER_TYPE}
+
+
+def _custom_layer(call: ast.Call) -> tuple[str, dict[str, Any]] | None:
+    """An opaque node for a call whose layer the IR cannot express.
+
+    Records the callable exactly as written (`MyBlock`, `nn.Conv3d`,
+    `blocks.Residual`) and none of its arguments. Returns None when even
+    the name is not a plain dotted path — a call on a subscript or another
+    call (`make_block()(...)`, `registry["x"](...)`) has no stable name to
+    label a node with, and inventing one would misrepresent the source."""
+    try:
+        name = ast.unparse(call.func)
+    except Exception:  # pragma: no cover - unparse is total for parsed trees
+        return None
+    if not CUSTOM_CLASS_NAME.fullmatch(name) or len(name) > 120:
+        return None
+    return (CUSTOM_LAYER_TYPE, {"class_name": name})
 
 
 def _literal_kwargs(call: ast.Call, layer_type: str) -> dict[str, Any] | None:

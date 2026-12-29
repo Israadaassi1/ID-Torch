@@ -1,4 +1,6 @@
-# PyTorch Studio AI — System Architecture
+# ID-Torch — System Architecture
+
+> **Design document, written 2026-07-12.** It describes the target, not what is built. For what is built today see [ARCHITECTURE.md](../ARCHITECTURE.md) and [STATUS.md](STATUS.md). Not built: per-endpoint serving containers, GPU worker fleets, the `studio_sdk` metrics socket, an nginx gateway in development.
 
 | Field | Value |
 |---|---|
@@ -54,7 +56,7 @@ Modular monolith API + specialized workers. Not microservices in v1.0 — one de
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
-External dependency: **Anthropic Claude API** (called only from the Core API's agent orchestrator — never from browsers or sandboxes).
+External dependency: **Anthropic Claude API** (called from the API and the workers — never from browsers or sandboxes).
 
 ---
 
@@ -70,7 +72,7 @@ Key decisions:
 - All AI output rendered from a streaming markdown/JSON-patch protocol (see [05-api-spec.md](05-api-spec.md) §WS).
 
 ### 2.2 Core API (apps/api)
-FastAPI modular monolith. Internal modules (Python packages with enforced import boundaries):
+FastAPI modular monolith. Planned internal modules (today the packages are under `apps/api/src/studio_api/`, their names differ in places, and import boundaries are not enforced):
 
 | Module     | Owns                                                |
 |------------|-----------------------------------------------------|
@@ -87,10 +89,10 @@ FastAPI modular monolith. Internal modules (Python packages with enforced import
 | `jobs`     | Celery task definitions + dispatch, job records     |
 | `events`   | domain event bus → Redis pub/sub → realtime gateway |
 
-Rule: modules communicate through service interfaces and **domain events**, never by reaching into each other's tables.
+Design rule: modules communicate through service interfaces and **domain events**. The code does not enforce this.
 
 ### 2.3 Realtime Gateway
-Thin FastAPI WebSocket app (deployable as part of the API or separately). Authenticates the WS ticket, subscribes to Redis channels (`project:{id}`, `run:{id}`, `conv:{id}`, `endpoint:{id}`), and fans events out to connected clients. Stateless; scale horizontally.
+Thin FastAPI WebSocket app (deployable as part of the API or separately). Authenticates the WS ticket, subscribes to Redis channels (`project:{id}`, `conv:{id}`), and fans events out to connected clients. Stateless; scale horizontally.
 
 ### 2.4 Workers
 Celery workers on Redis broker, split into queues so fleets scale independently:
@@ -101,7 +103,7 @@ Celery workers on Redis broker, split into queues so fleets scale independently:
 | `analysis` | CPU nodes                        | dataset profiling, visualization precompute, drift detection, doc generation rendering |
 | `build`    | CPU (docker-in-docker or kaniko) | inference image builds, ONNX/TorchScript/TensorRT exports, sandbox test execution      |
 
-**Training job anatomy**: worker materializes the code snapshot + config + dataset mount, launches the **sandbox container** (see §4), tails a metrics socket from the training process (a thin `studio_sdk` shim inside the sandbox emits JSON metric events), persists metrics to Postgres (batched) and publishes to Redis pub/sub for live UI. On exit: uploads checkpoints/artifacts to object storage, records final status; on failure triggers the AI Debugger pipeline (FR-9).
+**Training job anatomy (design; today the worker starts the trainer through `sandbox_runner` and tails `metrics.jsonl`, see [ARCHITECTURE.md](../ARCHITECTURE.md))**: worker materializes the code snapshot + config + dataset mount, launches the **sandbox container** (see §4), tails a metrics socket from the training process (a thin `studio_sdk` shim inside the sandbox emits JSON metric events), persists metrics to Postgres (batched) and publishes to Redis pub/sub for live UI. On exit: uploads checkpoints/artifacts to object storage, records final status; on failure triggers the AI Debugger pipeline (FR-9).
 
 ### 2.5 Agent Orchestrator
 Lives inside the Core API (`agent` module). Runs the Claude tool-use loop, exposes typed tools that call internal service interfaces, enforces the plan/approval state machine, and streams output to the conversation channel. Full design: [06-ai-agent-spec.md](06-ai-agent-spec.md).
@@ -120,7 +122,7 @@ Each deployed endpoint = one container built by the build worker from a generate
 4. Each step's result is a domain event → Redis → WS → UI updates (file tree, diagram, run card) in real time.
 
 ### 3.2 Live training telemetry
-Sandboxed trainer → `studio_sdk` emits metric JSON on local socket → worker batches → (a) Postgres `run_metrics` (source of truth), (b) Redis `run:{id}` channel → gateway → browser chart. Reconnect: client fetches `GET /runs/{id}/metrics?after_step=N` then resumes WS.
+Design (today: the trainer appends to `metrics.jsonl`, the worker tails it and publishes on the `project:{id}` channel). Sandboxed trainer → `studio_sdk` emits metric JSON on local socket → worker batches → (a) Postgres `run_metrics` (source of truth), (b) Redis `run:{id}` channel → gateway → browser chart. Reconnect: client fetches `GET /runs/{id}/metrics?after_step=N` then resumes WS.
 
 ### 3.3 Code ⇄ Diagram sync
 Editor save → `PUT /models/{id}/code` → server parses code → IR (AST-based extractor for the supported layer set) → stores both → emits `model.updated` with IR → diagram re-renders. Diagram edit → IR mutation → codegen renders code → same event. Conflicts resolved last-write-wins with version numbers; concurrent editors warned via presence.
@@ -132,8 +134,8 @@ Registry version → `POST /deployments` → build worker: render server templat
 
 ## 4. Sandbox Execution (security-critical)
 
-All user/AI-generated Python executes only in sandbox containers:
-- Base image pinned (`studio-runtime:pytorch2.x-cudaY`), read-only rootfs except `/workspace` and `/outputs`.
+All user/AI-generated Python is launched through `sandbox_runner.py`. The default `subprocess` mode is **not isolated**. The list below is the design; `container` mode, and `broker` mode for an API and workers that are containers themselves (the production stack), implement the image, read-only rootfs, no network, CPU/RAM/PID caps, non-root and dropped capabilities, but no GPU, disk quota or training wall-clock limit:
+- Image set by `STUDIO_SANDBOX_IMAGE` (default `studio-api:dev`, the API/worker image), read-only rootfs except `/workspace` (the job's mounted directory) and `/tmp` (tmpfs).
 - **No network** by default (`--network none`); package installs happen at image-build time or via an allowlisted internal PyPI proxy in the build step, never during training.
 - Resource limits: CPU shares, RAM cap, GPU assignment via device requests, disk quota, wall-clock timeout.
 - Non-root UID, all capabilities dropped, seccomp default profile; gVisor (`runsc`) where available.
@@ -145,7 +147,7 @@ Full policy: [08-security.md](08-security.md).
 ## 5. Cross-Cutting Concerns
 
 - **Domain events**: every module emits `entity.verb` events (e.g., `run.metric_appended`, `deployment.status_changed`) onto an internal bus; subscribers include the realtime gateway, activity feed, and agent context refresher. Events are the backbone of the "one organism" UX.
-- **Idempotency**: all job handlers take a `job_id` and are safe to re-run; client mutations accept an `Idempotency-Key` header.
+- **Idempotency**: all job handlers take a `job_id` and are safe to re-run; client mutations are to accept an `Idempotency-Key` header (not implemented).
 - **Migrations**: Alembic, forward-only, reviewed in PRs.
 - **Configuration**: 12-factor via environment; a single `settings.py` (pydantic-settings) per service.
 - **Observability**: OpenTelemetry traces propagate API → Celery → sandbox boundary (span links); Prometheus metrics from API, workers, serving plane; Grafana + Sentry.

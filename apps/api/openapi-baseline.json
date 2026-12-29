@@ -1,7 +1,7 @@
 {
  "openapi": "3.1.0",
  "info": {
-  "title": "PyTorch Studio AI",
+  "title": "ID-Torch",
   "version": "0.1.0"
  },
  "paths": {
@@ -3763,6 +3763,58 @@
     }
    }
   },
+  "/api/v1/deployments/{deployment_id}/builds/{build_id}/mar": {
+   "get": {
+    "tags": [
+     "deployments"
+    ],
+    "summary": "Download Mar",
+    "description": "R3.3, FR-13.2: the TorchServe model archive for one build.\n\nPer-build rather than active-build-only, like the TorchScript and ONNX\nroutes above and unlike the self-host bundle: an operator registering a\nmodel with TorchServe may well want the archive for the build they\nalready validated, not whichever one happens to be serving now.",
+    "operationId": "download_mar_api_v1_deployments__deployment_id__builds__build_id__mar_get",
+    "parameters": [
+     {
+      "name": "deployment_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Deployment Id"
+      }
+     },
+     {
+      "name": "build_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Build Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/deployments/{deployment_id}/builds/{build_id}/onnx": {
    "get": {
     "tags": [
@@ -5246,7 +5298,7 @@
      "hpo"
     ],
     "summary": "Promote Study",
-    "description": "Launches a real training run using the study's best trial \u2014 only the\nhyperparameters that actually transfer (see promotable_config's\ndocstring on why hidden_dim and similar don't).",
+    "description": "Launches a real training run using the study's best trial \u2014 only the\nhyperparameters that actually transfer (see promotable_config's\ndocstring on why hidden_dim and similar don't), on the study's own model\nversion if it has one.",
     "operationId": "promote_study_api_v1_hpo_studies__study_id__promote_post",
     "parameters": [
      {
@@ -5624,6 +5676,70 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/TurnResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/conversations/{conversation_id}/plans": {
+   "get": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "List Conversation Plans",
+    "description": "A conversation's plans, newest first, optionally by status.\n\n`?status=awaiting_approval` is how a client finds the plan waiting on\nit after a reload, in another tab, or one a teammate's turn produced \u2014\nthe web app used to remember the id in sessionStorage, which lost it\nwith the tab and never showed it to anyone else.",
+    "operationId": "list_conversation_plans_api_v1_conversations__conversation_id__plans_get",
+    "parameters": [
+     {
+      "name": "conversation_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Conversation Id"
+      }
+     },
+     {
+      "name": "status",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "$ref": "#/components/schemas/PlanStatus"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Status"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/PlanResponse"
+         },
+         "title": "Response List Conversation Plans Api V1 Conversations  Conversation Id  Plans Get"
         }
        }
       }
@@ -6515,6 +6631,11 @@
      "has_onnx": {
       "type": "boolean",
       "title": "Has Onnx"
+     },
+     "has_mar": {
+      "type": "boolean",
+      "title": "Has Mar",
+      "default": false
      }
     },
     "type": "object",
@@ -7368,6 +7489,18 @@
        }
       ],
       "title": "Search Space"
+     },
+     "model_version_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Model Version Id"
      }
     },
     "type": "object",
@@ -8737,6 +8870,18 @@
       ],
       "title": "Text"
      },
+     "audio_base64": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 8000000
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Audio Base64"
+     },
      "explain_method": {
       "anyOf": [
        {
@@ -8974,8 +9119,15 @@
    "PromoteStudyRequest": {
     "properties": {
      "model_version_id": {
-      "type": "string",
-      "format": "uuid",
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
       "title": "Model Version Id"
      },
      "name": {
@@ -8992,9 +9144,6 @@
      }
     },
     "type": "object",
-    "required": [
-     "model_version_id"
-    ],
     "title": "PromoteStudyRequest"
    },
    "QuotaUsage": {
@@ -9966,6 +10115,30 @@
       "type": "string",
       "format": "date-time",
       "title": "Created At"
+     },
+     "model_version_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Model Version Id"
+     },
+     "job_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Job Id"
      }
     },
     "type": "object",
@@ -10085,6 +10258,17 @@
      "state": {
       "type": "string",
       "title": "State"
+     },
+     "reason": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Reason"
      }
     },
     "type": "object",

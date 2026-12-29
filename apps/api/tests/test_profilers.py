@@ -195,6 +195,7 @@ class TestCorrelationMatrixChart:
         assert all(math.isfinite(v) for row in chart["matrix"] for v in row)
         const_idx = chart["labels"].index("const")
         assert chart["matrix"][const_idx][chart["labels"].index("a")] == 0.0
+        assert chart["matrix"][const_idx][const_idx] == 1.0  # itself, even so
 
 
 # --- Image gallery chart (R4.5, FR-4.1) ---------------------------------------
@@ -223,7 +224,7 @@ def test_image_gallery_samples_each_class(tmp_path: Any) -> None:
         for label, color in (("cats", (255, 0, 0)), ("dogs", (0, 0, 255)))
         for i in range(3)
     }
-    _summary, _findings, charts = profilers.profile_image_zip(_write_zip(tmp_path, entries))
+    _summary, _findings, charts = profilers.profile_images(_write_zip(tmp_path, entries))
 
     gallery = _gallery(charts)
     assert gallery is not None
@@ -253,7 +254,7 @@ def test_image_gallery_caps_classes_and_samples_per_class(tmp_path: Any) -> None
         for label in range(profilers.MAX_GALLERY_CLASSES + 4)
         for i in range(profilers.MAX_GALLERY_SAMPLES_PER_CLASS + 3)
     }
-    _summary, _findings, charts = profilers.profile_image_zip(_write_zip(tmp_path, entries))
+    _summary, _findings, charts = profilers.profile_images(_write_zip(tmp_path, entries))
 
     gallery = _gallery(charts)
     assert gallery is not None
@@ -268,7 +269,7 @@ def test_image_gallery_omits_images_it_cannot_decode(tmp_path: Any) -> None:
     from studio_api.datasets import profilers
 
     entries: dict[str, bytes] = {"good/1.png": real_png(), "bad/1.png": b"not an image at all"}
-    _summary, findings, charts = profilers.profile_image_zip(_write_zip(tmp_path, entries))
+    _summary, findings, charts = profilers.profile_images(_write_zip(tmp_path, entries))
 
     assert "corrupted_files" in {f["kind"] for f in findings}
     gallery = _gallery(charts)

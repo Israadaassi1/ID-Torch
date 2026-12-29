@@ -25,8 +25,14 @@ class DatasetCtx:
 
 
 async def resolve_dataset(
-    session: AsyncSession, dataset_id: uuid.UUID, user_id: uuid.UUID, min_role: Role
+    session: AsyncSession,
+    dataset_id: uuid.UUID,
+    user_id: uuid.UUID,
+    min_role: Role,
+    not_found: str = "Dataset not found.",
 ) -> tuple[Dataset, Role]:
+    """`not_found` names what the caller asked for, so that an outsider can't
+    tell a child of another project's dataset from an id that doesn't exist."""
     row = (
         await session.execute(
             select(Dataset, ProjectMember.role)
@@ -44,7 +50,7 @@ async def resolve_dataset(
         )
     ).first()
     if row is None or row[1] is None:
-        raise ApiError("resource.not_found", "Dataset not found.", 404)
+        raise ApiError("resource.not_found", not_found, 404)
     dataset, role = row[0], Role(row[1])
     if ROLE_ORDER[role] < ROLE_ORDER[min_role]:
         raise ApiError(

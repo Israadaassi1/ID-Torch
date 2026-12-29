@@ -1,11 +1,20 @@
 """IR → PyTorch code (FR-5.4). Deterministic output: rendering the same IR
 always yields byte-identical code, and parse(render(ir)) == ir — except for
 composite Sequential/Residual/Concat graphs (R4.6), which render but don't
-yet round-trip; see _forward_lines_dag's docstring."""
+yet round-trip; see _forward_lines_dag's docstring. An IR carrying an
+opaque `Custom` node is refused outright rather than rendered: see
+render_model_code. The round-trip therefore stays exact in the direction it
+is claimed — code the IR fully describes — instead of becoming approximate
+for everything."""
 
 from typing import Any
 
-from studio_ir.schema import FORCE_BATCH_FIRST, MERGE_LAYER_TYPES, ModelIR
+from studio_ir.schema import (
+    FORCE_BATCH_FIRST,
+    MERGE_LAYER_TYPES,
+    IrValidationError,
+    ModelIR,
+)
 
 # Parameter render order per layer keeps output stable.
 PARAM_ORDER: dict[str, list[str]] = {
@@ -116,6 +125,18 @@ def _forward_lines_dag(node: Any, input_var: str | list[str]) -> list[str]:
 
 def render_model_code(ir: ModelIR) -> str:
     ir.validate_structure()
+    if ir.has_custom_nodes():
+        # Refused rather than approximated. An opaque node records a custom
+        # module's *name*, never its body, so there is nothing to render
+        # except a call to a class this file would not define — and writing
+        # that over the user's working model.py would replace code that
+        # runs with code that cannot import. Parsing such a model is
+        # supported (it keeps a real diagram for the rest of the layers);
+        # regenerating it is not, and the source stays authoritative.
+        raise IrValidationError(
+            "This model contains a custom module the IR cannot describe, so code "
+            "cannot be generated from it. Edit the model's source directly."
+        )
     sequential = _is_pure_sequential(ir)
     lines = [
         "import torch",

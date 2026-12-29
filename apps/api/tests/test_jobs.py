@@ -6,9 +6,12 @@ full enqueue → execute → status pipeline is exercised without a broker.
 """
 
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
+import pytest
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -103,6 +106,66 @@ async def test_cancel_queued_job_and_duplicate_delivery(
         # Cancelling a finished job is a conflict.
         r = await client.post(f"/api/v1/jobs/{job.id}/cancel", headers=user["headers"])
         assert r.status_code == 409
+
+
+def _after_the_workers_read(
+    monkeypatch: pytest.MonkeyPatch,
+    outside: AsyncSession,
+    interfere: Callable[[uuid.UUID], Awaitable[object]],
+) -> None:
+    """Run `interfere` between runtime.execute reading the job and claiming it.
+    Eager mode can't produce this: a real worker races the API process."""
+    real_get = AsyncSession.get
+
+    async def get(self: AsyncSession, entity: Any, ident: Any, **kwargs: Any) -> Any:
+        row = await real_get(self, entity, ident, **kwargs)
+        if entity is Job and self is not outside:
+            await interfere(ident)
+        return row
+
+    monkeypatch.setattr(AsyncSession, "get", get)
+
+
+async def test_a_queued_job_still_runs_when_its_task_id_is_written_mid_claim(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """enqueue_job sends the message first and commits celery_task_id after,
+    which bumps updated_at. Losing the claim to that would ack the message and
+    leave the job queued forever."""
+    job = Job(kind="analysis.t_ok", queue="analysis")
+    db_session.add(job)
+    await db_session.commit()
+
+    async def write_task_id(job_id: uuid.UUID) -> None:
+        await db_session.execute(
+            update(Job).where(Job.id == job_id).values(celery_task_id="task-1")
+        )
+        await db_session.commit()
+
+    _after_the_workers_read(monkeypatch, db_session, write_task_id)
+    await runtime.execute(job.id)
+
+    await db_session.refresh(job)
+    assert job.status == JobStatus.succeeded
+    assert job.celery_task_id == "task-1"
+
+
+async def test_a_cancel_that_lands_mid_claim_wins(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = Job(kind="analysis.t_ok", queue="analysis")
+    db_session.add(job)
+    await db_session.commit()
+
+    async def cancel(_job_id: uuid.UUID) -> None:
+        await service.cancel_job(db_session, job)
+
+    _after_the_workers_read(monkeypatch, db_session, cancel)
+    await runtime.execute(job.id)
+
+    await db_session.refresh(job)
+    assert job.status == JobStatus.cancelled
+    assert job.progress == 0.0 and job.started_at is None
 
 
 async def test_a_stale_running_job_is_resumed_by_a_redelivery(db_session: AsyncSession) -> None:
@@ -229,4 +292,34 @@ async def test_job_access_rules(client: httpx.AsyncClient, db_session: AsyncSess
 
         # Outsider: 404 — existence never leaks.
         r = await client.get(f"/api/v1/jobs/{job.id}", headers=outsider["headers"])
+        assert r.status_code == 404
+
+
+async def test_a_removed_member_loses_access_to_jobs_they_created(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    async with client:
+        owner = await make_user(client, "owner")
+        leaver = await make_user(client, "leaver")
+        pid = await make_project(client, owner)
+        await add_member(client, pid, owner, leaver, "editor")
+        job = Job(
+            project_id=uuid.UUID(pid),
+            created_by=uuid.UUID(leaver["id"]),
+            kind="analysis.t_ok",
+            queue="analysis",
+        )
+        db_session.add(job)
+        await db_session.commit()
+        r = await client.get(f"/api/v1/jobs/{job.id}", headers=leaver["headers"])
+        assert r.status_code == 200
+
+        r = await client.delete(
+            f"/api/v1/projects/{pid}/members/{leaver['id']}", headers=owner["headers"]
+        )
+        assert r.status_code == 204, r.text
+
+        r = await client.get(f"/api/v1/jobs/{job.id}", headers=leaver["headers"])
+        assert r.status_code == 404
+        r = await client.post(f"/api/v1/jobs/{job.id}/cancel", headers=leaver["headers"])
         assert r.status_code == 404

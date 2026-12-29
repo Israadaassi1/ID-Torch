@@ -22,11 +22,14 @@ from studio_api.events.service import emit
 from studio_api.models import (
     ActorType,
     Dataset,
+    Deployment,
     DocKind,
     Document,
     MlModel,
     ModelVersion,
     Project,
+    RegistryModel,
+    RegistryVersion,
     Run,
     RunStatus,
 )
@@ -139,6 +142,27 @@ def _fallback(kind: DocKind, context: dict[str, Any]) -> GeneratedDoc:
     return GeneratedDoc(title=f"{name} {kind.value}", content_md="\n".join(lines))
 
 
+async def is_project_target(
+    session: AsyncSession, project_id: uuid.UUID, target_id: uuid.UUID
+) -> bool:
+    """A document is "about" a model, run or deployment of this project."""
+    row: MlModel | Run | RegistryModel | Deployment | None = (
+        await session.get(MlModel, target_id)
+        or await session.get(Run, target_id)
+        or await session.get(RegistryModel, target_id)
+        or await session.get(Deployment, target_id)
+    )
+    if row is not None:
+        return row.project_id == project_id
+    if version := await session.get(ModelVersion, target_id):
+        model = await session.get(MlModel, version.ml_model_id)
+        return model is not None and model.project_id == project_id
+    if registry_version := await session.get(RegistryVersion, target_id):
+        entry = await session.get(RegistryModel, registry_version.registry_model_id)
+        return entry is not None and entry.project_id == project_id
+    return False
+
+
 async def generate_document(
     session: AsyncSession,
     project_id: uuid.UUID,
@@ -146,6 +170,8 @@ async def generate_document(
     actor_id: uuid.UUID,
     target_id: uuid.UUID | None = None,
 ) -> Document:
+    if target_id is not None and not await is_project_target(session, project_id, target_id):
+        raise ApiError("resource.not_found", "Document target not found.", 404)
     context = await _gather(session, project_id)
 
     if kind == DocKind.api_reference:

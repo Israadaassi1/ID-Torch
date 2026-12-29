@@ -97,8 +97,8 @@ export function LineChart({
       <p id={summaryId} className="sr-only">
         {chartSummary(series, valueFormat, xFormat)}
       </p>
-      <div className="mt-1 flex items-center justify-between">
-        <div className="flex gap-4">
+      <div className="mt-1 flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+        <div className="flex flex-wrap gap-x-4 gap-y-1">
           {series.map((s, i) => (
             <span key={s.label} className="flex items-center gap-1.5 text-xs text-fg-secondary">
               <span
@@ -109,7 +109,7 @@ export function LineChart({
             </span>
           ))}
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span className="text-[10px] text-fg-muted">
             {valueFormat(yMin)} – {valueFormat(yMax)}
           </span>

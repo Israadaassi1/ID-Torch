@@ -4,12 +4,17 @@
   ansible.builtin.file:
     path: "{{ app_dir }}"
     state: directory
+    owner: "{{ app_deploy_user }}"
     mode: "0750"
 
 - name: Log in to the image registry (skipped unless creds provided)
   ansible.builtin.command:
     cmd: "docker login {{ image_registry.split('/')[0] }} -u {{ registry_user }} --password-stdin"
     stdin: "{{ registry_token }}"
+  # root pulls on boot (systemd unit); app_deploy_user pulls during deploys.
+  become: true
+  become_user: "{{ item }}"
+  loop: ["root", "{{ app_deploy_user }}"]
   changed_when: false
   when:
     - registry_user is defined
@@ -19,6 +24,7 @@
   ansible.builtin.template:
     src: env.j2
     dest: "{{ app_dir }}/.env"
+    owner: "{{ app_deploy_user }}"
     mode: "0600"
   notify: Restart studio
 

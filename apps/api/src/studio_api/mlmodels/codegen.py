@@ -4,9 +4,9 @@
 by construction, per templates.py) — the LLM only authors the surrounding
 project: dataset loading, a standalone training/eval script, config, docs,
 and a unit test. Generated code must pass ruff lint and its own test before
-it is presented as ready (FR-6.4); this runs in the same dev-mode subprocess
-sandbox seam as training (docs/08-security.md §3 — container isolation is
-the production target, subprocess is today's seam either way).
+it is presented as ready (FR-6.4); this runs through the same sandbox seam as
+training (`sandbox_runner`, docs/08-security.md §3): a plain subprocess by
+default, a locked-down container when `STUDIO_SANDBOX_MODE=container`.
 
 Scope note: these files are a portable, inspectable project for the user to
 read, export, or run standalone — NOT wired into the in-platform Training
@@ -18,17 +18,17 @@ scope here.
 """
 
 import asyncio
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
+from subprocess import CompletedProcess
 from typing import Any
 
 from pydantic import BaseModel, Field
 
+from studio_api import sandbox_runner
 from studio_api.agent import llm_client
 from studio_api.agent.llm_client import LlmUsage
-from studio_api.sandbox_env import child_env
+from studio_api.errors import ApiError
 
 MAX_FILE_BYTES = 64 * 1024
 LINT_TEST_TIMEOUT_SECONDS = 60
@@ -55,7 +55,7 @@ class SandboxGateResult(BaseModel):
 
 
 SYSTEM_PROMPT = """You are an expert PyTorch engineer generating a complete, runnable training \
-project inside PyTorch Studio AI (FR-6.1-6.4).
+project inside ID-Torch (FR-6.1-6.4).
 
 You are given the model's IR/shape report (model.py already exists and is fixed — do not \
 regenerate it), the real dataset schema (dataset_schema.kind says which modality — tabular, \
@@ -149,24 +149,20 @@ def _write_workspace(workspace: Path, files: dict[str, str]) -> None:
 
 
 def _run_sandboxed(workspace: Path) -> SandboxGateResult:
-    """Synchronous: ruff lint, then pytest, both as subprocesses of the
-    worker with a scratch workspace and no injected credentials."""
-    env = child_env()
-    lint = subprocess.run(
-        [sys.executable, "-m", "ruff", "check", "."],
-        cwd=str(workspace), capture_output=True, text=True,
-        timeout=LINT_TEST_TIMEOUT_SECONDS, env=env,
-    )
+    """Synchronous: ruff lint, then pytest, both sandboxed on a scratch
+    workspace with no injected credentials."""
+
+    def _tool(*args: str) -> CompletedProcess[str]:
+        launch = sandbox_runner.resolve_launch(workspace, [sys.executable, "-m", *args])
+        return sandbox_runner.run(launch, timeout=LINT_TEST_TIMEOUT_SECONDS)
+
+    lint = _tool("ruff", "check", ".")
     if lint.returncode != 0:
         return SandboxGateResult(
             passed=False, lint_output=(lint.stdout + lint.stderr)[-4000:], test_output=""
         )
 
-    test = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "tests"],
-        cwd=str(workspace), capture_output=True, text=True,
-        timeout=LINT_TEST_TIMEOUT_SECONDS, env=env,
-    )
+    test = _tool("pytest", "-q", "tests")
     return SandboxGateResult(
         passed=test.returncode == 0,
         lint_output=(lint.stdout + lint.stderr)[-4000:],
@@ -179,9 +175,12 @@ async def lint_and_test(model_code: str, generated_files: dict[str, str]) -> San
     run the FR-6.4 gate. Runs the blocking subprocess work off the event loop."""
 
     def _run() -> SandboxGateResult:
-        with tempfile.TemporaryDirectory() as tmp:
-            workspace = Path(tmp)
+        with sandbox_runner.workspace() as workspace:
             _write_workspace(workspace, {"model.py": model_code, **generated_files})
             return _run_sandboxed(workspace)
 
-    return await asyncio.to_thread(_run)
+    try:
+        return await asyncio.to_thread(_run)
+    except sandbox_runner.SandboxUnavailable as exc:
+        # Callers are API requests: say what is wrong instead of a bare 500.
+        raise ApiError("sandbox.unavailable", str(exc), 503) from exc

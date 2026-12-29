@@ -269,6 +269,57 @@ def text_classification_transformer(
                     output="head")
 
 
+def audio_classification_cnn(
+    n_mels: int = 64, frames: int = 101, num_classes: int = 10
+) -> ModelIR:
+    """A spectrogram CNN for clip classification (R4.8, FR-5.6).
+
+    The model sees a one-channel log-mel spectrogram, [1, n_mels, frames],
+    not raw samples: the audio trainer (train_script.py's TRAIN_AUDIO)
+    computes it, reading n_mels and the clip length straight off this input
+    shape, so the shape *is* the preprocessing contract. A raw-waveform
+    network (M5 and friends) would need 1-D pooling the IR doesn't have;
+    treating the spectrogram as an image keeps every layer round-trippable.
+
+    The defaults are the speech-commands convention: 16 kHz, 25 ms windows
+    at a 10 ms hop, so 101 frames is one second. The head sits behind a
+    global average pool, so a different `frames` changes nothing after it.
+    """
+    channels = [1, 16, 32, 64]
+    nodes: list[LayerNode] = []
+    previous: list[str] = []
+    for i, (c_in, c_out) in enumerate(zip(channels, channels[1:], strict=False), start=1):
+        nodes += [
+            LayerNode(
+                id=f"conv{i}", type="Conv2d",
+                params={"in_channels": c_in, "out_channels": c_out, "kernel_size": 3,
+                        "padding": 1},
+                inputs=previous,
+            ),
+            LayerNode(id=f"bn{i}", type="BatchNorm2d", params={"num_features": c_out},
+                      inputs=[f"conv{i}"]),
+            LayerNode(id=f"act{i}", type="ReLU", inputs=[f"bn{i}"]),
+        ]
+        previous = [f"act{i}"]
+        if i < len(channels) - 1:  # pool between blocks, not after the last
+            nodes.append(LayerNode(id=f"pool{i}", type="MaxPool2d",
+                                   params={"kernel_size": 2}, inputs=previous))
+            previous = [f"pool{i}"]
+    nodes += [
+        LayerNode(id="gap", type="AdaptiveAvgPool2d", params={"output_size": 1},
+                  inputs=previous),
+        LayerNode(id="flatten", type="Flatten", inputs=["gap"]),
+        LayerNode(id="drop", type="Dropout", params={"p": 0.3}, inputs=["flatten"]),
+        LayerNode(
+            id="head", type="Linear",
+            params={"in_features": channels[-1], "out_features": num_classes},
+            inputs=["drop"],
+        ),
+    ]
+    return ModelIR(name="AudioClassifier", input_shape=[1, n_mels, frames], nodes=nodes,
+                   output="head")
+
+
 def build_template(
     template: str, task: ModelTask, params: dict[str, int | list[int]] | None
 ) -> ModelIR:
@@ -286,6 +337,13 @@ def build_template(
         return segmentation_fcn(
             seg_shape if isinstance(seg_shape, list) else None,
             int(seg_classes) if isinstance(seg_classes, int) else 2,
+        )
+    if template == "audio_classification_cnn":
+        audio = {k: v for k, v in params.items() if isinstance(v, int)}
+        return audio_classification_cnn(
+            n_mels=audio.get("n_mels", 64),
+            frames=audio.get("frames", 101),
+            num_classes=audio.get("num_classes", 10),
         )
     if template == "tabular_mlp":
         num_features = params.get("num_features", 20)
@@ -320,6 +378,7 @@ def build_template(
 
 
 TEMPLATES = [
+    "audio_classification_cnn",
     "image_classification_cnn",
     "segmentation_fcn",
     "tabular_mlp",

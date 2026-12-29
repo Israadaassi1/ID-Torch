@@ -1,21 +1,25 @@
 {
-  "name": "pytorch-studio-ai",
+  "name": "id-torch",
   "private": true,
   "version": "0.1.0",
-  "description": "PyTorch Studio AI — the intelligent operating system for building, training, deploying, and understanding PyTorch models.",
+  "description": "ID-Torch — the intelligent operating system for building, training, deploying, and understanding PyTorch models.",
   "packageManager": "pnpm@10.10.0",
   "scripts": {
     "dev:web": "pnpm --filter web dev",
-    "dev:api": "python -m uv run --project apps/api uvicorn studio_api.main:app --reload --port 8000",
+    "dev:api": "python -m uv run --directory apps/api uvicorn studio_api.main:app --reload --reload-dir src --reload-dir ../../packages/ir/src --port 8000",
+    "dev:worker": "python -m uv run --directory apps/api celery -A studio_api.jobs.celery_app worker -Q training,analysis,build --pool solo --loglevel info",
+    "dev:beat": "python -m uv run --directory apps/api celery -A studio_api.jobs.celery_app beat --schedule .venv/celerybeat-schedule --loglevel info",
+    "db:migrate": "python -m uv run --directory apps/api alembic upgrade head",
     "build:web": "pnpm --filter web build",
     "lint:web": "pnpm --filter web lint",
     "typecheck:web": "pnpm --filter web typecheck",
     "test:web": "pnpm --filter web test",
-    "lint:api": "python -m uv run --project apps/api ruff check apps/api",
-    "typecheck:api": "python -m uv run --project apps/api mypy apps/api/src",
-    "test:api": "python -m uv run --project apps/api pytest apps/api",
-    "stack:up": "docker compose -f infra/compose.dev.yaml up -d",
+    "lint:api": "python -m uv run --directory apps/api ruff check .",
+    "typecheck:api": "python -m uv run --directory apps/api mypy",
+    "test:api": "python -m uv run --directory apps/api pytest",
+    "test:ir": "python -m uv run --directory packages/ir pytest",
+    "stack:up": "docker compose -f infra/compose.dev.yaml up -d postgres redis minio minio-init mailpit",
     "stack:down": "docker compose -f infra/compose.dev.yaml down",
-    "gen:api": "python -m uv run --project apps/api python apps/api/scripts/export_openapi.py apps/web/openapi.json && pnpm --filter web exec openapi-typescript openapi.json -o src/lib/api/schema.d.ts"
+    "gen:api": "python -m uv run --directory apps/api python scripts/export_openapi.py ../web/openapi.json && pnpm --filter web exec openapi-typescript openapi.json -o src/lib/api/schema.d.ts"
   }
 }

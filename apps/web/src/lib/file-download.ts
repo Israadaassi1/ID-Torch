@@ -10,11 +10,14 @@
  * temporary-link trick as doc-export.ts's downloadText. */
 
 import { API_URL, useAuth } from "@/lib/auth-store";
+import { UnavailableError } from "@/lib/connection";
 
 export async function downloadAuthenticatedFile(path: string, filename: string): Promise<void> {
   const token = await useAuth.getState().ensureFreshToken();
   const res = await fetch(`${API_URL}/api/v1${path}`, {
     headers: token ? { authorization: `Bearer ${token}` } : {},
+  }).catch(() => {
+    throw new UnavailableError();
   });
   if (!res.ok) {
     throw new Error("Could not download the file. Try again.");

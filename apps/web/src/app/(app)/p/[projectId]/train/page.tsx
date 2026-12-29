@@ -11,6 +11,7 @@ import { RunProvenance } from "@/components/run-provenance";
 import { Discussion } from "@/components/discussion";
 import { DiagnosisCard } from "@/components/run-diagnosis";
 import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
+import { modalityForTask } from "@/lib/task-modality";
 import { api, errorMessage } from "@/lib/api/client";
 import { runControlError } from "@/lib/run-controls";
 import { LOG_PAGE_SIZE, fetchAllLogs, mergeLogs, tailLines } from "@/lib/log-pages";
@@ -69,75 +70,68 @@ function TrainWorkspace() {
   const active = runs.data?.find((r) => r.id === selectedRun) ?? runs.data?.[0] ?? null;
 
   return (
-    <div className="mx-auto flex max-w-6xl gap-6">
-      <aside className="flex w-72 shrink-0 flex-col gap-3">
-        <div className="flex items-center justify-between">
-          <h1 className="text-sm font-semibold text-fg">Training runs</h1>
-          <Button variant="ghost" onClick={() => setLaunching((v) => !v)}>
-            {launching ? "×" : "+"}
-          </Button>
-        </div>
-        {launching && (
-          <LaunchPanel
-            projectId={projectId}
-            onLaunched={(id) => {
-              setLaunching(false);
-              setSelectedRun(id);
-              void queryClient.invalidateQueries({ queryKey: ["runs", projectId] });
-            }}
-          />
-        )}
-        <ul className="flex flex-col gap-1">
-          {runs.data?.map((run) => (
-            <li key={run.id}>
-              <button
-                onClick={() => setSelectedRun(run.id)}
-                className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
-                  run.id === active?.id
-                    ? "bg-primary/15 text-primary"
-                    : "text-fg-secondary hover:bg-white/5 hover:text-fg"
-                }`}
-              >
-                <span className="truncate">{run.name}</span>
-                <Badge tone={STATUS_TONE[run.status] ?? "default"}>{run.status}</Badge>
-              </button>
-            </li>
-          ))}
-          {runs.data?.length === 0 && !launching && (
-            <li className="text-sm text-fg-muted">No runs yet — launch one.</li>
+    <div className="@container">
+      <div className="mx-auto flex max-w-6xl flex-col gap-6 lg:@2xl:flex-row">
+        <aside className="flex flex-col gap-3 lg:@2xl:w-72 lg:@2xl:shrink-0">
+          <div className="flex items-center justify-between">
+            <h1 className="text-sm font-semibold text-fg">Training runs</h1>
+            <Button variant="ghost" onClick={() => setLaunching((v) => !v)}>
+              {launching ? "×" : "+"}
+            </Button>
+          </div>
+          {launching && (
+            <LaunchPanel
+              projectId={projectId}
+              onLaunched={(id) => {
+                setLaunching(false);
+                setSelectedRun(id);
+                void queryClient.invalidateQueries({ queryKey: ["runs", projectId] });
+              }}
+            />
           )}
-        </ul>
-      </aside>
-      {/* A `div`, not `main`: the app shell (`layout.tsx`) already owns the
-          page's one `<main>` landmark. */}
-      <div className="min-w-0 flex-1">
-        {active ? (
-          <RunDetail
-            key={active.id}
-            projectId={projectId}
-            runId={active.id}
-            onReproduced={(id) => {
-              setSelectedRun(id);
-              void queryClient.invalidateQueries({ queryKey: ["runs", projectId] });
-            }}
-          />
-        ) : (
-          <Card className="p-10 text-center text-sm text-fg-secondary">
-            Launch a training run to watch it live.
-          </Card>
-        )}
+          <ul className="flex flex-col gap-1 max-h-48 overflow-y-auto lg:@2xl:max-h-none lg:@2xl:overflow-visible">
+            {runs.data?.map((run) => (
+              <li key={run.id}>
+                <button
+                  onClick={() => setSelectedRun(run.id)}
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                    run.id === active?.id
+                      ? "bg-primary/15 text-primary"
+                      : "text-fg-secondary hover:bg-white/5 hover:text-fg"
+                  }`}
+                >
+                  <span className="truncate">{run.name}</span>
+                  <Badge tone={STATUS_TONE[run.status] ?? "default"}>{run.status}</Badge>
+                </button>
+              </li>
+            ))}
+            {runs.data?.length === 0 && !launching && (
+              <li className="text-sm text-fg-muted">No runs yet — launch one.</li>
+            )}
+          </ul>
+        </aside>
+        {/* A `div`, not `main`: the app shell (`layout.tsx`) already owns the
+            page's one `<main>` landmark. */}
+        <div className="min-w-0 lg:@2xl:flex-1">
+          {active ? (
+            <RunDetail
+              key={active.id}
+              projectId={projectId}
+              runId={active.id}
+              onReproduced={(id) => {
+                setSelectedRun(id);
+                void queryClient.invalidateQueries({ queryKey: ["runs", projectId] });
+              }}
+            />
+          ) : (
+            <Card className="p-10 text-center text-sm text-fg-secondary">
+              Launch a training run to watch it live.
+            </Card>
+          )}
+        </div>
       </div>
     </div>
   );
-}
-
-/** Which dataset modality a given model task trains against — the
- * executor routes on Dataset.modality, so the launch form must only
- * offer compatible datasets (studio_api.training.executor.execute_training). */
-function modalityForTask(task: string | undefined): "image" | "text" | "tabular" {
-  if (task === "image_classification") return "image";
-  if (task === "text_classification" || task === "seq2seq") return "text";
-  return "tabular";
 }
 
 function LaunchPanel({
@@ -319,7 +313,8 @@ function RunDetail({
   const queryClient = useQueryClient();
   const [livePoints, setLivePoints] = useState<MetricPoint[]>([]);
   const [liveLogs, setLiveLogs] = useState<{ seq: number; line: string }[]>([]);
-  const logsEnd = useRef<HTMLDivElement>(null);
+  const logBox = useRef<HTMLDivElement>(null);
+  const followLogs = useRef(true);
 
   const run = useQuery({
     queryKey: ["run", runId],
@@ -379,8 +374,10 @@ function RunDetail({
     return studioSocket.subscribe(`project:${projectId}`, handler);
   }, [projectId, runId, queryClient]);
 
+  // Not scrollIntoView: that also scrolls the page down to the log box.
   useEffect(() => {
-    logsEnd.current?.scrollIntoView({ behavior: "smooth" });
+    const box = logBox.current;
+    if (box && followLogs.current) box.scrollTop = box.scrollHeight;
   }, [liveLogs, logs.data]);
 
   const stop = useMutation({
@@ -470,8 +467,8 @@ function RunDetail({
   return (
     <div className="flex flex-col gap-4">
       <LiveRegion message={runStatusMessage(run.data?.name, run.data?.status)} />
-      <div className="flex items-center gap-3">
-        <h2 className="text-lg font-semibold text-fg">{run.data?.name}</h2>
+      <div className="flex items-center gap-3 flex-wrap">
+        <h2 className="text-lg font-semibold text-fg min-w-0 break-words">{run.data?.name}</h2>
         <Badge tone={STATUS_TONE[status] ?? "default"}>{status}</Badge>
         {run.data?.best_metric && (
           <span className="text-sm text-fg-secondary">
@@ -558,7 +555,11 @@ function RunDetail({
         sys={sysGauges(merged)}
       />
 
-      {status === "failed" && <DiagnosisCard runId={runId} onApplied={onReproduced} />}
+      {status === "failed" && (
+        <div className="empty:hidden overflow-x-auto break-words">
+          <DiagnosisCard runId={runId} onApplied={onReproduced} />
+        </div>
+      )}
       <ErrorText>{reproduce.error ? errorMessage(reproduce.error) : null}</ErrorText>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -574,7 +575,13 @@ function RunDetail({
 
       <Card className="p-4">
         <h3 className="mb-2 text-sm font-medium text-fg-secondary">Logs</h3>
-        <div className="h-48 overflow-y-auto rounded-lg bg-base p-3 font-mono text-xs leading-relaxed text-fg-secondary">
+        <div
+          ref={logBox}
+          onScroll={(e) => {
+            const box = e.currentTarget;
+            followLogs.current = box.scrollHeight - box.scrollTop - box.clientHeight < 8;
+          }}
+          className="h-48 overflow-y-auto rounded-lg bg-base p-3 font-mono text-xs leading-relaxed text-fg-secondary">
           {(hiddenLogs > 0 || logs.data?.truncated) && (
             <div className="mb-2 text-fg-muted">
               {hiddenLogs > 0
@@ -586,11 +593,12 @@ function RunDetail({
             <div key={l.seq}>{l.line}</div>
           ))}
           {dedupedLogs.length === 0 && <span className="text-fg-muted">no output yet</span>}
-          <div ref={logsEnd} />
         </div>
       </Card>
 
-      <Discussion projectId={projectId} targetType="run" targetId={runId} />
+      <div className="overflow-x-auto break-words">
+        <Discussion projectId={projectId} targetType="run" targetId={runId} />
+      </div>
     </div>
   );
 }

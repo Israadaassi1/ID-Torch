@@ -202,7 +202,7 @@ class DriftRecommendation(BaseModel):
     )
 
 
-SYSTEM_PROMPT = """You are the monitoring analyst inside PyTorch Studio AI. Input drift was \
+SYSTEM_PROMPT = """You are the monitoring analyst inside ID-Torch. Input drift was \
 detected on a deployed model. Explain it and recommend an action, grounded strictly in \
 the per-feature PSI values provided. Do not invent feature names. Be concise."""
 

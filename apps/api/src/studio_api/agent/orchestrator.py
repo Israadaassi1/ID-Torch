@@ -18,13 +18,15 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api import quotas
 from studio_api.agent import llm_client
 from studio_api.agent.compaction import maybe_compact
 from studio_api.agent.context import build_context_block
+from studio_api.agent.history import request_history
+from studio_api.agent.messages import add_message
 from studio_api.agent.prompts import system_prompt_for
 from studio_api.agent.tools import anthropic_tool_defs, get_tool
 from studio_api.errors import ApiError
@@ -65,12 +67,9 @@ async def run_user_turn(
     if not llm_client.is_configured():
         raise ApiError("ai.not_configured", "No AI provider key is configured.", 503)
 
-    user_message = Message(
-        conversation_id=conversation.id,
-        role=MessageRole.user,
-        content=[{"type": "text", "text": text}],
+    await add_message(
+        session, conversation.id, MessageRole.user, [{"type": "text", "text": text}]
     )
-    session.add(user_message)
     if conversation.title == "New conversation":
         conversation.title = text.strip()[:60] or "New conversation"
         session.add(conversation)
@@ -109,16 +108,16 @@ async def _loop(
         turn = await llm_client.stream_agent_turn(
             system_prompt, anthropic_tool_defs(), request_messages, on_text=on_text
         )
-        assistant = Message(
-            conversation_id=conversation.id,
-            role=MessageRole.assistant,
-            content=turn.content,
+        await add_message(
+            session,
+            conversation.id,
+            MessageRole.assistant,
+            turn.content,
             usage={
                 "input_tokens": turn.usage.input_tokens,
                 "output_tokens": turn.usage.output_tokens,
             },
         )
-        session.add(assistant)
         await session.commit()
         await llm_client.record_usage(
             session, turn.usage, "agent_turn", user_id=user_id, project_id=project_id
@@ -167,36 +166,18 @@ async def _build_request_messages(
 ) -> list[dict[str, Any]]:
     query = select(Message).where(Message.conversation_id == conversation.id)
     if conversation.compacted_through_id is not None:
-        # uuid7 ids are monotonically time-ordered (studio_api.ids.uuid7),
-        # the same ordering already used as this query's own tiebreaker —
-        # so this correctly means "everything after the compaction cutoff".
-        query = query.where(Message.id > conversation.compacted_through_id)
-    rows = (await session.scalars(query.order_by(Message.created_at, Message.id))).all()
-    messages: list[dict[str, Any]] = [
-        {"role": m.role.value, "content": list(m.content)} for m in rows
-    ]
-    if conversation.compacted_summary:
-        # FR-2.8: everything before the cutoff is represented by this one
-        # block instead of the original messages. select_cutoff_index
-        # guarantees the retained window starts with a "user"-role message
-        # — but that role covers both a genuine user turn AND a tool-result
-        # message (_store_tool_results), which under the API contract must
-        # keep its tool_result blocks first. Same has_tool_results check as
-        # the context_block injection below, so this never violates it.
-        summary_block = {
-            "type": "text",
-            "text": f"[Summary of earlier conversation]\n{conversation.compacted_summary}",
-        }
-        if messages:
-            first = messages[0]
-            has_tool_results = any(b.get("type") == "tool_result" for b in first["content"])
-            first["content"] = (
-                [*first["content"], summary_block]
-                if has_tool_results
-                else [summary_block, *first["content"]]
+        # "After the cutoff" by the key the rows are ordered by. Ids alone do
+        # not say: a uuid7 goes backwards when the clock does.
+        cutoff = await session.get(Message, conversation.compacted_through_id)
+        if cutoff is not None:
+            query = query.where(
+                tuple_(Message.created_at, Message.id) > (cutoff.created_at, cutoff.id)
             )
-        else:
-            messages.insert(0, {"role": "user", "content": [summary_block]})
+    rows = (await session.scalars(query.order_by(Message.created_at, Message.id))).all()
+    messages = request_history(
+        [{"role": m.role.value, "content": m.content} for m in rows],
+        conversation.compacted_summary,
+    )
     # Volatile project digest goes into the LAST user turn, after the cached
     # system/tools prefix (docs/06-ai-agent-spec.md §4). API contract: in a
     # tool-result message the tool_result blocks must come first — append the
@@ -230,13 +211,23 @@ async def _run_tool(
     if tool is None:
         return _tool_result(use_id, {"summary": f"unknown tool {name!r}"}, is_error=True)
     try:
-        result = await tool.handler(session, project_id, user_id, args)
+        # A session of its own: a tool that fails or rolls back must not poison
+        # or expire the plan's objects, and its unfinished writes are dropped.
+        async with AsyncSession(
+            session.bind, expire_on_commit=False, info=dict(session.info)
+        ) as tool_session:
+            result = await tool.handler(tool_session, project_id, user_id, args)
     except ApiError as exc:
         result = {"summary": f"{exc.code}: {exc.message}", "error": True}
     except Exception as exc:  # noqa: BLE001 — tool failures are model feedback
         logger.warning("tool failed", extra={"extra_fields": {"tool": name}})
         result = {"summary": f"{type(exc).__name__}: {exc}", "error": True}
     return _tool_result(use_id, result, is_error=bool(result.get("error")))
+
+
+def _db_text(summary: object) -> str:
+    """A summary can quote anything; Postgres refuses NUL."""
+    return str(summary or "").replace("\x00", "")
 
 
 def _tool_result(use_id: str, result: dict[str, Any], is_error: bool) -> dict[str, Any]:
@@ -251,9 +242,7 @@ def _tool_result(use_id: str, result: dict[str, Any], is_error: bool) -> dict[st
 async def _store_tool_results(
     session: AsyncSession, conversation: Conversation, results: list[dict[str, Any]]
 ) -> None:
-    session.add(
-        Message(conversation_id=conversation.id, role=MessageRole.user, content=results)
-    )
+    await add_message(session, conversation.id, MessageRole.user, results)
     await session.commit()
 
 
@@ -265,6 +254,8 @@ async def _create_plan(
 ) -> Plan:
     mutating_titles = [b["name"] for b in tool_uses if _is_mutating(b["name"])]
     plan = Plan(
+        # Auto-approved plans run at once: nobody else may approve them too.
+        status=PlanStatus.executing if auto_approved else PlanStatus.awaiting_approval,
         conversation_id=conversation.id,
         project_id=conversation.project_id,
         title=", ".join(mutating_titles)[:200] or "Plan",
@@ -279,7 +270,7 @@ async def _create_plan(
                 plan_id=plan.id,
                 ordinal=ordinal,
                 title=_step_title(block["name"], args),
-                tool_name=block["name"],
+                tool_name=block["name"][:64],
                 tool_args=args,
                 tool_use_id=block["id"],
                 mutating=_is_mutating(block["name"]),
@@ -301,7 +292,11 @@ def _step_title(name: str, args: dict[str, Any]) -> str:
 
 async def plan_steps(session: AsyncSession, plan_id: uuid.UUID) -> list[PlanStep]:
     rows = await session.scalars(
-        select(PlanStep).where(PlanStep.plan_id == plan_id).order_by(PlanStep.ordinal)
+        select(PlanStep)
+        .where(PlanStep.plan_id == plan_id)
+        .order_by(PlanStep.ordinal)
+        # As stored now, not as this session may have read them before a claim.
+        .execution_options(populate_existing=True)
     )
     return list(rows.all())
 
@@ -314,8 +309,8 @@ async def approve_plan(
 ) -> TurnOutcome:
     """Execute approved steps (all when step_ids is None), feed results,
     resume the model (FR-2.3 per-step approval)."""
-    if plan.status != PlanStatus.awaiting_approval:
-        raise ApiError("plan.not_approved", f"Plan is {plan.status.value}.", 409)
+    await _claim_plan(session, plan, PlanStatus.executing)
+    await session.commit()
     await _execute_plan_steps(session, plan, user_id, approve_all=step_ids is None,
                               approved_ids=set(step_ids or []))
     conversation = await session.get(Conversation, plan.conversation_id)
@@ -323,11 +318,25 @@ async def approve_plan(
     return await _loop(session, conversation, user_id)
 
 
+async def _claim_plan(session: AsyncSession, plan: Plan, status: PlanStatus) -> None:
+    """Moves a waiting plan on, for one caller only: of two that both read
+    awaiting_approval, the UPDATE matches for one. The caller commits."""
+    claimed = await session.scalar(
+        update(Plan)
+        .where(Plan.id == plan.id, Plan.status == PlanStatus.awaiting_approval)
+        .values(status=status)
+        .returning(Plan.id)
+    )
+    await session.refresh(plan)
+    if claimed is None:
+        raise ApiError("plan.not_approved", f"Plan is {plan.status.value}.", 409)
+
+
 async def reject_plan(
     session: AsyncSession, plan: Plan, user_id: uuid.UUID
 ) -> TurnOutcome:
-    if plan.status != PlanStatus.awaiting_approval:
-        raise ApiError("plan.not_approved", f"Plan is {plan.status.value}.", 409)
+    # The claim, the steps and the results commit together.
+    await _claim_plan(session, plan, PlanStatus.rejected)
     steps = await plan_steps(session, plan.id)
     results = []
     for step in steps:
@@ -340,10 +349,6 @@ async def reject_plan(
                 is_error=True,
             )
         )
-    plan.status = PlanStatus.rejected
-    session.add(plan)
-    await session.commit()
-
     conversation = await session.get(Conversation, plan.conversation_id)
     assert conversation is not None
     await _store_tool_results(session, conversation, results)
@@ -358,10 +363,6 @@ async def _execute_plan_steps(
     approved_ids: set[uuid.UUID] | None = None,
 ) -> None:
     channel = conv_channel(plan.conversation_id)
-    plan.status = PlanStatus.executing
-    session.add(plan)
-    await session.commit()
-
     steps = await plan_steps(session, plan.id)
     results: list[dict[str, Any]] = []
     failed = False
@@ -393,11 +394,11 @@ async def _execute_plan_steps(
         payload = json.loads(str(result_block["content"]))
         if result_block["is_error"]:
             step.status = StepStatus.failed
-            step.error = payload.get("summary")
+            step.error = _db_text(payload.get("summary"))
             failed = True
         else:
             step.status = StepStatus.succeeded
-            step.result_summary = payload.get("summary")
+            step.result_summary = _db_text(payload.get("summary"))
             step.result_refs = payload.get("refs")
         session.add(step)
         await session.commit()

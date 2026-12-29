@@ -37,7 +37,7 @@ class NlQuery(BaseModel):
 
 
 SYSTEM_PROMPT = """You translate a natural-language question about training runs into a \
-structured filter for PyTorch Studio AI. Output only the filter.
+structured filter for ID-Torch. Output only the filter.
 
 Available fields:
 - status: one of queued, starting, running, succeeded, failed, stopped (use op eq/ne)

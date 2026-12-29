@@ -5,14 +5,23 @@ Uses real torch export in a subprocess (like training tests) — a few
 seconds. The endpoint serves genuine predictions from the artifact.
 """
 
+import io
+import runpy
 import uuid
+import zipfile
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
+from studio_ir import render_model_code
 
 from helpers import make_project, make_user
+from studio_api.deploy.bundle import build_bundle_zip
+from studio_api.mlmodels.templates import tabular_mlp, text_classification_transformer
 from test_datasets import create_dataset, upload_and_complete
+from test_serving import no_model_servers, serve_model  # noqa: F401 (a fixture)
 
 
 async def _registered_version(client: httpx.AsyncClient, user: dict[str, Any], pid: str) -> str:
@@ -241,6 +250,47 @@ async def test_bundle_download_redirects_to_a_presigned_zip(
         assert r.status_code == 404
 
 
+async def test_torchserve_archive_download_redirects_to_a_presigned_mar(
+    client: httpx.AsyncClient,
+) -> None:
+    """R3.3, FR-13.2: a `.mar` for an operator who already runs TorchServe.
+
+    Per-build rather than active-build-only, like the TorchScript and ONNX
+    downloads and unlike the self-host bundle: someone registering a model
+    with TorchServe may want the build they already validated."""
+    async with client:
+        user = await make_user(client, "archiver")
+        pid = await make_project(client, user)
+        version = await _registered_version(client, user, pid)
+        deployment = (await client.post(
+            f"/api/v1/projects/{pid}/deployments",
+            json={"registry_version_id": version, "name": "archived"},
+            headers=user["headers"],
+        )).json()
+        assert deployment["status"] == "healthy"
+
+        builds = (await client.get(
+            f"/api/v1/deployments/{deployment['id']}/builds", headers=user["headers"],
+        )).json()
+        build_id = builds[0]["id"]
+
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}/builds/{build_id}/mar",
+            headers=user["headers"],
+            follow_redirects=False,
+        )
+        assert r.status_code == 307, r.text
+        assert "model.mar" in r.headers["location"]
+
+        # An outsider gets 404 — existence not leaked.
+        outsider = await make_user(client, "mar-outsider")
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}/builds/{build_id}/mar",
+            headers=outsider["headers"],
+        )
+        assert r.status_code == 404
+
+
 async def test_build_history_reports_the_parity_smoke_report_and_artifact_flags(
     client: httpx.AsyncClient,
 ) -> None:
@@ -278,6 +328,9 @@ async def test_build_history_reports_the_parity_smoke_report_and_artifact_flags(
         assert build["has_onnx"] is True
         assert isinstance(report["onnx_parity_max_abs"], float)
         assert report["onnx_included"] is True
+        # R3.3: a TorchServe archive is built from the same TorchScript
+        # artifact, so it exists for exactly the builds that export cleanly.
+        assert build["has_mar"] is True
 
 
 async def test_torchscript_and_onnx_download_redirect_to_presigned_urls(
@@ -629,3 +682,334 @@ async def test_text_model_deploys_and_serves_token_inputs(client: httpx.AsyncCli
         assert r.status_code == 200, r.text
         pred = r.json()
         assert len(pred["output"][0]) == 2  # 2-class output
+
+        # Right shape, but ids the embedding has no row for: the caller's error.
+        for bad_id in (200, -1):
+            r = await client.post(
+                f"/api/v1/endpoints/{slug}/predict",
+                json={"inputs": [bad_id] + [1] * 15},
+                headers={"x-endpoint-key": key},
+            )
+            assert r.status_code == 422, r.text
+            error = r.json()["error"]
+            assert error["code"] == "validation.failed"
+            assert "between 0 and 199" in error["message"]
+            assert error["details"]["vocab_size"] == 200
+        r = await client.post(
+            f"/api/v1/endpoints/{slug}/predict",
+            json={"inputs": [0, 199] * 8},  # the two ends of the vocabulary
+            headers={"x-endpoint-key": key},
+        )
+        assert r.status_code == 200, r.text
+
+
+async def test_wrong_sized_input_is_a_422_and_is_still_logged_as_an_error(
+    client: httpx.AsyncClient,
+) -> None:
+    async with client:
+        user = await make_user(client, "badshape")
+        pid = await make_project(client, user)
+        version = await _registered_version(client, user, pid)
+        deployment = (await client.post(
+            f"/api/v1/projects/{pid}/deployments",
+            json={"registry_version_id": version, "name": "shape-api"},
+            headers=user["headers"],
+        )).json()
+        key = (await client.post(
+            f"/api/v1/deployments/{deployment['id']}/keys",
+            json={"name": "k"}, headers=user["headers"],
+        )).json()["key"]
+
+        # Too many values, too few, ragged rows, and nothing at all.
+        bad: list[Any] = [[0.0, 0.0, 0.0, 0.0], [[0.0]], [[0.0, 0.0], [0.0]], []]
+        for inputs in bad:
+            r = await client.post(
+                f"/api/v1/endpoints/{deployment['slug']}/predict",
+                json={"inputs": inputs},
+                headers={"x-endpoint-key": key},
+            )
+            assert r.status_code == 422, (inputs, r.text)
+            error = r.json()["error"]
+            assert error["code"] == "validation.failed"
+            assert "shape [2]" in error["message"]
+            assert error["details"]["expected_shape"] == [2]
+
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}/metrics", headers=user["headers"]
+        )
+        assert r.json()["errors_window"] == len(bad)
+
+
+async def test_a_model_failure_on_well_shaped_input_is_not_reported_as_bad_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+
+    from studio_api.deploy import inference
+
+    class Broken(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if x.numel() > 0:
+                raise RuntimeError("corrupt weights")
+            return x
+
+    serve_model(monkeypatch, Broken())
+    with pytest.raises(RuntimeError, match="corrupt weights"):
+        await inference.predict(uuid.uuid4(), "k", [0.0, 0.0], "float32", [2])
+
+
+async def test_a_model_failure_on_valid_token_ids_is_not_reported_as_bad_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+
+    from studio_api.deploy import inference
+
+    class Broken(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = torch.nn.Embedding(200, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            y = self.embed(x)
+            if y.numel() > 0:
+                raise RuntimeError("corrupt weights")
+            return y
+
+    serve_model(monkeypatch, Broken())
+    with pytest.raises(RuntimeError, match="corrupt weights"):
+        await inference.predict(uuid.uuid4(), "k", [0.0, 199.0], "long", [2])
+
+
+def _serve_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: Any, example: Any,
+    signature: dict[str, Any],
+) -> TestClient:
+    """Unzip a real bundle for a traced model and run its server.py."""
+    import torch
+
+    torch.jit.trace(model, example, check_trace=False).save(str(tmp_path / "traced.ts"))
+    data = build_bundle_zip(
+        slug="m", model_bytes=(tmp_path / "traced.ts").read_bytes(), signature=signature
+    )
+    zipfile.ZipFile(io.BytesIO(data)).extractall(tmp_path / "bundle")
+    monkeypatch.chdir(tmp_path / "bundle")  # server.py loads "model.ts"
+    return TestClient(runpy.run_path("server.py")["app"])
+
+
+def _self_host_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ir: Any, example: Any, dtype: str
+) -> TestClient:
+    namespace: dict[str, Any] = {}
+    exec(render_model_code(ir), namespace)  # noqa: S102 — our own codegen
+    return _serve_bundle(
+        tmp_path, monkeypatch, namespace[ir.name]().eval(), example,
+        {"input_shape": ir.input_shape, "dtype": dtype},
+    )
+
+
+def _assert_invalid(server: TestClient, inputs: Any, message: str) -> None:
+    r = server.post("/predict", json={"inputs": inputs})
+    assert r.status_code == 422, (inputs, r.text)
+    assert r.json()["error"]["code"] == "validation.failed"
+    assert message in r.json()["error"]["message"], r.text
+
+
+def test_self_host_server_rejects_wrong_sized_ragged_and_empty_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import torch
+
+    server = _self_host_client(
+        tmp_path, monkeypatch, tabular_mlp(num_features=2, num_outputs=2),
+        torch.randn(2, 2), "float32",
+    )
+    assert server.post("/predict", json={"inputs": [0.0, 0.0]}).status_code == 200
+    batch = server.post("/predict", json={"inputs": [[0.0, 0.0], [1.0, 1.0]]})
+    assert len(batch.json()["output"]) == 2
+    for inputs in ([0.0, 0.0, 0.0, 0.0], [[0.0]]):
+        _assert_invalid(server, inputs, "do not fit this model")
+    _assert_invalid(server, [], "Inputs are empty")
+    _assert_invalid(server, [[0.0, 0.0], [0.0]], "not a rectangular array")
+
+
+# Models that accept an empty tensor: without a check, argmax is what fails.
+_TAKES_EMPTY = [("relu", "float32"), ("embedding", "long")]
+
+
+def _taking_empty(kind: str) -> tuple[Any, Any]:
+    import torch
+
+    if kind == "relu":
+        return torch.nn.ReLU(), torch.zeros(1, 2)
+    return torch.nn.Embedding(5, 2), torch.zeros(1, 2, dtype=torch.long)
+
+
+@pytest.mark.parametrize("empty", [[], [[]]])
+@pytest.mark.parametrize(("kind", "dtype"), _TAKES_EMPTY)
+async def test_hosted_predict_rejects_empty_input(
+    monkeypatch: pytest.MonkeyPatch, kind: str, dtype: str, empty: Any
+) -> None:
+    from studio_api.deploy import inference
+    from studio_api.errors import ApiError
+
+    serve_model(monkeypatch, _taking_empty(kind)[0])
+    with pytest.raises(ApiError) as raised:
+        await inference.predict(uuid.uuid4(), "k", empty, dtype, [2])
+    assert (raised.value.status, raised.value.code) == (422, "validation.failed")
+    assert raised.value.message == (
+        "Inputs are empty. Expected one sample of shape [2], or a batch of them."
+    )
+
+
+@pytest.mark.parametrize(("kind", "dtype"), _TAKES_EMPTY)
+def test_self_host_server_rejects_empty_input_a_model_would_accept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, dtype: str
+) -> None:
+    model, example = _taking_empty(kind)
+    server = _serve_bundle(
+        tmp_path, monkeypatch, model, example, {"input_shape": [2], "dtype": dtype}
+    )
+    for empty in ([], [[]]):
+        _assert_invalid(server, empty, "Inputs are empty. Expected one sample of shape [2]")
+
+
+def test_self_host_server_rejects_ids_outside_the_vocabulary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import torch
+
+    ir = text_classification_transformer(vocab_size=50, seq_len=4, embed_dim=16, nhead=2)
+    server = _self_host_client(
+        tmp_path, monkeypatch, ir, torch.randint(0, 50, (2, 4)), "long"
+    )
+    assert server.post("/predict", json={"inputs": [0, 49, 1, 2]}).status_code == 200
+    for bad_id in (50, -1):
+        _assert_invalid(server, [bad_id, 1, 1, 1], "between 0 and 49")
+
+
+# JSON has no NaN, but Python's parser (and so the API) accepts these.
+NON_FINITE_BODIES = (
+    '{"inputs": [NaN, 0]}', '{"inputs": [[0, Infinity]]}', '{"inputs": [1e39, 0]}'
+)
+JSON = {"content-type": "application/json"}
+
+
+def test_self_host_server_rejects_non_finite_input_and_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import torch
+
+    class Divide(torch.nn.Module):
+        def forward(self, x: Any) -> Any:
+            return x / x
+
+    server = _serve_bundle(
+        tmp_path, monkeypatch, Divide(), torch.ones(2, 2),
+        {"input_shape": [2], "dtype": "float32"},
+    )
+    for body in NON_FINITE_BODIES:
+        r = server.post("/predict", content=body, headers=JSON)
+        assert r.status_code == 422, (body, r.text)
+        assert "finite" in r.json()["error"]["message"]
+    r = server.post("/predict", json={"inputs": [0.0, 0.0]})  # 0/0
+    assert r.status_code == 500
+    assert r.json()["error"]["code"] == "model.non_finite_output"
+
+
+async def _deployed(client: httpx.AsyncClient, label: str) -> tuple[Any, str, str, dict[str, Any]]:
+    """(user, project id, registry version id, deployment) for a live endpoint."""
+    user = await make_user(client, label)
+    pid = await make_project(client, user)
+    version = await _registered_version(client, user, pid)
+    r = await client.post(
+        f"/api/v1/projects/{pid}/deployments",
+        json={"registry_version_id": version, "name": f"{label}-api"},
+        headers=user["headers"],
+    )
+    assert r.json()["status"] == "healthy", r.text
+    return user, pid, version, r.json()
+
+
+async def test_non_finite_values_are_answered_and_logged_not_crashed_on(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with client:
+        user, _pid, _version, deployment = await _deployed(client, "nonfinite")
+        key = (await client.post(
+            f"/api/v1/deployments/{deployment['id']}/keys",
+            json={"name": "k"}, headers=user["headers"],
+        )).json()["key"]
+        url = f"/api/v1/endpoints/{deployment['slug']}/predict"
+        for body in NON_FINITE_BODIES:
+            r = await client.post(url, content=body, headers={**JSON, "x-endpoint-key": key})
+            assert r.status_code == 422, (body, r.text)
+            assert r.json()["error"]["code"] == "validation.failed"
+
+        import torch
+
+        class Gone(torch.nn.Module):  # a model gone wrong
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x * float("nan")
+
+        serve_model(monkeypatch, Gone())
+        r = await client.post(url, json={"inputs": [0.0, 0.0]}, headers={"x-endpoint-key": key})
+        assert r.status_code == 500, r.text
+        assert r.json()["error"]["code"] == "model.non_finite_output"
+
+        r = await client.get(
+            f"/api/v1/deployments/{deployment['id']}/metrics", headers=user["headers"]
+        )
+        assert r.json()["errors_window"] == len(NON_FINITE_BODIES) + 1
+
+
+@pytest.mark.parametrize("when", ["_run_export", "_ready_and_activate"])
+async def test_a_cancelled_build_never_activates(
+    client: httpx.AsyncClient, db_session: Any, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    from sqlalchemy import select, update
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from studio_api.deploy import build as build_job
+    from studio_api.models import BuildStatus, DeploymentBuild, Job, JobStatus
+    from studio_api.settings import get_settings
+
+    async with client:
+        user, pid, version, deployment = await _deployed(client, f"cancel{when}".replace("_", ""))
+        real = getattr(build_job, when)
+
+        async def cancel_then_continue(*args: Any) -> Any:
+            # The job runs on its own event loop, where db_session can't be used.
+            engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
+            async with engine.begin() as connection:
+                cancelled = await connection.execute(
+                    update(Job)
+                    .where(
+                        Job.project_id == uuid.UUID(pid),  # other tests leave jobs behind
+                        Job.kind == "build.deployment",
+                        Job.status == JobStatus.running,
+                    )
+                    .values(status=JobStatus.cancelled)
+                )
+            await engine.dispose()
+            assert cancelled.rowcount == 1
+            return await real(*args)
+
+        monkeypatch.setattr(build_job, when, cancel_then_continue)
+        r = await client.post(
+            f"/api/v1/deployments/{deployment['id']}/redeploy",
+            json={"registry_version_id": version}, headers=user["headers"],
+        )
+        assert r.status_code == 200, r.text
+
+        # The build that was serving still is.
+        assert r.json()["status"] == "healthy"
+        assert r.json()["active_build_id"] == deployment["active_build_id"]
+        newest = await db_session.scalar(
+            select(DeploymentBuild)
+            .where(DeploymentBuild.deployment_id == uuid.UUID(deployment["id"]))
+            .order_by(DeploymentBuild.created_at.desc())
+            .limit(1)
+        )
+        assert newest.status == BuildStatus.failed and "Cancelled" in newest.error

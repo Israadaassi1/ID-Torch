@@ -15,7 +15,9 @@ parsing stdout so output size and incidental print()s from user code never
 corrupt the structured result.
 """
 
-PREDICT_SCRIPT = '''
+from studio_api.training.audio_features import AUDIO_FEATURES_SOURCE
+
+_PREDICT_BODY = '''
 import base64
 import importlib.util
 import io
@@ -340,6 +342,8 @@ def main():
             )
         elif mode == "text":
             result = predict_text(entrypoint, INPUTS["text"], INPUTS.get("explain_method"))
+        elif mode == "audio":
+            result = predict_audio(entrypoint, INPUTS["audio_base64"], INPUTS["recipe"])
         else:
             result = predict_tabular(entrypoint, INPUTS["inputs"])
     except ValueError as exc:
@@ -354,3 +358,57 @@ def main():
 if __name__ == "__main__":
     main()
 '''
+
+
+# Audio (R4.8): the trainer's own feature code, included verbatim — see
+# training/audio_features.py for why it is shared as source, not imported.
+_PREDICT_AUDIO = r'''
+
+SUPPORTED_AUDIO_RECIPE = {"feature": "log_mel", "normalization": "per_clip_standardize",
+                          "window": "hann", "mel_scale": "htk"}
+
+
+def predict_audio(entrypoint, audio_base64, recipe):
+    import torch
+
+    for key, expected in SUPPORTED_AUDIO_RECIPE.items():
+        if recipe.get(key) != expected:
+            raise ValueError(
+                f"this model's audio features ({key}={recipe.get(key)!r}) are not ones "
+                "this inspector can compute"
+            )
+    decoded = read_wav_mono(io.BytesIO(base64.b64decode(audio_base64)))
+    if decoded is None:
+        raise ValueError(
+            "the clip must be a PCM WAV file — the only format this model's trainer reads"
+        )
+    samples, rate = decoded
+    if len(samples) == 0:
+        raise ValueError("the clip contains no audio samples")
+    target_rate = int(recipe["sample_rate"])
+    n_fft, hop = int(recipe["n_fft"]), int(recipe["hop_length"])
+    n_mels, frames = int(recipe["n_mels"]), int(recipe["frames"])
+    features = log_mel(
+        resample(samples, rate, target_rate), n_mels, frames,
+        mel_filterbank(n_mels, n_fft, target_rate), n_fft, hop,
+    ).unsqueeze(0)
+    model = _load_model(entrypoint)
+    with torch.no_grad():
+        probs = torch.softmax(model(features), dim=-1)[0].tolist()
+    predicted = int(max(range(len(probs)), key=lambda i: probs[i]))
+    classes = list(recipe.get("classes") or [])
+    label = classes[predicted] if predicted < len(classes) else str(predicted)
+    return {
+        "predicted_class": label,
+        "confidence": round(probs[predicted], 4),
+        "probabilities": [round(p, 4) for p in probs],
+        "classes": classes,
+    }
+'''
+
+_MAIN_ANCHOR = "\n\ndef main():"
+if _PREDICT_BODY.count(_MAIN_ANCHOR) != 1:
+    raise RuntimeError("predict_script: expected exactly one main() to insert audio before")
+PREDICT_SCRIPT = _PREDICT_BODY.replace(
+    _MAIN_ANCHOR, AUDIO_FEATURES_SOURCE + _PREDICT_AUDIO + _MAIN_ANCHOR, 1
+)

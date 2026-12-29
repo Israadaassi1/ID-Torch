@@ -7,6 +7,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 
 import { AgentPanel } from "@/components/agent-panel";
 import { CommandPalette } from "@/components/command-palette";
+import { ConnectionBanner } from "@/components/connection-banner";
 import { PresenceDots } from "@/components/presence";
 import { Tour } from "@/components/tour";
 import { api } from "@/lib/api/client";
@@ -18,6 +19,16 @@ import { isPaletteShortcut } from "@/lib/palette";
 import { loginHref } from "@/lib/team";
 import { hasSeenTour, markTourSeen } from "@/lib/tour";
 import { studioSocket } from "@/lib/ws";
+
+/** Below Tailwind's `lg`, where the AI panel is an overlay instead of docked.
+ * Drives behaviour and ARIA only; layout is all CSS. */
+const NARROW = "(width < 64rem)";
+
+function watchNarrow(onChange: () => void) {
+  const query = window.matchMedia(NARROW);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+}
 
 /** Project-scoped items activate once the user is inside a project. */
 type RailHref = (projectId: string) => string;
@@ -56,6 +67,24 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   });
   const agentOpen = useAgentInbox((s) => s.panelOpen);
   const togglePanel = useAgentInbox((s) => s.togglePanel);
+  // On a narrow screen the panel is an overlay with its own open state, closed by
+  // default, so it never touches the desktop `panelOpen` choice.
+  const isNarrow = useSyncExternalStore(
+    watchNarrow,
+    () => window.matchMedia(NARROW).matches,
+    () => false,
+  );
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [sheetPath, setSheetPath] = useState(pathname);
+  if (sheetPath !== pathname) {
+    setSheetPath(pathname);
+    setSheetOpen(false);
+  }
+  // Widening past `lg` drops the overlay rather than bringing it back later.
+  if (!isNarrow && sheetOpen) setSheetOpen(false);
+  const agentButtonRef = useRef<HTMLButtonElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const wasSheetOpen = useRef(false);
   const [palette, setPalette] = useState<"all" | "projects" | null>(null);
   const [showTour, setShowTour] = useState(false);
   // An explicit sign-out goes to plain /login, not /login?next=<current page>.
@@ -63,6 +92,9 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   const mainRef = useRef<HTMLElement>(null);
   // The AI panel is project-scoped — omnipresent inside a project.
   const projectId = projectIdFromPath(pathname);
+  const sheetActive = !!projectId && isNarrow && sheetOpen;
+  const panelVisible = isNarrow ? sheetOpen : agentOpen;
+  const toggleAgent = () => (isNarrow ? setSheetOpen((open) => !open) : togglePanel());
   // Open alerts show as a badge on Deploy, where they are handled. The key and
   // shape match the Deploy page's query, so the cache is shared.
   const alerts = useQuery({
@@ -132,6 +164,36 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     if (user) markTourSeen(user.id, localStorage);
   }
 
+  // A prompt handed to the AI (palette, overview cards) opens the overlay.
+  useEffect(
+    () =>
+      useAgentInbox.subscribe((state, previous) => {
+        if (state.prompt && state.prompt !== previous.prompt && window.matchMedia(NARROW).matches) {
+          setSheetOpen(true);
+        }
+      }),
+    [],
+  );
+
+  // Focus goes into the overlay on open and back to its button on close. Done
+  // after commit: until then the button is still inert and cannot take focus.
+  // Declared before the route effect so that `main` wins on navigation.
+  useEffect(() => {
+    if (sheetActive) closeButtonRef.current?.focus();
+    else if (wasSheetOpen.current) agentButtonRef.current?.focus();
+    wasSheetOpen.current = sheetActive;
+  }, [sheetActive]);
+
+  useEffect(() => {
+    if (!sheetActive) return;
+    const onKey = (e: KeyboardEvent) => {
+      // The palette and tour sit above the overlay and handle their own Escape.
+      if (e.key === "Escape" && !e.defaultPrevented) setSheetOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [sheetActive]);
+
   // Focus management for the SPA route changes App Router doesn't announce on
   // its own (NFR-5): move focus to the main landmark so screen-reader and
   // keyboard users land somewhere sensible, skipping the initial page load
@@ -152,7 +214,9 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   if (!hydrated || !refreshToken) return null;
 
   return (
-    <>
+    // Exactly the window's height and clipped, so the document never scrolls: the
+    // in-flow skip link would otherwise add to it, and so would `sr-only` text.
+    <div className="relative flex h-screen flex-col overflow-clip max-md:h-dvh">
       {/* Deliberately not the shared `sr-only` utility: `<body>` is a flex
           container (see app/layout.tsx), and Chromium orders sequential focus
           navigation within a flex container by layout position — an
@@ -164,26 +228,30 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           padding would force the box past its 1px clip regardless. */}
       <a
         href="#main-content"
+        inert={sheetActive}
         onClick={() => mainRef.current?.focus()}
         className="block h-px w-px overflow-hidden whitespace-nowrap focus:fixed focus:top-2 focus:left-2 focus:z-60 focus:h-auto focus:w-auto focus:overflow-visible focus:rounded-md focus:bg-primary focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:whitespace-normal focus:text-white"
       >
         Skip to main content
       </a>
-      <div className="flex h-screen flex-col">
-        <header className="flex h-14 shrink-0 items-center justify-between border-b border-white/8 bg-surface/60 px-4 backdrop-blur">
-          <Link href="/" className="flex items-center gap-2">
+      <div className="flex min-h-0 flex-1 flex-col">
+        <header
+          inert={sheetActive}
+          className="flex h-14 shrink-0 items-center justify-between border-b border-white/8 bg-surface/60 px-4 backdrop-blur max-md:gap-2 max-md:px-3"
+        >
+          <Link href="/" className="flex items-center gap-2 max-md:shrink-0">
             <span className="text-primary">◆</span>
-            <span className="text-sm font-semibold tracking-wide text-fg">
-              PyTorch Studio AI
+            <span className="text-sm font-semibold tracking-wide text-fg max-md:sr-only">
+              ID-Torch
             </span>
           </Link>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 max-md:min-w-0 max-md:gap-1 max-md:whitespace-nowrap">
             {projectId && (
               <button
                 data-tour="switcher"
                 onClick={() => setPalette("projects")}
                 title="Switch project"
-                className="max-w-48 truncate rounded-md px-2 py-1 text-sm text-fg-secondary transition-colors hover:bg-white/5 hover:text-fg"
+                className="max-w-48 truncate rounded-md px-2 max-md:min-w-0 py-1 text-sm text-fg-secondary transition-colors hover:bg-white/5 hover:text-fg"
               >
                 {currentProject.data?.name ?? "…"} <span aria-hidden>▾</span>
               </button>
@@ -195,19 +263,27 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
               className="flex items-center gap-2 rounded-md border border-white/10 px-2.5 py-1 text-sm text-fg-muted transition-colors hover:bg-white/5 hover:text-fg"
             >
               Search
-              <kbd className="rounded bg-white/8 px-1.5 text-[10px] text-fg-secondary">Ctrl K</kbd>
+              <kbd className="rounded bg-white/8 px-1.5 text-[10px] text-fg-secondary max-md:hidden">Ctrl K</kbd>
             </button>
-            {projectId && <PresenceDots projectId={projectId} />}
+            {/* Hidden, not unmounted, on phones: its subscription marks us present. */}
+            {projectId && (
+              <div className="hidden md:contents">
+                <PresenceDots projectId={projectId} />
+              </div>
+            )}
             {projectId && (
               <button
+                ref={agentButtonRef}
                 data-tour="agent"
-                onClick={togglePanel}
+                onClick={toggleAgent}
                 title="Toggle AI panel"
+                aria-label={isNarrow ? "Ask AI, open panel" : undefined}
+                aria-expanded={isNarrow ? sheetOpen : undefined}
                 className={`rounded-md px-2 py-1 text-sm transition-colors ${
-                  agentOpen ? "text-primary" : "text-fg-muted hover:text-fg"
+                  panelVisible ? "text-primary" : "text-fg-muted hover:text-fg"
                 }`}
               >
-                ✦ AI
+                ✦ <span className="lg:hidden">Ask </span>AI
               </button>
             )}
             <button
@@ -220,9 +296,9 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
                 learning ? "bg-accent/15 text-accent" : "text-fg-muted hover:text-fg"
               }`}
             >
-              ◎ Learn
+              ◎<span className="max-md:sr-only"> Learn</span>
             </button>
-            <span className="text-sm text-fg-secondary">{user?.name}</span>
+            <span className="text-sm text-fg-secondary max-md:hidden">{user?.name}</span>
             <button
               onClick={() => {
                 signedOut.current = true;
@@ -236,10 +312,11 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-0 flex-1 max-md:flex-col">
           <nav
             data-tour="rail"
-            className="flex w-16 shrink-0 flex-col items-center gap-1 border-r border-white/8 bg-surface/40 py-4"
+            inert={sheetActive}
+            className="flex shrink-0 items-center border-white/8 bg-surface/40 max-md:border-b max-md:p-1 md:w-16 md:flex-col md:gap-1 md:border-r md:py-4"
           >
             {RAIL.map((item) => {
               const href = item.global ? item.href("") : projectId ? item.href(projectId) : null;
@@ -249,7 +326,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
                   <div
                     key={item.label}
                     title={`${item.label} — open a project first`}
-                    className="flex size-11 cursor-not-allowed flex-col items-center justify-center rounded-lg text-lg text-fg-muted/40"
+                    className="flex size-11 cursor-not-allowed flex-col max-md:min-w-0 max-md:flex-1 items-center justify-center rounded-lg text-lg text-fg-muted/40"
                   >
                     <span aria-hidden>{item.icon}</span>
                     <span className="text-[9px]">{item.label}</span>
@@ -262,7 +339,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
                   href={href}
                   title={badge ? `${item.label} — ${badge.description}` : item.label}
                   aria-label={badge ? `${item.label}, ${badge.description}` : item.label}
-                  className={`flex size-11 flex-col items-center justify-center rounded-lg text-lg transition-colors ${
+                  className={`flex size-11 flex-col items-center justify-center rounded-lg text-lg transition-colors max-md:min-w-0 max-md:flex-1 ${
                     pathname === href
                       ? "bg-primary/15 text-primary"
                       : "text-fg-muted hover:bg-white/5 hover:text-fg"
@@ -293,13 +370,35 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
             id="main-content"
             ref={mainRef}
             tabIndex={-1}
-            className="flex-1 overflow-y-auto overflow-x-hidden p-6 focus:outline-none"
+            inert={sheetActive}
+            className="relative flex-1 overflow-y-auto overflow-x-hidden p-6 focus:outline-none max-md:p-4"
           >
             {children}
           </main>
-          {projectId && agentOpen && (
-            <aside className="w-100 shrink-0 overflow-hidden border-l border-white/8 bg-surface/40">
-              <AgentPanel projectId={projectId} />
+          {/* One instance, shown and hidden with CSS so the conversation, draft
+              and reply in progress survive closing it. */}
+          {projectId && (
+            <aside
+              role={sheetActive ? "dialog" : undefined}
+              aria-modal={sheetActive || undefined}
+              aria-label={sheetActive ? "AI panel" : undefined}
+              className={`flex-col overflow-clip border-white/8 max-lg:fixed max-lg:inset-0 max-lg:z-40 max-lg:bg-surface lg:relative lg:w-100 lg:shrink-0 lg:border-l lg:bg-surface/40 ${
+                sheetOpen ? "max-lg:flex" : "max-lg:hidden"
+              } ${agentOpen ? "lg:flex" : "lg:hidden"}`}
+            >
+              <div className="flex shrink-0 justify-end border-b border-white/8 px-2 py-1.5 lg:hidden">
+                <button
+                  ref={closeButtonRef}
+                  onClick={() => setSheetOpen(false)}
+                  aria-label="Close AI panel"
+                  className="rounded-md px-3 py-1.5 text-sm text-fg-secondary hover:bg-white/5 hover:text-fg"
+                >
+                  Close ✕
+                </button>
+              </div>
+              <div className="min-h-0 flex-1">
+                <AgentPanel projectId={projectId} visible={panelVisible} />
+              </div>
             </aside>
           )}
         </div>
@@ -310,8 +409,8 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
             onClose={() => setPalette(null)}
             actions={{
               learning,
-              agentOpen,
-              toggleAgent: togglePanel,
+              agentOpen: panelVisible,
+              toggleAgent,
               toggleLearning: () => toggleLearning.mutate(),
               signOut: () => {
                 signedOut.current = true;
@@ -324,7 +423,8 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           />
         )}
         {showTour && !palette && <Tour onDone={finishTour} />}
+        <ConnectionBanner />
       </div>
-    </>
+    </div>
   );
 }

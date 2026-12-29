@@ -67,6 +67,17 @@ def _report_for(ir: ModelIR) -> dict[str, object]:
         raise ApiError("validation.failed", str(exc), 422) from exc
 
 
+def _render_for(ir: ModelIR) -> str:
+    """Codegen refuses an IR carrying an opaque custom-module node (R4.6):
+    it records such a layer's name but never its body, so there is nothing
+    to render. That is a request problem, not a server fault, so it has to
+    arrive as a 422 like every other IR validation failure."""
+    try:
+        return render_model_code(ir)
+    except IrValidationError as exc:
+        raise ApiError("validation.failed", str(exc), 422) from exc
+
+
 async def create_model(
     session: AsyncSession,
     project_id: uuid.UUID,
@@ -82,7 +93,7 @@ async def create_model(
 
     ir = build_template(template or _default_template(task), task, template_params)
     report = _report_for(ir)
-    code = render_model_code(ir)
+    code = _render_for(ir)
     snapshot_key = await _store_snapshot(project_id, {"model.py": code})
 
     version = ModelVersion(
@@ -178,7 +189,7 @@ async def save_ir(
     except (ValueError, IrValidationError) as exc:
         raise ApiError("validation.failed", str(exc), 422) from exc
     report = _report_for(ir)
-    code = render_model_code(ir)
+    code = _render_for(ir)
 
     snapshot_key = await _store_snapshot(project_id, {"model.py": code})
     latest = await _next_version(session, model.id)
@@ -212,7 +223,14 @@ def get_cost_estimate(version: ModelVersion, batch: int, optimizer: str) -> Cost
     shape_report = (
         ShapeReport.model_validate(version.shape_report) if version.shape_report else None
     )
-    return build_cost_report(ir, shape_report, batch=batch, optimizer=optimizer)
+    try:
+        return build_cost_report(ir, shape_report, batch=batch, optimizer=optimizer)
+    except IrValidationError as exc:
+        # An IR with an opaque custom-module node can be drawn but not
+        # costed: the estimate would read as the model's own totals while
+        # omitting whatever that block does. Same 422 as a version with no
+        # IR at all, just a more specific reason.
+        raise ApiError("validation.failed", str(exc), 422) from exc
 
 
 async def _refresh_architecture_diagram_if_present(
@@ -274,12 +292,17 @@ async def generate_project_version(
     if latest is None:
         raise ApiError("resource.conflict", "Model has no versions yet.", 409)
 
+    # Ownership first: another project's id must answer like a made-up one.
     dataset_version = await session.get(DatasetVersion, dataset_version_id)
-    if dataset_version is None or dataset_version.status != VersionStatus.ready:
-        raise ApiError("resource.conflict", "Dataset version missing or not ready.", 409)
-    dataset = await session.get(Dataset, dataset_version.dataset_id)
-    if dataset is None or dataset.project_id != project_id:
+    dataset = (
+        None
+        if dataset_version is None
+        else await session.get(Dataset, dataset_version.dataset_id)
+    )
+    if dataset_version is None or dataset is None or dataset.project_id != project_id:
         raise ApiError("resource.not_found", "Dataset version not found.", 404)
+    if dataset_version.status != VersionStatus.ready:
+        raise ApiError("resource.conflict", "Dataset version is not ready.", 409)
     supported = (Modality.tabular, Modality.image, Modality.text)
     if dataset.modality not in supported:
         label = dataset.modality.value if dataset.modality is not None else "unknown"

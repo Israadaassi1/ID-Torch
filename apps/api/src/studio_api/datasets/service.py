@@ -4,10 +4,13 @@ import math
 import uuid
 from datetime import UTC, datetime, timedelta
 
+from botocore.exceptions import ClientError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api import quotas
+from studio_api.datasets import media
+from studio_api.datasets.profilers import IMAGE_EXTENSIONS
 from studio_api.datasets.splits import (
     STRATEGIES,
     STRATEGY_HASH,
@@ -32,10 +35,12 @@ MAX_DATASET_BYTES = 10 * 1024**3  # 10 GB (FR-3.1)
 PART_SIZE = 16 * 1024**2  # 16 MiB parts
 UPLOAD_SESSION_TTL_HOURS = 24
 
+# Derived from the sets ingest dispatches on, so an upload this accepts is one
+# ingest can read. (They had drifted: .wav/.mp3/.flac/.mp4 and single images
+# were accepted here and then failed ingest as "Unsupported dataset file type".)
 ALLOWED_EXTENSIONS = {
     ".csv", ".json", ".jsonl", ".zip", ".txt", ".md",
-    ".wav", ".mp3", ".flac", ".mp4",
-    ".png", ".jpg", ".jpeg", ".webp",
+    *IMAGE_EXTENSIONS, *media.AUDIO_EXTENSIONS, *media.VIDEO_EXTENSIONS,
 }
 
 
@@ -165,8 +170,9 @@ async def start_upload_session(
             {"max_bytes": MAX_DATASET_BYTES},
         )
     name = _safe_filename(filename)
-    next_version = await _next_version_number(session, dataset.id)
-    object_key = f"{dataset.project_id}/{dataset.id}/v{next_version}/{name}"
+    # A directory of its own: training reads whatever is under the version's
+    # prefix, and the version number isn't known until the upload completes.
+    object_key = f"{dataset.project_id}/{dataset.id}/{uuid.uuid4().hex}/{name}"
 
     upload_id = storage.create_multipart_upload("datasets", object_key, content_type)
     part_count = max(1, math.ceil(total_bytes / PART_SIZE))
@@ -228,6 +234,11 @@ async def resume_upload_session(
 
 
 async def _next_version_number(session: AsyncSession, dataset_id: uuid.UUID) -> int:
+    """Holds a lock on the dataset until the caller commits the new version, so
+    two requests at once can't be given the same number."""
+    await session.execute(
+        select(Dataset.id).where(Dataset.id == dataset_id).with_for_update(key_share=True)
+    )
     current = await session.scalar(
         select(func.max(DatasetVersion.version)).where(DatasetVersion.dataset_id == dataset_id)
     )
@@ -266,6 +277,39 @@ async def _stratification_label(session: AsyncSession, version: DatasetVersion) 
         "a continuous target has none to balance. Use the hash_by_index strategy instead.",
         422,
     )
+
+
+async def chart_object_key(
+    session: AsyncSession, version: DatasetVersion, chart_key: str
+) -> str:
+    """Where in the viz bucket a version's chart payload is (FR-4.2).
+
+    Ingest writes charts under the version it profiled. A split version (or a
+    split of one) copies the manifest but not the objects, so they are found on
+    the earlier version of the same data. Size and row count are matched as well
+    as the prefix, because two uploads opened at once can share a prefix."""
+    analysis = await session.scalar(
+        select(DatasetAnalysis).where(DatasetAnalysis.dataset_version_id == version.id)
+    )
+    manifest = (analysis.viz_manifest if analysis is not None else None) or {}
+    if chart_key not in [chart["key"] for chart in manifest.get("charts", [])]:
+        raise ApiError("resource.not_found", "Chart not found.", 404)
+    owners = await session.scalars(
+        select(DatasetVersion.id)
+        .where(
+            DatasetVersion.dataset_id == version.dataset_id,
+            DatasetVersion.storage_prefix == version.storage_prefix,
+            DatasetVersion.size_bytes == version.size_bytes,
+            DatasetVersion.num_samples == version.num_samples,
+            DatasetVersion.version <= version.version,
+        )
+        .order_by(DatasetVersion.version.desc())
+    )
+    for owner_id in owners.all():
+        key = f"{owner_id}/{chart_key}.json"
+        if await storage.stat_object("viz", key) is not None:
+            return key
+    raise ApiError("resource.not_found", "Chart not found.", 404)
 
 
 async def create_splits(
@@ -367,16 +411,40 @@ async def complete_upload(
     project_id: uuid.UUID,
     actor_id: uuid.UUID,
 ) -> DatasetVersion:
+    # Locked until the commit below: a second completion of the same session
+    # waits here, then sees it is already completed.
+    await session.refresh(upload, with_for_update=True)
     if upload.status != UploadStatus.pending:
         raise ApiError("resource.conflict", f"Upload session already {upload.status.value}.", 409)
     if upload.expires_at <= _now():
         raise ApiError("auth.token_expired", "Upload session has expired.", 401)
     if not parts:
         raise ApiError("validation.failed", "At least one uploaded part is required.", 422)
+    # Storage accepts a repeated number and stores that part twice.
+    numbers = [number for number, _ in parts]
+    if len(set(numbers)) != len(numbers) or not all(1 <= n <= 10_000 for n in numbers):
+        raise ApiError(
+            "validation.failed", "Part numbers must be unique and between 1 and 10000.", 422
+        )
 
-    await storage.complete_multipart_upload(
-        "datasets", upload.object_key, upload.multipart_upload_id, parts
-    )
+    try:
+        await storage.complete_multipart_upload(
+            "datasets", upload.object_key, upload.multipart_upload_id, parts
+        )
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code")
+        if code in ("InvalidPart", "InvalidPartOrder", "EntityTooSmall"):
+            # Nothing was changed: the session stays pending for another try.
+            raise ApiError(
+                "validation.failed",
+                f"Storage rejected the list of uploaded parts ({code}).",
+                422,
+            ) from exc
+        if code == "NoSuchUpload":
+            raise ApiError(
+                "resource.conflict", "Storage no longer has this upload. Start a new one.", 409
+            ) from exc
+        raise
     stat = await storage.stat_object("datasets", upload.object_key)
     if stat is None:
         raise ApiError("sandbox.failed", "Upload completed but the object is missing.", 502)
@@ -388,6 +456,9 @@ async def complete_upload(
         # gated before the fact) — don't leave a quota-rejected upload
         # occupying the storage it was just refused for.
         await storage.delete_object("datasets", upload.object_key)
+        # S3 can't complete this upload a second time.
+        upload.status = UploadStatus.aborted
+        await session.commit()
         raise
 
     version = DatasetVersion(

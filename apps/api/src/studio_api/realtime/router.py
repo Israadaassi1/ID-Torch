@@ -20,12 +20,13 @@ from typing import Annotated
 import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from studio_api.auth.deps import CurrentUser
-from studio_api.db import get_engine
+from studio_api.db import get_engine, get_session
 from studio_api.models import ProjectMember, Role, User
 from studio_api.projects.deps import ProjectCtx, require_project_role
+from studio_api.projects.scope import key_project, limit_to_project
 from studio_api.realtime import presence
 from studio_api.redis import get_redis
 from studio_api.settings import get_settings
@@ -39,21 +40,29 @@ TICKET_KEY = "ws:ticket:{token}"
 
 
 @router.get("/ws/ticket")
-async def create_ws_ticket(user: CurrentUser) -> dict[str, str]:
+async def create_ws_ticket(
+    user: CurrentUser, session: Annotated[AsyncSession, Depends(get_session)]
+) -> dict[str, str]:
     token = secrets.token_urlsafe(32)
-    await get_redis().set(TICKET_KEY.format(token=token), str(user.id), ex=TICKET_TTL_SECONDS)
+    # "user" or "user:project": a ticket minted by an API key keeps its limit.
+    scope = key_project(session)
+    value = str(user.id) if scope is None else f"{user.id}:{scope}"
+    await get_redis().set(TICKET_KEY.format(token=token), value, ex=TICKET_TTL_SECONDS)
     return {"ticket": token}
 
 
-async def _redeem_ticket(client: aioredis.Redis, token: str) -> uuid.UUID | None:
+async def _redeem_ticket(
+    client: aioredis.Redis, token: str
+) -> tuple[uuid.UUID, uuid.UUID | None] | None:
     """One-time redemption: read + delete atomically."""
     value = await client.getdel(TICKET_KEY.format(token=token))
     if value is None:
         return None
-    return uuid.UUID(value if isinstance(value, str) else value.decode())
+    user_id, _, scope = (value if isinstance(value, str) else value.decode()).partition(":")
+    return uuid.UUID(user_id), uuid.UUID(scope) if scope else None
 
 
-async def _authorize_channel(channel: str, user_id: uuid.UUID) -> bool:
+async def _authorize_channel(channel: str, user_id: uuid.UUID, scope: uuid.UUID | None) -> bool:
     """`project:{uuid}` / `conv:{uuid}` → membership check on the owning
     project. Unknown channel shapes are denied."""
     kind, _, ident = channel.partition(":")
@@ -65,6 +74,8 @@ async def _authorize_channel(channel: str, user_id: uuid.UUID) -> bool:
         return False
     sessions = async_sessionmaker(get_engine(), expire_on_commit=False)
     async with sessions() as session:
+        if scope is not None:
+            limit_to_project(session, scope)
         if kind == "conv":
             from studio_api.models import Conversation
 
@@ -112,10 +123,11 @@ async def websocket_gateway(websocket: WebSocket) -> None:
     forward_task: asyncio.Task[None] | None = None
     try:
         token = websocket.query_params.get("ticket", "")
-        user_id = await _redeem_ticket(redis, token) if token else None
-        if user_id is None:
+        redeemed = await _redeem_ticket(redis, token) if token else None
+        if redeemed is None:
             await websocket.close(code=4401, reason="invalid or expired ticket")
             return
+        user_id, scope = redeemed
 
         # pubsub.listen() requires at least one subscription; a private
         # per-connection channel keeps the loop alive from the start.
@@ -160,7 +172,7 @@ async def websocket_gateway(websocket: WebSocket) -> None:
                 granted: list[str] = []
                 denied: list[str] = []
                 for channel in requested:
-                    if await _authorize_channel(channel, user_id):
+                    if await _authorize_channel(channel, user_id, scope):
                         await pubsub.subscribe(channel)
                         granted.append(channel)
                         pid = _project_channel_id(channel)

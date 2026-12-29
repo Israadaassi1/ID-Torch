@@ -39,7 +39,9 @@ class RefreshToken(TimestampMixin, Base):
     """Opaque rotating refresh tokens (docs/08-security.md §2).
 
     Rotation: each use revokes the row and issues a child in the same family.
-    Reuse detection: presenting an already-revoked token revokes the family.
+    Reuse detection: presenting an already-revoked token revokes the family,
+    except within refresh_reuse_grace_seconds of revoked_at (auth/service.py).
+    A family has at most one live token.
     """
 
     __tablename__ = "refresh_tokens"

@@ -7,14 +7,20 @@ trainer → metrics/logs/artifacts. Small on purpose (~seconds).
 
 import io
 import random
+import sys
 import uuid
+from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from PIL import Image
 from sqlalchemy import select
 
 from helpers import make_project, make_user
+from studio_api import sandbox_runner
+from studio_api.models import Job
+from studio_api.settings import get_settings
 from test_datasets import create_dataset, image_zip, upload_and_complete
 
 
@@ -383,7 +389,7 @@ async def test_text_pause_then_resume_reuses_persisted_vocab(
 
 
 async def test_pause_then_resume_continues_from_checkpoint(
-    client: httpx.AsyncClient, db_session: Any
+    client: httpx.AsyncClient, db_session: Any, tmp_path: Path
 ) -> None:
     """No live subprocess interruption in eager-mode tests (the whole run
     completes synchronously inside the POST) — so this drives the real
@@ -394,7 +400,10 @@ async def test_pause_then_resume_continues_from_checkpoint(
     """
     import uuid as uuid_mod
 
+    import torch
+
     from studio_api.models import MetricSplit, Run, RunMetric, RunStatus
+    from studio_api.storage import service as storage
 
     async with client:
         setup = await prepare(client)
@@ -417,6 +426,10 @@ async def test_pause_then_resume_continues_from_checkpoint(
         # Reopen it as "paused after epoch 3, originally wanted 6".
         run = await db_session.get(Run, uuid_mod.UUID(run_id))
         assert run is not None
+        # The paused segment's optimizer state is in storage.
+        optimizer_key = f"{run_id}/checkpoints/optimizer.pt"
+        assert await storage.stat_object("runs", optimizer_key) is not None
+
         run.config = {**run.config, "epochs": 6}
         run.status = RunStatus.paused
         db_session.add(run)
@@ -426,6 +439,13 @@ async def test_pause_then_resume_continues_from_checkpoint(
         assert r.status_code == 200, r.text
         resumed = r.json()
         assert resumed["status"] == "succeeded"
+
+        # ...and the resumed segment loaded it: Adam's step count carries on
+        # over all 6 epochs, where a cold restart would only count the last 3.
+        await storage.download_to("runs", optimizer_key, str(tmp_path / "optimizer.pt"))
+        state = torch.load(tmp_path / "optimizer.pt", weights_only=True)
+        steps = {float(s["step"]) for s in state["optimizer"]["state"].values()}
+        assert steps == {24.0}  # 64 training rows / batch 16, x 6 epochs
 
         r = await client.get(f"/api/v1/runs/{run_id}/metrics", headers=user["headers"])
         series = {(s["split"], s["name"]): s["points"] for s in r.json()}
@@ -476,7 +496,9 @@ async def test_pause_rejects_non_running_and_resume_rejects_non_paused(
         assert r.status_code == 409
 
 
-async def test_run_validation(client: httpx.AsyncClient) -> None:
+async def test_run_validation(client: httpx.AsyncClient, db_session: Any) -> None:
+    from studio_api.models import DatasetVersion, VersionStatus
+
     async with client:
         setup = await prepare(client)
         user = setup["user"]
@@ -489,4 +511,77 @@ async def test_run_validation(client: httpx.AsyncClient) -> None:
             },
             headers=user["headers"],
         )
+        assert r.status_code == 404
+
+        version = await db_session.get(DatasetVersion, uuid.UUID(setup["dataset_version_id"]))
+        version.status = VersionStatus.processing
+        await db_session.commit()
+        r = await client.post(
+            f"/api/v1/projects/{setup['pid']}/runs",
+            json={
+                "model_version_id": setup["model_version_id"],
+                "dataset_version_id": setup["dataset_version_id"],
+            },
+            headers=user["headers"],
+        )
         assert r.status_code == 422
+
+
+def docker_cannot_start(monkeypatch: pytest.MonkeyPatch, root: Path) -> list[Path]:
+    """Container mode in which `docker run` fails as it does when the workspace
+    is missing. Returns the workspaces it was asked to run."""
+    workspaces: list[Path] = []
+
+    def launch(workspace: Path, *args: Any, **kwargs: Any) -> sandbox_runner.Launch:
+        workspaces.append(workspace)
+        code = (
+            "import sys\n"
+            "print('docker: Error response from daemon: no such path.', file=sys.stderr)\n"
+            "print(\"Run 'docker run --help' for more information\", file=sys.stderr)\n"
+            "sys.exit(127)\n"
+        )
+        return sandbox_runner.Launch(
+            argv=[sys.executable, "-c", code],
+            cwd=None,
+            container_name="studio-sandbox-" + "0" * 32,
+        )
+
+    monkeypatch.setattr(sandbox_runner, "resolve_launch", launch)
+    monkeypatch.setattr(sandbox_runner, "remove_container", lambda launch: None)
+    monkeypatch.setattr(get_settings(), "sandbox_workspace_root", str(root))
+    return workspaces
+
+
+async def test_a_sandbox_that_cannot_start_is_not_the_runs_fault(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, db_session: Any
+) -> None:
+    async with client:
+        setup = await prepare(client)
+        user = setup["user"]
+        workspaces = docker_cannot_start(monkeypatch, tmp_path)
+
+        r = await client.post(
+            f"/api/v1/projects/{setup['pid']}/runs",
+            json={
+                "model_version_id": setup["model_version_id"],
+                "dataset_version_id": setup["dataset_version_id"],
+                "config": {"epochs": 1},
+            },
+            headers=user["headers"],
+        )
+        run_id = r.json()["id"]
+
+        run = (await client.get(f"/api/v1/runs/{run_id}", headers=user["headers"])).json()
+        assert run["status"] == "failed", run
+        assert run["failure"] == {
+            "exit_code": "sandbox_unavailable",
+            "tail": ["docker: Error response from daemon: no such path."],
+        }
+        diagnoses = await db_session.scalars(
+            select(Job).where(
+                Job.kind == "analysis.diagnose_run",
+                Job.project_id == uuid.UUID(setup["pid"]),
+            )
+        )
+        assert not diagnoses.all()
+        assert [w.parent for w in workspaces] == [tmp_path]

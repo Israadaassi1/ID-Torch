@@ -32,7 +32,7 @@ services:
       retries: 10
 
   minio:
-    image: minio/minio:latest
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: studio
@@ -50,7 +50,7 @@ services:
 
   # One-shot job: create the buckets from docs/04-data-model.md §4
   minio-init:
-    image: minio/mc:latest
+    image: pgsty/mc:RELEASE.2026-12-26T00-00-00Z
     depends_on:
       minio:
         condition: service_healthy
@@ -88,12 +88,23 @@ services:
       STUDIO_CORS_ORIGINS: '["http://localhost:3000"]'
       STUDIO_JWT_SECRET: dev-only-insecure-secret-change-me-0123456789ab
       STUDIO_ANTHROPIC_API_KEY: ${STUDIO_ANTHROPIC_API_KEY:-}
+      # Outbound mail is caught by mailpit (http://localhost:8025).
+      STUDIO_SMTP_HOST: mailpit
+      STUDIO_SMTP_PORT: "1025"
+      STUDIO_SMTP_USE_TLS: "false"
     command:
       - /bin/sh
       - -c
       - alembic upgrade head && uvicorn studio_api.main:app --host 0.0.0.0 --port 8000 --reload
     ports:
       - "8000:8000"
+    # Healthy means migrations ran and uvicorn answers; worker/beat wait for it.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/v1/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 120s
     volumes:
       # Bind source for --reload; never mount over the image's .venv.
       - ../apps/api/src:/app/apps/api/src
@@ -130,7 +141,7 @@ services:
       - ../packages/ir/src:/app/packages/ir/src
     depends_on:
       api:
-        condition: service_started
+        condition: service_healthy
       redis:
         condition: service_healthy
 
@@ -158,9 +169,34 @@ services:
       - ../packages/ir/src:/app/packages/ir/src
     depends_on:
       api:
-        condition: service_started
+        condition: service_healthy
       redis:
         condition: service_healthy
+
+  # Backend test suite (`make test`). Behind a profile: `up` neither builds nor
+  # starts it. Deliberately not sharing api-env: tests create and drop only the
+  # `studio_test` database, and use redis db 15 so dev data (db 0) is untouched.
+  test:
+    profiles: [test]
+    build:
+      context: ..
+      dockerfile: apps/api/Dockerfile
+      target: test
+    image: studio-api:test
+    environment:
+      STUDIO_TEST_PG_HOST: postgres
+      STUDIO_TEST_PG_PORT: "5432"
+      STUDIO_REDIS_URL: redis://redis:6379/15
+      STUDIO_S3_ENDPOINT: http://minio:9000
+      STUDIO_S3_ACCESS_KEY: studio
+      STUDIO_S3_SECRET_KEY: studio-secret
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   web:
     build:
@@ -172,8 +208,18 @@ services:
     command: ["pnpm", "dev"]
     ports:
       - "3000:3000"
-    volumes:
-      - ../apps/web/src:/app/apps/web/src
+    # No bind mount: Next.js scanned it before Docker Desktop had finished
+    # listing it, and then served 404 for the missing pages until the next edit.
+    # The image holds the source; `docker compose watch web` copies edits in.
+    develop:
+      watch:
+        - action: sync
+          path: ../apps/web/src
+          target: /app/apps/web/src
+        # Dependencies are installed at build time. Every change to them changes
+        # the lockfile; package.json alone would fail the frozen install.
+        - action: rebuild
+          path: ../pnpm-lock.yaml
     depends_on:
       api:
         condition: service_started

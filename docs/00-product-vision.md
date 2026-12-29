@@ -1,4 +1,4 @@
-# PyTorch Studio AI — Product Vision
+# ID-Torch — Product Vision
 
 > "The intelligent operating system for building, training, deploying, and understanding PyTorch models."
 
@@ -14,7 +14,7 @@
 
 ## 1. Overview
 
-PyTorch Studio AI is an **AI-native platform** that transforms how developers, students, researchers, startups, and enterprises build machine learning applications with PyTorch. 
+ID-Torch is an **AI-native platform** that transforms how developers, students, researchers, startups, and enterprises build machine learning applications with PyTorch. 
 It is not another ML dashboard or notebook environment.
 it combines modern AI agents with the flexibility of PyTorch  so users can develop models through **natural language, visual interfaces, and traditional code**, all inside one cohesive workspace.
 
@@ -88,7 +88,7 @@ Automatic analysis: missing values, class imbalance, duplicates, corrupted files
 
 ## 7. Product Goal
 
-PyTorch Studio AI should become the most intuitive and visually impressive platform for building AI with PyTorch. It removes friction at every stage of the ML workflow while preserving the transparency and flexibility engineers expect. Every feature reinforces one idea: **the user is collaborating with an expert AI engineer — one that can teach, automate, optimize, and deploy — within a single, elegant workspace.**
+ID-Torch should become the most intuitive and visually impressive platform for building AI with PyTorch. It removes friction at every stage of the ML workflow while preserving the transparency and flexibility engineers expect. Every feature reinforces one idea: **the user is collaborating with an expert AI engineer — one that can teach, automate, optimize, and deploy — within a single, elegant workspace.**
 
 ## 8. Success Metrics (v1.0)
 

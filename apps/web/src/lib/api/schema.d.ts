@@ -1265,6 +1265,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/deployments/{deployment_id}/builds/{build_id}/mar": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download Mar
+         * @description R3.3, FR-13.2: the TorchServe model archive for one build.
+         *
+         *     Per-build rather than active-build-only, like the TorchScript and ONNX
+         *     routes above and unlike the self-host bundle: an operator registering a
+         *     model with TorchServe may well want the archive for the build they
+         *     already validated, not whichever one happens to be serving now.
+         */
+        get: operations["download_mar_api_v1_deployments__deployment_id__builds__build_id__mar_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/deployments/{deployment_id}/builds/{build_id}/onnx": {
         parameters: {
             query?: never;
@@ -1771,7 +1796,8 @@ export interface paths {
          * Promote Study
          * @description Launches a real training run using the study's best trial — only the
          *     hyperparameters that actually transfer (see promotable_config's
-         *     docstring on why hidden_dim and similar don't).
+         *     docstring on why hidden_dim and similar don't), on the study's own model
+         *     version if it has one.
          */
         post: operations["promote_study_api_v1_hpo_studies__study_id__promote_post"];
         delete?: never;
@@ -1866,6 +1892,31 @@ export interface paths {
         put?: never;
         /** Send Message */
         post: operations["send_message_api_v1_conversations__conversation_id__messages_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/conversations/{conversation_id}/plans": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Conversation Plans
+         * @description A conversation's plans, newest first, optionally by status.
+         *
+         *     `?status=awaiting_approval` is how a client finds the plan waiting on
+         *     it after a reload, in another tab, or one a teammate's turn produced —
+         *     the web app used to remember the id in sessionStorage, which lost it
+         *     with the tab and never showed it to anyone else.
+         */
+        get: operations["list_conversation_plans_api_v1_conversations__conversation_id__plans_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2171,6 +2222,11 @@ export interface components {
             has_torchscript: boolean;
             /** Has Onnx */
             has_onnx: boolean;
+            /**
+             * Has Mar
+             * @default false
+             */
+            has_mar: boolean;
         };
         /**
          * BuildStatus
@@ -2527,6 +2583,8 @@ export interface components {
             search_space?: {
                 [key: string]: unknown;
             } | null;
+            /** Model Version Id */
+            model_version_id?: string | null;
         };
         /** DatasetResponse */
         DatasetResponse: {
@@ -3093,6 +3151,8 @@ export interface components {
             image_base64?: string | null;
             /** Text */
             text?: string | null;
+            /** Audio Base64 */
+            audio_base64?: string | null;
             /** Explain Method */
             explain_method?: string | null;
         };
@@ -3161,11 +3221,8 @@ export interface components {
         };
         /** PromoteStudyRequest */
         PromoteStudyRequest: {
-            /**
-             * Model Version Id
-             * Format: uuid
-             */
-            model_version_id: string;
+            /** Model Version Id */
+            model_version_id?: string | null;
             /** Name */
             name?: string | null;
         };
@@ -3578,6 +3635,10 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Model Version Id */
+            model_version_id?: string | null;
+            /** Job Id */
+            job_id?: string | null;
         };
         /**
          * StudyStatus
@@ -3622,6 +3683,8 @@ export interface components {
             value: number | null;
             /** State */
             state: string;
+            /** Reason */
+            reason?: string | null;
         };
         /** TurnResponse */
         TurnResponse: {
@@ -6376,6 +6439,38 @@ export interface operations {
             };
         };
     };
+    download_mar_api_v1_deployments__deployment_id__builds__build_id__mar_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deployment_id: string;
+                build_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     download_onnx_api_v1_deployments__deployment_id__builds__build_id__onnx_get: {
         parameters: {
             query?: never;
@@ -7612,6 +7707,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TurnResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_conversation_plans_api_v1_conversations__conversation_id__plans_get: {
+        parameters: {
+            query?: {
+                status?: components["schemas"]["PlanStatus"] | null;
+            };
+            header?: never;
+            path: {
+                conversation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlanResponse"][];
                 };
             };
             /** @description Validation Error */

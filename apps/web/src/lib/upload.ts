@@ -171,6 +171,17 @@ export async function uploadDatasetFile(
   return done.data.id;
 }
 
+/** The file picker's `accept` list. Must match datasets/service.py's
+ * ALLOWED_EXTENSIONS, which is derived from what ingest can read: tables,
+ * text, zips, and single images, audio clips and videos (R4.2). */
+export const DATASET_EXTENSIONS = [
+  ".csv", ".json", ".jsonl", ".zip", ".txt", ".md",
+  ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
+  ".wav", ".mp3", ".flac",
+  ".mp4", ".m4v", ".mov", ".webm", ".mkv",
+] as const;
+export const DATASET_FILE_ACCEPT = DATASET_EXTENSIONS.join(",");
+
 /** webkitdirectory isn't in the DOM lib types yet — read it loosely. */
 type FileWithRelativePath = File & { webkitRelativePath?: string };
 
@@ -179,7 +190,7 @@ type FileWithRelativePath = File & { webkitRelativePath?: string };
  * the picked folder's own name so each entry is "<class>/<file>", matching
  * datasets/ingest.py's folder-per-class zip convention exactly — then
  * reuses the ordinary file upload path. No server changes needed: ingest
- * already parses this exact zip shape for image classification datasets.
+ * parses this exact zip shape for image, audio and video folders alike.
  */
 export async function uploadDatasetFolder(
   datasetId: string,
