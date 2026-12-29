@@ -7,15 +7,20 @@ trainer → metrics/logs/artifacts. Small on purpose (~seconds).
 
 import io
 import random
+import sys
 import uuid
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from PIL import Image
 from sqlalchemy import select
 
 from helpers import make_project, make_user
+from studio_api import sandbox_runner
+from studio_api.models import Job
+from studio_api.settings import get_settings
 from test_datasets import create_dataset, image_zip, upload_and_complete
 
 
@@ -520,3 +525,63 @@ async def test_run_validation(client: httpx.AsyncClient, db_session: Any) -> Non
             headers=user["headers"],
         )
         assert r.status_code == 422
+
+
+def docker_cannot_start(monkeypatch: pytest.MonkeyPatch, root: Path) -> list[Path]:
+    """Container mode in which `docker run` fails as it does when the workspace
+    is missing. Returns the workspaces it was asked to run."""
+    workspaces: list[Path] = []
+
+    def launch(workspace: Path, *args: Any, **kwargs: Any) -> sandbox_runner.Launch:
+        workspaces.append(workspace)
+        code = (
+            "import sys\n"
+            "print('docker: Error response from daemon: no such path.', file=sys.stderr)\n"
+            "print(\"Run 'docker run --help' for more information\", file=sys.stderr)\n"
+            "sys.exit(127)\n"
+        )
+        return sandbox_runner.Launch(
+            argv=[sys.executable, "-c", code],
+            cwd=None,
+            container_name="studio-sandbox-" + "0" * 32,
+        )
+
+    monkeypatch.setattr(sandbox_runner, "resolve_launch", launch)
+    monkeypatch.setattr(sandbox_runner, "remove_container", lambda launch: None)
+    monkeypatch.setattr(get_settings(), "sandbox_workspace_root", str(root))
+    return workspaces
+
+
+async def test_a_sandbox_that_cannot_start_is_not_the_runs_fault(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, db_session: Any
+) -> None:
+    async with client:
+        setup = await prepare(client)
+        user = setup["user"]
+        workspaces = docker_cannot_start(monkeypatch, tmp_path)
+
+        r = await client.post(
+            f"/api/v1/projects/{setup['pid']}/runs",
+            json={
+                "model_version_id": setup["model_version_id"],
+                "dataset_version_id": setup["dataset_version_id"],
+                "config": {"epochs": 1},
+            },
+            headers=user["headers"],
+        )
+        run_id = r.json()["id"]
+
+        run = (await client.get(f"/api/v1/runs/{run_id}", headers=user["headers"])).json()
+        assert run["status"] == "failed", run
+        assert run["failure"] == {
+            "exit_code": "sandbox_unavailable",
+            "tail": ["docker: Error response from daemon: no such path."],
+        }
+        diagnoses = await db_session.scalars(
+            select(Job).where(
+                Job.kind == "analysis.diagnose_run",
+                Job.project_id == uuid.UUID(setup["pid"]),
+            )
+        )
+        assert not diagnoses.all()
+        assert [w.parent for w in workspaces] == [tmp_path]

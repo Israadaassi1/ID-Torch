@@ -93,7 +93,9 @@ export function parallelModel(trials: readonly Trial[], direction: Direction): P
   const objectiveMin = values.length ? Math.min(...values) : 0;
   const objectiveMax = values.length ? Math.max(...values) : 0;
   const span = objectiveMax - objectiveMin;
-  const bestValue = direction === "minimize" ? objectiveMin : objectiveMax;
+  // A pruned trial's value is where it was cut off, not a result.
+  const finals = withValue.filter((t) => t.state !== "pruned").map((t) => t.value);
+  const bestValue = direction === "minimize" ? Math.min(...finals) : Math.max(...finals);
 
   const lines = withValue.map((t): ParallelLine => {
     const raw = span === 0 ? 0.5 : (t.value - objectiveMin) / span;
@@ -104,7 +106,7 @@ export function parallelModel(trials: readonly Trial[], direction: Direction): P
       quality,
       positions: axes.map((a) => axisPosition(a, t.params[a.name])),
       objective: quality,
-      isBest: t.value === bestValue,
+      isBest: t.state !== "pruned" && t.value === bestValue,
     };
   });
 

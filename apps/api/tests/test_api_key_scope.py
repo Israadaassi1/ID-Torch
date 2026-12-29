@@ -612,13 +612,7 @@ FOREIGN_BODY_IDS: list[tuple[str, dict[str, Any]]] = [
         "/projects/{project}/comments",
         {"target_type": "run", "target_id": "a:run", "parent_id": "b:comment", "body_md": "x"},
     ),
-    pytest.param(
-        "/projects/{project}/hpo-studies",
-        {"name": "s", "dataset_version_id": "b:dsv"},
-        marks=pytest.mark.xfail(
-            strict=True, reason="TODO hpo/router.py: 422 for a made-up id, 404 for a foreign one"
-        ),
-    ),
+    ("/projects/{project}/hpo-studies", {"name": "s", "dataset_version_id": "b:dsv"}),
 ]
 
 

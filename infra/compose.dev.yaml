@@ -208,8 +208,18 @@ services:
     command: ["pnpm", "dev"]
     ports:
       - "3000:3000"
-    volumes:
-      - ../apps/web/src:/app/apps/web/src
+    # No bind mount: Next.js scanned it before Docker Desktop had finished
+    # listing it, and then served 404 for the missing pages until the next edit.
+    # The image holds the source; `docker compose watch web` copies edits in.
+    develop:
+      watch:
+        - action: sync
+          path: ../apps/web/src
+          target: /app/apps/web/src
+        # Dependencies are installed at build time. Every change to them changes
+        # the lockfile; package.json alone would fail the frozen install.
+        - action: rebuild
+          path: ../pnpm-lock.yaml
     depends_on:
       api:
         condition: service_started

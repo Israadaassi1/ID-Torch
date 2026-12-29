@@ -10,7 +10,6 @@ import json
 import math
 import shutil
 import sys
-import tempfile
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -70,8 +69,7 @@ async def run_trial(
     """Trains once and returns the best epoch's metric, as a run would report."""
     import optuna
 
-    with tempfile.TemporaryDirectory() as workspace_str:
-        workspace = Path(workspace_str)
+    with sandbox_runner.workspace() as workspace:
         write_workspace(workspace, setup.files, setup.script, {**setup.config, **params})
         await asyncio.to_thread(shutil.copytree, setup.data_dir, workspace, dirs_exist_ok=True)
         launch = sandbox_runner.resolve_launch(
@@ -117,6 +115,11 @@ async def run_trial(
                 await asyncio.wait_for(drain, timeout=10)
 
         if process.returncode != 0:
+            unavailable = sandbox_runner.launch_failure(
+                launch, process.returncode or 0, stderr.decode(errors="replace")
+            )
+            if unavailable:
+                raise sandbox_runner.SandboxUnavailable(unavailable)
             raise TrialFailed(_reason(stderr, process.returncode or -1))
         if not values:
             raise TrialFailed(f"the trainer reported no {setup.metric}")
@@ -132,7 +135,12 @@ async def _keep_tail(stream: asyncio.StreamReader | None, tail: bytearray) -> No
 
 
 def _reason(stderr: bytearray, returncode: int) -> str:
-    lines = [line for line in stderr.decode(errors="replace").splitlines() if line.strip()]
+    lines = [
+        line
+        for line in stderr.decode(errors="replace").splitlines()
+        # The docker client ends its own errors with this hint.
+        if line.strip() and not line.startswith("Run 'docker run")
+    ]
     # The last line of a traceback, or the trainer's own SystemExit message.
     return lines[-1].strip()[:_REASON_LENGTH] if lines else f"trainer exited with {returncode}"
 

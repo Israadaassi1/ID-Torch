@@ -371,7 +371,8 @@ async def _load_active(session: AsyncSession, slug: str) -> tuple[Deployment, De
     deployment = await session.scalar(select(Deployment).where(Deployment.slug == slug))
     if deployment is None:
         raise ApiError("resource.not_found", "Endpoint not found.", 404)
-    if deployment.status != DeployStatus.healthy or deployment.active_build_id is None:
+    serving = deploy_service.SERVING_STATUSES
+    if deployment.status not in serving or deployment.active_build_id is None:
         raise ApiError("resource.conflict", f"Endpoint is {deployment.status.value}.", 503)
     build = await session.get(DeploymentBuild, deployment.active_build_id)
     if build is None or not build.torchscript_key:
@@ -448,14 +449,19 @@ async def endpoint_predict(
                 {"retry_after_seconds": decision.retry_after_seconds},
             )
 
+    # Nothing to write yet: don't hold a database connection while the model runs.
+    deployment_id, sampling_rate = deployment.id, deployment.sampling_rate
+    build_id, torchscript_key = build.id, build.torchscript_key
+    signature = build.signature or {}
+    await session.commit()
+
     started = time.perf_counter()
     is_error = False
     result: dict[str, Any] = {}
     try:
-        signature = build.signature or {}
         result = await inference.predict(
-            build.id,
-            build.torchscript_key,
+            build_id,
+            torchscript_key,
             body.inputs,
             signature.get("dtype", "float32"),
             signature.get("input_shape"),
@@ -464,9 +470,10 @@ async def endpoint_predict(
         is_error = True
         raise
     finally:
-        latency_ms = (time.perf_counter() - started) * 1000
+        waited = inference.start_wait_seconds.get()
+        latency_ms = max(0.0, time.perf_counter() - started - waited) * 1000
         await log_prediction(
-            session, deployment.id, _storable(body.inputs), result, latency_ms, is_error,
-            deployment.sampling_rate,
+            session, deployment_id, _storable(body.inputs), result, latency_ms, is_error,
+            sampling_rate,
         )
     return result

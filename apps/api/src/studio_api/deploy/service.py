@@ -5,9 +5,9 @@ import hashlib
 import re
 import secrets
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.audit.service import audit
@@ -16,6 +16,7 @@ from studio_api.events.service import emit
 from studio_api.jobs.service import enqueue_job
 from studio_api.models import (
     ActorType,
+    BuildStatus,
     Deployment,
     DeploymentBuild,
     DeployStatus,
@@ -24,6 +25,10 @@ from studio_api.models import (
 )
 
 ENDPOINT_KEY_PREFIX = "pse_"
+
+# The endpoint answers predictions (given an active build). "deploying" is a
+# redeploy whose old build serves until the new one is activated.
+SERVING_STATUSES = (DeployStatus.healthy, DeployStatus.deploying)
 
 
 def _now() -> datetime:
@@ -82,11 +87,35 @@ async def redeploy(
     registry_version: RegistryVersion,
     actor_id: uuid.UUID,
 ) -> DeploymentBuild:
-    """Deploy a new version. The old build keeps serving until the new one
-    is healthy (blue/green — the build job performs the cutover)."""
-    deployment.registry_version_id = registry_version.id
-    deployment.status = DeployStatus.deploying
-    session.add(deployment)
+    """Deploy a new version. A serving endpoint goes to `deploying`, in which
+    the old build keeps serving until the new one is activated (blue/green: the
+    build job performs the cutover). One that was not serving goes to
+    `building`, so a redeploy doesn't switch a stopped endpoint back on early.
+
+    registry_version_id stays on the serving version until the build job
+    activates the new one."""
+    # Locked until the build exists, so a stop or rollback can't fall between.
+    await session.refresh(deployment, with_for_update=True)
+    serving = (
+        deployment.active_build_id is not None and deployment.status in SERVING_STATUSES
+    )
+    deployment.status = DeployStatus.deploying if serving else DeployStatus.building
+    # Which build is newer is decided by created_at, and the database clock can
+    # step backwards: this one is made later than all the others, under the lock.
+    created_at = await session.scalar(
+        select(
+            func.greatest(
+                func.now(),
+                func.max(DeploymentBuild.created_at) + timedelta(microseconds=1),
+            )
+        ).where(DeploymentBuild.deployment_id == deployment.id)
+    )
+    build = DeploymentBuild(
+        deployment_id=deployment.id,
+        registry_version_id=registry_version.id,
+        created_at=created_at,
+    )
+    session.add_all([deployment, build])
     await session.commit()
     await audit(
         session,
@@ -95,7 +124,8 @@ async def redeploy(
         target=f"deployment:{deployment.id}",
         payload={"registry_version_id": str(registry_version.id)},
     )
-    return await _start_build(session, deployment, registry_version.id, actor_id)
+    await _enqueue_build(session, deployment, build, actor_id)
+    return build
 
 
 async def _start_build(
@@ -107,6 +137,16 @@ async def _start_build(
     build = DeploymentBuild(deployment_id=deployment.id, registry_version_id=registry_version_id)
     session.add(build)
     await session.commit()
+    await _enqueue_build(session, deployment, build, actor_id)
+    return build
+
+
+async def _enqueue_build(
+    session: AsyncSession,
+    deployment: Deployment,
+    build: DeploymentBuild,
+    actor_id: uuid.UUID,
+) -> None:
     await session.refresh(build)
     await enqueue_job(
         session,
@@ -115,19 +155,37 @@ async def _start_build(
         project_id=deployment.project_id,
         created_by=actor_id,
     )
-    return build
 
 
 async def rollback(
     session: AsyncSession, deployment: Deployment, actor_id: uuid.UUID
 ) -> Deployment:
-    """Instant rollback: swap active/previous build ids (FR-13.5)."""
+    """Instant rollback: swap active/previous build ids (FR-13.5). A stopped
+    endpoint changes version and stays stopped. A build still in flight is
+    superseded, so it can't undo the rollback when it finishes."""
+    # Locked against a cutover: swap what is there now, not what was read.
+    await session.refresh(deployment, with_for_update=True)
     if deployment.previous_build_id is None:
         raise ApiError("resource.conflict", "No previous build to roll back to.", 409)
     current = deployment.active_build_id
     deployment.active_build_id = deployment.previous_build_id
     deployment.previous_build_id = current
-    deployment.status = DeployStatus.healthy
+    # "building" with a build to roll back to is a stopped endpoint's redeploy.
+    stays_off = deployment.status in (DeployStatus.stopped, DeployStatus.building)
+    deployment.status = DeployStatus.stopped if stays_off else DeployStatus.healthy
+    await session.execute(
+        update(DeploymentBuild)
+        .where(
+            DeploymentBuild.deployment_id == deployment.id,
+            DeploymentBuild.status.in_(
+                (BuildStatus.queued, BuildStatus.building, BuildStatus.testing)
+            ),
+        )
+        .values(
+            status=BuildStatus.failed,
+            error="Superseded: the deployment was rolled back while this build ran.",
+        )
+    )
     # Point the deployment's registry_version back at the rolled-to build's.
     rolled_to = await session.get(DeploymentBuild, deployment.active_build_id)
     if rolled_to is not None:

@@ -19,7 +19,6 @@ scope here.
 
 import asyncio
 import sys
-import tempfile
 from pathlib import Path
 from subprocess import CompletedProcess
 from typing import Any
@@ -56,7 +55,7 @@ class SandboxGateResult(BaseModel):
 
 
 SYSTEM_PROMPT = """You are an expert PyTorch engineer generating a complete, runnable training \
-project inside PyTorch Studio AI (FR-6.1-6.4).
+project inside ID-Torch (FR-6.1-6.4).
 
 You are given the model's IR/shape report (model.py already exists and is fixed — do not \
 regenerate it), the real dataset schema (dataset_schema.kind says which modality — tabular, \
@@ -176,8 +175,7 @@ async def lint_and_test(model_code: str, generated_files: dict[str, str]) -> San
     run the FR-6.4 gate. Runs the blocking subprocess work off the event loop."""
 
     def _run() -> SandboxGateResult:
-        with tempfile.TemporaryDirectory() as tmp:
-            workspace = Path(tmp)
+        with sandbox_runner.workspace() as workspace:
             _write_workspace(workspace, {"model.py": model_code, **generated_files})
             return _run_sandboxed(workspace)
 

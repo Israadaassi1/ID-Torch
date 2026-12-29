@@ -20,9 +20,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api import quotas
 from studio_api.agent import llm_client
+from studio_api.agent.messages import add_message
 from studio_api.events.service import publish
 from studio_api.jobs.runtime import JobContext, job_handler
-from studio_api.models import Conversation, Diagnosis, Message, MessageRole, Run
+from studio_api.models import Conversation, Diagnosis, MessageRole, Run
 
 # --- Layer 1: rule-based classifier (FR-9.2) --------------------------------
 
@@ -139,6 +140,21 @@ _RULES: list[tuple[str, ErrorClass]] = [
             "dependency_conflict",
             "Missing or conflicting dependency",
             ["Add the missing package to the environment"],
+        ),
+    ),
+    (
+        # train_script.py's own message; ahead of the NaN-loss rule, which would
+        # offer a lower learning rate for a hole in the data.
+        r"validation loss is nan/inf",
+        ErrorClass(
+            "config_error",
+            "Missing or infinite values in the validation data",
+            [
+                "Look for empty, NaN or infinite values in the rows of the validation split",
+                "Fill or drop those rows, then create a new dataset version",
+                "If the data is clean, the model itself diverged: check its outputs "
+                "on the validation rows",
+            ],
         ),
     ),
     (
@@ -273,7 +289,7 @@ class RunDiagnosis(BaseModel):
     fixes: list[Fix] = Field(description="Concrete fixes, most likely first")
 
 
-SYSTEM_PROMPT = """You are the debugging expert inside PyTorch Studio AI. A training run \
+SYSTEM_PROMPT = """You are the debugging expert inside ID-Torch. A training run \
 failed and you are explaining it to the user.
 
 Rules:
@@ -385,12 +401,12 @@ async def post_diagnosis_message(
     if fix_lines:
         text += f"\n\n**Suggested fixes:**\n{fix_lines}"
 
-    message = Message(
-        conversation_id=conversation.id,
-        role=MessageRole.assistant,
-        content=[{"type": "text", "text": text}],
+    message = await add_message(
+        session,
+        conversation.id,
+        MessageRole.assistant,
+        [{"type": "text", "text": text}],
     )
-    session.add(message)
     await session.commit()
     # Same channel naming as agent/orchestrator.py's conv_channel(); not
     # imported from there to avoid coupling this module to the agent

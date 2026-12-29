@@ -104,7 +104,18 @@ def build_endpoint_openapi(
                         },
                         "401": {"description": "Missing or invalid X-Endpoint-Key"},
                         "429": {"description": "This endpoint's rate limit was exceeded"},
-                        "503": {"description": "Endpoint is not currently healthy"},
+                        "500": {
+                            "description": (
+                                "The model failed, or did not answer in time "
+                                "(`sandbox.timeout`)."
+                            ),
+                        },
+                        "503": {
+                            "description": (
+                                "Endpoint is not currently healthy, or no model server is "
+                                "available (`sandbox.unavailable`). Try again shortly."
+                            ),
+                        },
                     },
                 }
             }

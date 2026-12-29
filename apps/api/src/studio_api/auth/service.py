@@ -6,6 +6,10 @@ Refresh-token model (docs/08-security.md §2):
   in the same family
 - presenting an already-revoked token is treated as theft → the whole
   family is revoked
+- except for a short grace after it was revoked: a page reloaded during a
+  refresh still holds the old token. It gets a new pair, and every other live
+  token of the family is revoked, so a family never has two
+- logout revokes the whole family
 """
 
 import hashlib
@@ -13,7 +17,7 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.audit.service import audit
@@ -99,6 +103,39 @@ async def issue_token_pair(
     return access, plain, expires_in
 
 
+async def _lock_family(session: AsyncSession, family_id: uuid.UUID) -> None:
+    """Serialises rotation and logout of one family until the next commit. A row
+    lock would not do: a waiter would not see the child inserted meanwhile."""
+    key = func.hashtextextended(str(family_id), 0)
+    await session.execute(select(func.pg_advisory_xact_lock(key)))
+
+
+async def _revoke_family(session: AsyncSession, family_id: uuid.UUID) -> None:
+    """Revokes the live tokens; the others keep the time they were revoked."""
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.family_id == family_id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=_now())
+    )
+
+
+async def _within_grace(session: AsyncSession, row: RefreshToken) -> bool:
+    """Whether a revoked token may still be exchanged: revoked a moment ago,
+    not expired, and its family not ended (logout, reuse) since."""
+    grace = timedelta(seconds=get_settings().refresh_reuse_grace_seconds)
+    now = _now()
+    if not grace or row.revoked_at is None or row.expires_at <= now:
+        return False
+    if now - row.revoked_at > grace:
+        return False
+    live = await session.scalar(
+        select(RefreshToken.id)
+        .where(RefreshToken.family_id == row.family_id, RefreshToken.revoked_at.is_(None))
+        .limit(1)
+    )
+    return live is not None
+
+
 async def rotate_refresh_token(
     session: AsyncSession,
     presented_plain: str,
@@ -107,18 +144,20 @@ async def rotate_refresh_token(
 ) -> tuple[str, str, int]:
     """Validate + rotate. Returns a new (access, refresh, expires_in)."""
     token_hash = _hash_refresh(presented_plain)
-    row = await session.scalar(select(RefreshToken).where(RefreshToken.token_hash == token_hash))
+    query = select(RefreshToken).where(RefreshToken.token_hash == token_hash)
+    row = await session.scalar(query)
 
     if row is None:
         raise ApiError("auth.invalid_token", "Refresh token is invalid.", 401)
 
-    if row.revoked_at is not None:
+    await _lock_family(session, row.family_id)
+    # Read again: whoever held the lock may have revoked it.
+    row = (await session.scalars(query.execution_options(populate_existing=True))).one()
+    reused = row.revoked_at is not None
+
+    if reused and not await _within_grace(session, row):
         # Reuse of a rotated/revoked token → assume theft, kill the family.
-        await session.execute(
-            update(RefreshToken)
-            .where(RefreshToken.family_id == row.family_id, RefreshToken.revoked_at.is_(None))
-            .values(revoked_at=_now())
-        )
+        await _revoke_family(session, row.family_id)
         await session.commit()
         await audit(
             session, "auth.refresh_reuse_detected", actor_id=row.user_id,
@@ -134,19 +173,29 @@ async def rotate_refresh_token(
     if row.expires_at <= _now():
         raise ApiError("auth.token_expired", "Refresh token has expired.", 401)
 
-    row.revoked_at = _now()
-    await session.flush()
-    return await issue_token_pair(session, row.user_id, user_agent, ip, family_id=row.family_id)
+    # The presented token, or on a grace refresh the child it was rotated into.
+    await _revoke_family(session, row.family_id)
+    # Its commit saves both and releases the lock.
+    pair = await issue_token_pair(
+        session, row.user_id, user_agent, ip, family_id=row.family_id
+    )
+    if reused:
+        await audit(
+            session, "auth.refresh_grace_used", actor_id=row.user_id,
+            ip=ip, user_agent=user_agent,
+            payload={"family_id": str(row.family_id)},
+        )
+    return pair
 
 
 async def revoke_refresh_token(session: AsyncSession, presented_plain: str) -> None:
-    """Logout: revoke the presented token (idempotent, never errors)."""
-    await session.execute(
-        update(RefreshToken)
-        .where(
-            RefreshToken.token_hash == _hash_refresh(presented_plain),
-            RefreshToken.revoked_at.is_(None),
+    """Logout: revoke the presented token's family (idempotent, never errors)."""
+    family_id = await session.scalar(
+        select(RefreshToken.family_id).where(
+            RefreshToken.token_hash == _hash_refresh(presented_plain)
         )
-        .values(revoked_at=_now())
     )
-    await session.commit()
+    if family_id is not None:
+        await _lock_family(session, family_id)
+        await _revoke_family(session, family_id)
+        await session.commit()

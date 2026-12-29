@@ -47,18 +47,20 @@ export function RedeployMenu({
 
   const redeploy = useMutation({
     mutationFn: async (versionId: string) => {
-      const { error } = await api.POST("/api/v1/deployments/{deployment_id}/redeploy", {
+      const { data, error } = await api.POST("/api/v1/deployments/{deployment_id}/redeploy", {
         params: { path: { deployment_id: deploymentId } },
         body: { registry_version_id: versionId },
       });
       if (error) throw error;
+      return data;
     },
-    onSuccess: (_data, versionId) => {
+    onSuccess: (deployment, versionId) => {
       setError(null);
       const version = versions.data?.find((v) => v.id === versionId)?.version;
-      setAnnounce(
-        version ? `Redeploying v${version}. Serving continues until it is healthy.` : "Redeploying.",
-      );
+      // Only a serving endpoint stays up meanwhile; a stopped one reads "building".
+      const meanwhile =
+        deployment?.status === "deploying" ? " Serving continues until it is healthy." : "";
+      setAnnounce(version ? `Redeploying v${version}.${meanwhile}` : "Redeploying.");
       void queryClient.invalidateQueries({ queryKey: ["deployments"] });
     },
     onError: (e) => setError(errorMessage(e)),

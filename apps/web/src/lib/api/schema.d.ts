@@ -1796,7 +1796,8 @@ export interface paths {
          * Promote Study
          * @description Launches a real training run using the study's best trial — only the
          *     hyperparameters that actually transfer (see promotable_config's
-         *     docstring on why hidden_dim and similar don't).
+         *     docstring on why hidden_dim and similar don't), on the study's own model
+         *     version if it has one.
          */
         post: operations["promote_study_api_v1_hpo_studies__study_id__promote_post"];
         delete?: never;
@@ -2582,6 +2583,8 @@ export interface components {
             search_space?: {
                 [key: string]: unknown;
             } | null;
+            /** Model Version Id */
+            model_version_id?: string | null;
         };
         /** DatasetResponse */
         DatasetResponse: {
@@ -3218,11 +3221,8 @@ export interface components {
         };
         /** PromoteStudyRequest */
         PromoteStudyRequest: {
-            /**
-             * Model Version Id
-             * Format: uuid
-             */
-            model_version_id: string;
+            /** Model Version Id */
+            model_version_id?: string | null;
             /** Name */
             name?: string | null;
         };
@@ -3635,6 +3635,10 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Model Version Id */
+            model_version_id?: string | null;
+            /** Job Id */
+            job_id?: string | null;
         };
         /**
          * StudyStatus
@@ -3679,6 +3683,8 @@ export interface components {
             value: number | null;
             /** State */
             state: string;
+            /** Reason */
+            reason?: string | null;
         };
         /** TurnResponse */
         TurnResponse: {

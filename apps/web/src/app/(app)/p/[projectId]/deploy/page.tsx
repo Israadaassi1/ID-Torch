@@ -48,6 +48,12 @@ export default function DeployPage() {
         void queryClient.invalidateQueries({ queryKey: ["deployments", projectId] });
         void queryClient.invalidateQueries({ queryKey: ["registry-versions"] });
         void queryClient.invalidateQueries({ queryKey: ["alerts", projectId] });
+        // The failed-redeploy banner and export details read the builds.
+        void queryClient.invalidateQueries({ queryKey: ["deployment-builds"] });
+      }
+      // A run that just succeeded can now be registered.
+      if (envelope.event === "run.status") {
+        void queryClient.invalidateQueries({ queryKey: ["succeeded-runs", projectId] });
       }
     });
   }, [projectId, queryClient]);
@@ -661,9 +667,14 @@ function DeploymentCard({
     },
   });
 
+  // "deploying" is a redeploy: the old build answers until the new one takes over.
+  const serving =
+    !!deployment.active_build_id &&
+    (deployment.status === "healthy" || deployment.status === "deploying");
+
   const metrics = useQuery({
     queryKey: ["endpoint-metrics", deployment.id],
-    enabled: deployment.status === "healthy",
+    enabled: serving,
     refetchInterval: 5000,
     queryFn: async () => {
       const { data, error } = await api.GET("/api/v1/deployments/{deployment_id}/metrics", {
@@ -708,7 +719,7 @@ function DeploymentCard({
           >
             New key
           </button>
-          {deployment.status === "healthy" && (
+          {serving && (
             <>
               <button
                 className="rounded px-2 py-0.5 text-xs text-accent hover:bg-white/5"
@@ -751,9 +762,14 @@ function DeploymentCard({
               : errorMessage(downloadBundle.error)}
           </ErrorText>
         )}
-        <FailedBuildBanner deploymentId={deployment.id} activeBuildId={deployment.active_build_id} />
+        <FailedBuildBanner
+          deploymentId={deployment.id}
+          activeBuildId={deployment.active_build_id}
+          status={deployment.status}
+          serving={serving}
+        />
         <ExportDetails deploymentId={deployment.id} activeBuildId={deployment.active_build_id} />
-        {metrics.data && <MetricsRow metrics={metrics.data as Record<string, number>} />}
+        {serving && metrics.data && <MetricsRow metrics={metrics.data as Record<string, number>} />}
         {key && (
           <p className="mt-2 break-all rounded bg-elevated px-2 py-1 font-mono text-[11px] text-warning">
             {key}
@@ -773,13 +789,13 @@ function DeploymentCard({
           onAnnounce={setAnnounce}
         />
         <KeysList deploymentId={deployment.id} onAnnounce={setAnnounce} />
-        {tryOut && <TryEndpoint slug={deployment.slug} apiKey={key} />}
-        {driftOpen && (
+        {serving && tryOut && <TryEndpoint slug={deployment.slug} apiKey={key} />}
+        {serving && driftOpen && (
           <div className="overflow-x-auto break-words">
             <DriftPanel deploymentId={deployment.id} />
           </div>
         )}
-        {deployment.status === "healthy" && (
+        {serving && (
           <FeatureStatsToggle deploymentId={deployment.id} />
         )}
       </Card>
@@ -990,9 +1006,13 @@ function FeatureStatsToggle({ deploymentId }: { deploymentId: string }) {
 function FailedBuildBanner({
   deploymentId,
   activeBuildId,
+  status,
+  serving,
 }: {
   deploymentId: string;
   activeBuildId: string | null;
+  status: string;
+  serving: boolean;
 }) {
   const builds = useQuery({
     queryKey: ["deployment-builds", deploymentId],
@@ -1006,14 +1026,29 @@ function FailedBuildBanner({
   });
 
   // Builds come back newest-first — the most recent one failing (and not
-  // being what's actually serving) means a redeploy silently fell back to
-  // the previous build (R3.2) rather than succeeding.
+  // being what's actually serving) means it did not replace the active build
+  // (R3.2).
   const latest = builds.data?.[0];
   if (!latest || latest.status !== "failed" || latest.id === activeBuildId) return null;
 
+  // Also recorded as "failed": a build that a rollback or a newer build overtook.
+  if (latest.error?.startsWith("Superseded:")) {
+    return (
+      <p className="mt-2 break-words rounded bg-elevated px-2 py-1 text-xs text-fg-secondary">
+        Last redeploy was replaced:{latest.error.slice("Superseded:".length)}
+      </p>
+    );
+  }
+
   return (
     <p className="mt-2 break-words rounded bg-danger/10 px-2 py-1 text-xs text-danger">
-      Last redeploy failed — still serving the previous version. {latest.error}
+      Last {activeBuildId ? "redeploy" : "build"} failed —{" "}
+      {serving
+        ? "still serving the previous version"
+        : status === "stopped"
+          ? "the endpoint is stopped"
+          : "the endpoint is not serving"}
+      . {latest.error}
     </p>
   );
 }

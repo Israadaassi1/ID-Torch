@@ -7,7 +7,7 @@ The schedule below also needs a beat process:  celery -A studio_api.jobs.celery_
 
 from celery import Celery
 from celery.schedules import crontab
-from celery.signals import worker_process_init
+from celery.signals import worker_init, worker_process_init
 
 from studio_api.settings import get_settings
 
@@ -21,7 +21,8 @@ celery_app.conf.update(
     # Our own `jobs` table is the source of truth for status/results.
     result_backend=None,
     task_ignore_result=True,
-    # Reliability (NFR-3): ack after completion so a killed worker requeues.
+    # Reliability (NFR-3): ack after completion so a killed worker's message
+    # requeues. It is usually dropped as a duplicate (jobs/runtime.py).
     task_acks_late=True,
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
@@ -49,11 +50,10 @@ celery_app.conf.update(
     # R7.3: nothing ever hard-deleted a project past its 30-day soft-delete
     # grace period before this (studio_api.projects.scheduler). Runs once a
     # day, off-peak, since it's pure cleanup with no urgency.
-    # R1.3: a job stuck in `running` with a worker that hung rather than
-    # crashed is never redelivered by the broker, so nothing before this
-    # ever revisited it (studio_api.jobs.scheduler). Runs every 10 minutes
-    # so a stuck job is caught soon after it crosses the 30-minute
-    # staleness threshold, not an arbitrary amount of time afterwards.
+    # R1.3: fails a `running` job whose heartbeat stopped: its worker died, and
+    # any redelivery came while the heartbeat was still fresh. A handler hung
+    # inside a live worker keeps its heartbeat fresh and is not caught. Every 10
+    # minutes, so a job is caught soon after it crosses the 30-minute threshold.
     # R1.4: nothing backed up the database before this (studio_api.backups).
     # Runs off-peak, after the project-purge job so a backup never races a
     # purge that's still deleting rows (not a hard dependency — pg_dump
@@ -78,6 +78,15 @@ celery_app.conf.update(
         },
     },
 )
+
+
+@worker_init.connect  # type: ignore[untyped-decorator]  # celery has no stubs
+def _clean_sandbox_workspaces(**_kwargs: object) -> None:
+    """A worker that was killed leaves its workspaces, and the data in them.
+    `worker_init` fires once, in the main process, before any task."""
+    from studio_api.sandbox_runner import clean_workspaces
+
+    clean_workspaces()
 
 
 @worker_process_init.connect  # type: ignore[untyped-decorator]  # celery has no stubs

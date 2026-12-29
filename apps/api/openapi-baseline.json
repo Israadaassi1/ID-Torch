@@ -1,7 +1,7 @@
 {
  "openapi": "3.1.0",
  "info": {
-  "title": "PyTorch Studio AI",
+  "title": "ID-Torch",
   "version": "0.1.0"
  },
  "paths": {
@@ -5298,7 +5298,7 @@
      "hpo"
     ],
     "summary": "Promote Study",
-    "description": "Launches a real training run using the study's best trial \u2014 only the\nhyperparameters that actually transfer (see promotable_config's\ndocstring on why hidden_dim and similar don't).",
+    "description": "Launches a real training run using the study's best trial \u2014 only the\nhyperparameters that actually transfer (see promotable_config's\ndocstring on why hidden_dim and similar don't), on the study's own model\nversion if it has one.",
     "operationId": "promote_study_api_v1_hpo_studies__study_id__promote_post",
     "parameters": [
      {
@@ -7489,6 +7489,18 @@
        }
       ],
       "title": "Search Space"
+     },
+     "model_version_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Model Version Id"
      }
     },
     "type": "object",
@@ -9107,8 +9119,15 @@
    "PromoteStudyRequest": {
     "properties": {
      "model_version_id": {
-      "type": "string",
-      "format": "uuid",
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
       "title": "Model Version Id"
      },
      "name": {
@@ -9125,9 +9144,6 @@
      }
     },
     "type": "object",
-    "required": [
-     "model_version_id"
-    ],
     "title": "PromoteStudyRequest"
    },
    "QuotaUsage": {
@@ -10099,6 +10115,30 @@
       "type": "string",
       "format": "date-time",
       "title": "Created At"
+     },
+     "model_version_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Model Version Id"
+     },
+     "job_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Job Id"
      }
     },
     "type": "object",
@@ -10218,6 +10258,17 @@
      "state": {
       "type": "string",
       "title": "State"
+     },
+     "reason": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Reason"
      }
     },
     "type": "object",

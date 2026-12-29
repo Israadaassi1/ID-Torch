@@ -1,11 +1,15 @@
 from functools import lru_cache
+from typing import Literal
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_prefix="STUDIO_", extra="ignore")
+    # hide_input_in_errors: a startup validation error must not print secrets.
+    model_config = SettingsConfigDict(
+        env_file=".env", env_prefix="STUDIO_", extra="ignore", hide_input_in_errors=True
+    )
 
     env: str = "dev"  # dev | staging | prod
     debug: bool = True
@@ -25,6 +29,9 @@ class Settings(BaseSettings):
 
     # API behavior
     cors_origins: list[str] = ["http://localhost:3000"]
+    # Lets a dataset URL point at localhost or a private network, which is
+    # otherwise refused (safe_http.py). For local development only.
+    fetch_allow_private_hosts: bool = False
 
     # Auth (docs/08-security.md §2). HS256 for the monolith; switch to RS256
     # when the realtime gateway is extracted to a separate verifier service.
@@ -32,6 +39,9 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_ttl_seconds: int = 15 * 60
     refresh_token_ttl_days: int = 30
+    # A token revoked this recently may be presented again (a reload during a
+    # refresh). 0 treats any reuse as theft.
+    refresh_reuse_grace_seconds: int = 10
 
     # Jobs
     celery_eager: bool = False  # tests: run tasks inline without a broker
@@ -42,7 +52,26 @@ class Settings(BaseSettings):
     # inside the pinned runtime image with --network none and CPU/RAM caps —
     # needs a container runtime (gVisor-backed in production), so it is not
     # the default; existing deployments are unaffected until explicitly set.
-    sandbox_mode: str = "subprocess"  # "subprocess" | "container"
+    # "broker" is "container" for an API and workers that are containers
+    # themselves (compose.prod.yaml): `sandbox_broker` runs docker for them.
+    sandbox_mode: Literal["subprocess", "container", "broker"] = "subprocess"
+    # Broker mode: its unix socket. The image and limits below are then read by
+    # the broker, from its own environment.
+    sandbox_broker_socket: str = "/run/studio-sandbox/broker.sock"
+    # Where workspaces are created; "" = the system temp directory. Broker mode
+    # needs the volume the broker mounts into sandboxes.
+    sandbox_workspace_root: str = ""
+    # Model servers (deploy/inference.py): one sandbox per served build, in every
+    # API process. In broker mode they share the broker's slots (16) with jobs:
+    # 2 uvicorn workers x 4 leaves 8, for 4 training workers and short runs.
+    serving_max_models: int = 4
+    sandbox_serve_memory_limit: str = "1g"  # theirs, instead of sandbox_memory_limit
+    # A whole prediction, waiting included: below the 60s nginx waits for the API.
+    serving_deadline_seconds: int = 50
+    # Within it: one forward pass, then the process is killed; and a start, then 503.
+    serving_timeout_seconds: int = 20
+    serving_start_timeout_seconds: int = 30
+    serving_idle_seconds: int = 600  # then an unused server is stopped
     # The image infra/compose.dev.yaml builds: it has torch, shap, captum,
     # onnx, ruff and pytest.
     sandbox_image: str = "studio-api:dev"
@@ -74,6 +103,9 @@ class Settings(BaseSettings):
     rate_limit_enabled: bool = True
     rate_limit_api_per_minute: int = 100
     rate_limit_auth_per_minute: int = 10
+    # Per IP, for token refresh and logout together; each token is also held to
+    # rate_limit_auth_per_minute.
+    rate_limit_session_ip_per_minute: int = 300
 
     # AI provider (unused until Phase 2; kept here so the seam exists from day one)
     anthropic_api_key: str = ""
@@ -116,6 +148,17 @@ class Settings(BaseSettings):
         if len(v.encode()) < 32:
             raise ValueError("STUDIO_JWT_SECRET must be at least 32 bytes for HS256")
         return v
+
+    @model_validator(mode="after")
+    def _no_public_secret_outside_dev(self) -> "Settings":
+        # The default, .env.example and the dev compose file all use a
+        # "dev-only-" value. Anyone can sign tokens with it.
+        if self.env != "dev" and self.jwt_secret.startswith("dev-only-"):
+            raise ValueError(
+                f"STUDIO_JWT_SECRET is the public development secret, which is refused when "
+                f"STUDIO_ENV is {self.env!r}. Set it to a random value of at least 32 bytes."
+            )
+        return self
 
 
 @lru_cache

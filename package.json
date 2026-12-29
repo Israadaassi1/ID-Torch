@@ -1,8 +1,8 @@
 {
-  "name": "pytorch-studio-ai",
+  "name": "id-torch",
   "private": true,
   "version": "0.1.0",
-  "description": "PyTorch Studio AI — the intelligent operating system for building, training, deploying, and understanding PyTorch models.",
+  "description": "ID-Torch — the intelligent operating system for building, training, deploying, and understanding PyTorch models.",
   "packageManager": "pnpm@10.10.0",
   "scripts": {
     "dev:web": "pnpm --filter web dev",

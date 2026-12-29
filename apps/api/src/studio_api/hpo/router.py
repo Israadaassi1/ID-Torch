@@ -20,6 +20,7 @@ from studio_api.hpo.runner import (
     DEFAULT_MODEL_SEARCH_SPACE,
     DEFAULT_SEARCH_SPACE,
     check_study_model,
+    launch_study,
     metric_for,
     validate_search_space,
     visible_status,
@@ -27,24 +28,25 @@ from studio_api.hpo.runner import (
 from studio_api.jobs import service as jobs_service
 from studio_api.models import (
     ActorType,
-    Dataset,
-    DatasetVersion,
     HpoStudy,
     HpoTrial,
     ProjectMember,
     Role,
     Run,
     StudyStatus,
-    VersionStatus,
 )
 from studio_api.models.project import ROLE_ORDER
 from studio_api.projects.deps import ProjectCtx, require_project_role
 
-# Reused rather than re-implemented: every other run-creation path (the
-# regular create_run endpoint) builds its response this exact way, down to
-# the code_hash lookup — a parallel, weaker builder here would make a
-# promoted run's response subtly inconsistent with every other one.
-from studio_api.runs.router import RunConfig, RunResponse, _run_response
+# Reused rather than re-implemented, so that sweeps and promoted runs can't
+# drift from the regular create_run endpoint: its dataset check, and its
+# response down to the code_hash lookup.
+from studio_api.runs.router import (
+    RunConfig,
+    RunResponse,
+    _project_dataset_version,
+    _run_response,
+)
 
 router = APIRouter(tags=["hpo"])
 
@@ -100,6 +102,8 @@ class StudyResponse(BaseModel):
     summary_md: str | None
     created_at: datetime
     model_version_id: uuid.UUID | None = None
+    # What POST /jobs/{job_id}/cancel takes.
+    job_id: uuid.UUID | None = None
 
 
 async def _resolve_study(
@@ -126,12 +130,7 @@ async def _study_response(session: AsyncSession, study: HpoStudy) -> StudyRespon
 
 @router.post("/projects/{project_id}/hpo-studies", status_code=status.HTTP_201_CREATED)
 async def create_study(body: CreateStudyRequest, ctx: ProjectEditor) -> StudyResponse:
-    dataset_version = await ctx.session.get(DatasetVersion, body.dataset_version_id)
-    if dataset_version is None or dataset_version.status != VersionStatus.ready:
-        raise ApiError("validation.failed", "Dataset version must exist and be ready.", 422)
-    dataset = await ctx.session.get(Dataset, dataset_version.dataset_id)
-    if dataset is None or dataset.project_id != ctx.project.id:
-        raise ApiError("resource.not_found", "Dataset version not found.", 404)
+    await _project_dataset_version(ctx.session, body.dataset_version_id, ctx.project.id)
     on_model = body.model_version_id is not None
     if body.model_version_id is not None:
         await check_study_model(ctx.session, body.model_version_id, ctx.project.id, body.direction)
@@ -155,21 +154,7 @@ async def create_study(body: CreateStudyRequest, ctx: ProjectEditor) -> StudyRes
         label_column=body.label_column,
         model_version_id=body.model_version_id,
     )
-    ctx.session.add(study)
-    await ctx.session.commit()
-    await ctx.session.refresh(study)
-
-    job = await jobs_service.enqueue_job(
-        ctx.session,
-        "training.hpo_study",
-        {"study_id": str(study.id)},
-        project_id=ctx.project.id,
-        created_by=ctx.user_id,
-    )
-    study.job_id = job.id
-    ctx.session.add(study)
-    await ctx.session.commit()
-    await ctx.session.refresh(study)
+    await launch_study(ctx.session, study, ctx.user_id)
     return StudyResponse.model_validate(study)
 
 
@@ -225,18 +210,23 @@ async def promote_study(
     if model_version_id is None:
         raise ApiError("validation.failed", "Choose a model version to train.", 422)
     version, model = await project_model_version(session, model_version_id, study.project_id)
+    task = trainer_task(model)
+    if study.model_version_id is None and task == "regression":
+        # The built-in network treats the label as a class whatever it holds.
+        raise ApiError(
+            "validation.failed",
+            "This sweep tuned a classifier, so its result does not apply to a regression "
+            "model. Run a sweep with that model version instead.",
+            422,
+        )
 
-    dataset_version = await session.get(DatasetVersion, study.dataset_version_id)
-    if dataset_version is None:
-        raise ApiError("resource.not_found", "The study's dataset version is gone.", 404)
-    # Studies created before create_study checked this can point elsewhere.
-    dataset = await session.get(Dataset, dataset_version.dataset_id)
-    if dataset is None or dataset.project_id != study.project_id:
-        raise ApiError("resource.not_found", "Dataset version not found.", 404)
+    # Studies created before create_study checked ownership can point elsewhere.
+    dataset_version = await _project_dataset_version(
+        session, study.dataset_version_id, study.project_id
+    )
 
     overrides = promotable_config(study.best_params)
-    if study.model_version_id is not None:
-        overrides["task"] = trainer_task(model)
+    overrides["task"] = task
     try:
         config = RunConfig(label_column=study.label_column, **overrides)
     except ValidationError as exc:
@@ -254,7 +244,7 @@ async def promote_study(
         ml_model_id=model.id,
         model_version_id=version.id,
         dataset_version_id=dataset_version.id,
-        name=body.name or f"{model.name} (from {study.name})",
+        name=body.name or f"{model.name} (from {study.name})"[:120],
         config=config.model_dump(),
         created_by=user.id,
     )

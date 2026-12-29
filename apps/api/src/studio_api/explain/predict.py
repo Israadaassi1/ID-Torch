@@ -17,7 +17,6 @@ import asyncio
 import json
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -85,8 +84,7 @@ async def predict_sample(
 
     files = await load_snapshot(model_version.code_snapshot_key)
 
-    with tempfile.TemporaryDirectory() as tmp:
-        workspace = Path(tmp)
+    with sandbox_runner.workspace() as workspace:
         for path, content in files.items():
             target = workspace / path
             target.parent.mkdir(parents=True, exist_ok=True)

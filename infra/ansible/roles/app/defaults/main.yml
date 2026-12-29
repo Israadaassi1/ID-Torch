@@ -1,7 +1,8 @@
 ---
 app_profile: app
-# Which compose services each host profile runs (topology §4).
+# Which compose services the host runs. One host only (see compose.prod.yaml),
+# so exactly one `beat` exists: a second one would fire every task twice.
 app_services_map:
-  app: "web api"
-  worker-cpu: "worker"
-  worker-gpu: "worker"
+  app: "web api worker beat"
+# The account deploy.yaml logs in as: it must be able to read and edit .env.
+app_deploy_user: "{{ ansible_user }}"

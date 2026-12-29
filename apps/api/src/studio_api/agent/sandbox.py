@@ -15,8 +15,6 @@ import asyncio
 import json
 import subprocess
 import sys
-import tempfile
-from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
@@ -42,8 +40,7 @@ class SandboxRunResult(BaseModel):
 
 
 def _run(code: str, inputs: dict[str, Any]) -> SandboxRunResult:
-    with tempfile.TemporaryDirectory() as tmp:
-        workspace = Path(tmp)
+    with sandbox_runner.workspace() as workspace:
         (workspace / "inputs.json").write_text(json.dumps(inputs, default=str), encoding="utf-8")
         (workspace / "snippet.py").write_text(_PREAMBLE + code, encoding="utf-8")
         try:

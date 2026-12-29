@@ -13,13 +13,15 @@ import uuid
 from pathlib import Path
 
 import pytest
+import torch
 
 from studio_api import sandbox_runner
 from studio_api.agent import sandbox as agent_sandbox
-from studio_api.deploy import build
+from studio_api.deploy import build, inference
 from studio_api.sandbox_runner import Launch, resolve_launch
-from studio_api.settings import Settings
+from studio_api.settings import Settings, get_settings
 from studio_api.training import executor
+from test_serving import no_model_servers, serve_model  # noqa: F401 (a fixture)
 
 IMAGE = os.environ.get("STUDIO_TEST_SANDBOX_IMAGE", "")
 pytestmark = pytest.mark.skipif(not IMAGE, reason="STUDIO_TEST_SANDBOX_IMAGE is not set")
@@ -244,3 +246,42 @@ async def test_export_timeout_fails_cleanly(
     assert stderr == "export timed out after 8s"
     assert (tmp_path / "started").exists()
     assert not _exists("studio-sandbox-")  # no leftovers from any launch
+
+
+class _FromFile(torch.nn.Module):
+    """An endpoint model that opens a file when asked to predict."""
+
+    def __init__(self, path: str, write: bool) -> None:
+        super().__init__()
+        self.path, self.write = path, write
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        data = torch.from_file(self.path, self.write, 4, dtype=torch.uint8)
+        if self.write:
+            data.fill_(33)
+        return data.float().unsqueeze(0) + x
+
+
+async def test_a_served_model_cannot_reach_files_outside_its_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(get_settings(), "serving_start_timeout_seconds", 120)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("keep me")
+
+    async def ask(path: str, write: bool = False) -> list[float]:
+        serve_model(monkeypatch, _FromFile(path, write))
+        result = await inference.predict(uuid.uuid4(), "k", [0.0, 0.0, 0.0, 0.0])
+        return list(result["output"][0])
+
+    # It does open files: its own workspace's.
+    assert await ask("model.ts") == list(map(float, b"PK\x03\x04"))  # a zip
+    for path, write in (
+        (secret.as_posix(), False),
+        (secret.as_posix(), True),
+        ("/app/apps/api/src/studio_api/main.py", True),  # the image's own source
+        ("/etc/passwd", True),
+    ):
+        with pytest.raises(inference.ModelFailed):
+            await ask(path, write)
+    assert secret.read_text() == "keep me"

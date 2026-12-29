@@ -8,10 +8,12 @@ Authored here so the P11.2 performance gate is reproducible. These run against a
 - [k6](https://k6.io/docs/get-started/installation/) (`winget install k6` /
   `brew install k6` / `choco install k6`).
 - A reachable API base URL with the standard stack (Postgres, Redis, MinIO) up.
+- `STUDIO_RATE_LIMIT_ENABLED=false` on that API for `api-crud.js`: all virtual users
+  share one token, and the default limit is 100 requests per minute.
 
 ## API CRUD latency (`k6/api-crud.js`)
 
-Enforces the NFR-1 budgets from [docs/09-testing-strategy.md](../docs/09-testing-strategy.md) §8:
+Enforces the NFR-1 budgets from [docs/09-testing-strategy.md](../docs/09-testing-strategy.md) §7:
 
 | Class | Budget |
 |---|---|

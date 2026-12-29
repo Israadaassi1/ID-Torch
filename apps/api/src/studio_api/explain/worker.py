@@ -35,7 +35,6 @@ import asyncio
 import json
 import subprocess
 import sys
-import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -187,8 +186,7 @@ async def _run(
             (dataset_version.schema_info or {}).get("label_column") or "label"
         )
 
-    with tempfile.TemporaryDirectory() as tmp:
-        workspace = Path(tmp)
+    with sandbox_runner.workspace() as workspace:
         for path, content in files.items():
             target = workspace / path
             target.parent.mkdir(parents=True, exist_ok=True)

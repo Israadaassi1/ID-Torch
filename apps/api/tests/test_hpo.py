@@ -22,7 +22,14 @@ from studio_api.errors import ApiError
 from studio_api.hpo import runner
 from studio_api.hpo.runner import HpoRecommendation
 from studio_api.jobs.runtime import execute
-from studio_api.models import HpoStudy, Job, JobStatus, StudyStatus
+from studio_api.models import (
+    DatasetVersion,
+    HpoStudy,
+    Job,
+    JobStatus,
+    StudyStatus,
+    VersionStatus,
+)
 from test_datasets import create_dataset, upload_and_complete
 
 
@@ -346,17 +353,30 @@ async def test_promote_requires_a_completed_study_with_a_best_config(
 
 
 async def test_hpo_requires_ready_dataset(client: httpx.AsyncClient) -> None:
-    import uuid
-
     async with client:
         user = await make_user(client, "sweeper3")
         pid = await make_project(client, user)
-        r = await client.post(
-            f"/api/v1/projects/{pid}/hpo-studies",
-            json={"name": "s", "dataset_version_id": str(uuid.uuid4()), "max_trials": 2},
-            headers=user["headers"],
-        )
-        assert r.status_code == 422
+
+        async def create(version_id: str) -> int:
+            r = await client.post(
+                f"/api/v1/projects/{pid}/hpo-studies",
+                json={"name": "s", "dataset_version_id": version_id, "max_trials": 2},
+                headers=user["headers"],
+            )
+            return r.status_code
+
+        # Same answers as run creation: unknown is 404, own but not ready is 422.
+        assert await create(str(uuid.uuid4())) == 404
+        version_id = await _dataset(client, user, pid)
+        maker = async_sessionmaker(get_engine(), expire_on_commit=False)
+        async with maker() as session:
+            await session.execute(
+                update(DatasetVersion)
+                .where(DatasetVersion.id == uuid.UUID(version_id))
+                .values(status=VersionStatus.processing)
+            )
+            await session.commit()
+        assert await create(version_id) == 422
 
 
 # --- Objective direction ----------------------------------------------------
@@ -483,14 +503,17 @@ async def test_trials_are_visible_and_announced_while_the_study_runs(
             assert (await _job(study["id"])).progress == pytest.approx(0.5)
         finally:
             gate.release.set()
-        assert (await posting).json()["status"] == "completed"
-        assert events[-1][0] == "hpo.completed"
+        created = (await posting).json()
+        assert created["status"] == "completed"
+        assert created["job_id"] == str((await _job(study["id"])).id)
+        assert [e for e, _ in events][-2:] == ["hpo.completed", "hpo.created"]
 
 
 async def test_cancelling_the_job_stops_the_sweep_between_trials(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     gate = Gate(monkeypatch, block_at=1)
+    events = _record_events(monkeypatch)
     async with client:
         user, pid, dsv = await _setup(client, "canceller")
         posting = asyncio.create_task(_post_study(client, user, pid, dsv, max_trials=6))
@@ -498,16 +521,86 @@ async def test_cancelling_the_job_stops_the_sweep_between_trials(
             assert await asyncio.to_thread(gate.reached.wait, 30)
             study = await _only_study(client, user, pid)
             job = await _job(study["id"])
-            await _set_job_status(job.id, JobStatus.cancelled)
+            # Eager mode runs the job inside the create request, so job_id is
+            # not on the row yet.
+            r = await client.post(f"/api/v1/jobs/{job.id}/cancel", headers=user["headers"])
+            assert r.status_code == 200, r.text
         finally:
             gate.release.set()
         study = (await posting).json()
 
         assert study["status"] == "completed", study
+        assert study["summary_md"].startswith(runner.CANCELLED_PREFIX)
         assert "cancelled after 2 of 6" in study["summary_md"]
         assert study["best_value"] == pytest.approx(0.51)
         assert len(await _trials(client, user, study["id"])) == 2
         assert (await _job(study["id"])).status == JobStatus.cancelled
+        # Eager mode finishes the job before the create path announces it.
+        assert sorted(e for e, _ in events if e != "hpo.trial_completed") == [
+            "hpo.completed",
+            "hpo.created",
+        ]
+
+
+async def test_cancelling_a_queued_sweep_ends_it_and_says_so(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from studio_api.jobs import abandoned
+
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_emit(session: Any, *, event: str, payload: dict[str, Any], **kw: Any) -> None:
+        events.append((event, payload))
+
+    async with client:
+        user, pid, dsv = await _setup(client, "queue-canceller")
+        study_id = (await _post_study(client, user, pid, dsv, max_trials=1)).json()["id"]
+        job = await _job(study_id)
+        # Eager jobs run inside the request, so put both back to "queued".
+        async with async_sessionmaker(get_engine())() as session:
+            await session.execute(
+                update(HpoStudy)
+                .where(HpoStudy.id == uuid.UUID(study_id))
+                .values(status=StudyStatus.queued, summary_md=None)
+            )
+            await session.commit()
+        await _set_job_status(job.id, JobStatus.queued)
+        monkeypatch.setattr(abandoned, "emit", fake_emit)
+
+        r = await client.post(f"/api/v1/jobs/{job.id}/cancel", headers=user["headers"])
+        assert r.status_code == 200, r.text
+
+        study = await _only_study(client, user, pid)
+        assert study["status"] == "failed"
+        assert study["summary_md"] == f"{runner.CANCELLED_PREFIX} before it started."
+        assert [p["study_id"] for e, p in events if e == "hpo.failed"] == [study_id]
+
+
+@pytest.mark.parametrize("state", [StudyStatus.queued, StudyStatus.running])
+async def test_a_cancelled_sweep_closed_out_for_a_dead_handler_reads_as_cancelled(
+    client: httpx.AsyncClient, state: StudyStatus
+) -> None:
+    from studio_api.jobs import abandoned
+
+    async with client:
+        user, pid, dsv = await _setup(client, f"reaped-{state}")
+        study_id = (await _post_study(client, user, pid, dsv, max_trials=1)).json()["id"]
+        job = await _job(study_id)
+        await _set_job_status(job.id, JobStatus.cancelled)
+        async with async_sessionmaker(get_engine())() as session:
+            await session.execute(
+                update(HpoStudy).where(HpoStudy.id == uuid.UUID(study_id)).values(status=state)
+            )
+            # What both a queued cancel and the reaper do after a cancel.
+            await abandoned.settle(
+                session, job_id=job.id, kind=job.kind, args=job.args,
+                project_id=job.project_id, cancelled=True, reason="",
+            )
+            await session.commit()
+
+        study = await _only_study(client, user, pid)
+        assert study["status"] == "failed"
+        assert study["summary_md"].startswith(runner.CANCELLED_PREFIX)
 
 
 async def test_redelivered_job_does_not_duplicate_trials(client: httpx.AsyncClient) -> None:
@@ -596,7 +689,7 @@ async def test_study_without_a_completed_trial_says_why(
         assert ("boom" in study["summary_md"]) == (outcome == "crash")
         assert study["best_value"] is None
         assert [t["value"] for t in await _trials(client, user, study["id"])] == [None, None]
-        assert events[-1][0] == "hpo.failed"
+        assert [e for e, _ in events][-2:] == ["hpo.failed", "hpo.created"]
 
 
 # --- Search space validation and grid ---------------------------------------
@@ -694,7 +787,7 @@ def test_grid_covers_every_parameter_of_the_default_space() -> None:
 
 
 async def test_agent_tool_validates_and_names_the_metric(
-    client: httpx.AsyncClient, db_session: AsyncSession
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tool = get_tool("create_hpo_study")
     assert tool is not None
@@ -719,9 +812,12 @@ async def test_agent_tool_validates_and_names_the_metric(
             result = await call(**bad)
             assert result.get("error") is True, bad
 
+        events = _record_events(monkeypatch)
         created = await call(direction="minimize")
         assert created.get("error") is not True
         study = await _only_study(client, user, pid)
+        assert study["job_id"] is not None
+        assert ("hpo.created", {"study_id": study["id"]}) in events
         assert study["objective"] == {"metric": "val_loss", "direction": "minimize"}
 
 
@@ -831,3 +927,77 @@ async def test_promoting_a_study_with_unusable_params_is_a_422(
             )
             assert r.status_code == 422, r.text
             assert r.json()["error"]["code"] == "validation.failed"
+
+
+async def test_nul_bytes_in_errors_do_not_end_the_sweep(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def crash(*args: Any, **kwargs: Any) -> float:
+        raise ValueError("bad\x00bytes")
+
+    monkeypatch.setattr(runner, "_train_eval", crash)
+    async with client:
+        user, pid, dsv = await _setup(client, "nul")
+        study = (await _post_study(client, user, pid, dsv, max_trials=2)).json()
+
+        assert study["status"] == "failed", study
+        assert "Last error: ValueError: badbytes" in study["summary_md"], study
+        trials = await _trials(client, user, study["id"])
+        assert [t["reason"] for t in trials] == ["ValueError: badbytes"] * 2
+
+
+async def test_a_sweep_that_crashes_fails_the_job_and_is_announced_once(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def crash(*args: Any) -> str:
+        raise ValueError("no\x00data")
+
+    monkeypatch.setattr(runner, "_load_csv", crash)
+    events = _record_events(monkeypatch)
+    async with client:
+        user, pid, dsv = await _setup(client, "crasher")
+        study = (await _post_study(client, user, pid, dsv)).json()
+
+        assert study["status"] == "failed", study
+        assert study["summary_md"] == "Study failed: ValueError: nodata"
+        job = await _job(study["id"])
+        assert job.status == JobStatus.failed
+        assert "ValueError: nodata" in (job.error or "")
+        assert [name for name, _ in events] == ["hpo.failed", "hpo.created"]
+
+
+@pytest.mark.parametrize("task", ["tabular_regression", "tabular_classification"])
+async def test_promoting_a_built_in_network_sweep_follows_the_models_task(
+    client: httpx.AsyncClient, task: str
+) -> None:
+    regression = task == "tabular_regression"
+    async with client:
+        user, pid, dsv = await _setup(client, "promoter-" + task[-4:])
+        r = await client.post(
+            f"/api/v1/projects/{pid}/models",
+            json={
+                "name": "m" * 120,
+                "task": task,
+                "template": "tabular_regression_mlp" if regression else "tabular_mlp",
+                "template_params": {"num_features": 2, "num_targets": 1}
+                if regression
+                else {"num_features": 2, "num_outputs": 2},
+            },
+            headers=user["headers"],
+        )
+        assert r.status_code == 201, r.text
+        mv = r.json()["id"]
+        study = (await _post_study(client, user, pid, dsv, max_trials=1)).json()
+        r = await client.post(
+            f"/api/v1/hpo-studies/{study['id']}/promote",
+            json={"model_version_id": mv},
+            headers=user["headers"],
+        )
+        if regression:
+            assert r.status_code == 422, r.text
+            assert "classifier" in r.json()["error"]["message"]
+        else:
+            # The default run name is cut to what the column holds.
+            assert r.status_code == 201, r.text
+            assert r.json()["config"]["task"] == "classification"
+            assert len(r.json()["name"]) == 120

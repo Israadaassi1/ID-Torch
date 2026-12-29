@@ -1,4 +1,4 @@
-# PyTorch Studio AI — dev workflow (docs/10-devops-deployment.md §1).
+# ID-Torch — dev workflow (docs/10-devops-deployment.md §1).
 # The only commands a new contributor needs.
 
 COMPOSE := docker compose -f infra/compose.dev.yaml

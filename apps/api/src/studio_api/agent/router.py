@@ -254,7 +254,12 @@ async def edit_step(
     session: Session,
 ) -> StepResponse:
     plan = await _resolve_plan(session, plan_id, user.id, Role.editor)
-    if plan.status != PlanStatus.awaiting_approval:
+    # The status as it is now, with the row locked until the commit: an approval
+    # claiming the plan either has already won or waits for this edit.
+    current = await session.scalar(
+        select(Plan.status).where(Plan.id == plan.id).with_for_update(key_share=True)
+    )
+    if current != PlanStatus.awaiting_approval:
         raise ApiError("plan.not_approved", "Steps can only be edited before approval.", 409)
     step = await session.get(PlanStep, step_id)
     if step is None or step.plan_id != plan.id:

@@ -9,6 +9,7 @@ Handler result convention: {"summary": str, "refs": {...}, ...data}.
 `refs` names the entities touched (FR-2.6 citations).
 """
 
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -21,12 +22,9 @@ from studio_api.mlmodels.templates import TEMPLATES
 from studio_api.models import (
     Dataset,
     DatasetVersion,
-    Deployment,
     MlModel,
     ModelTask,
     ModelVersion,
-    RegistryModel,
-    RegistryVersion,
     Run,
 )
 
@@ -47,6 +45,9 @@ class ToolDef:
 
 _registry: dict[str, ToolDef] = {}
 
+# ModelVersion.entrypoint is String(200) and holds "model.py:<class name>".
+_MAX_CLASS_NAME = 190
+
 
 def tool(
     name: str, description: str, input_schema: dict[str, Any], mutating: bool
@@ -62,6 +63,13 @@ def tool(
         return fn
 
     return decorator
+
+
+def _name_problem(value: str, field: str = "name") -> dict[str, Any] | None:
+    """The model writes these into String(120) columns."""
+    if 1 <= len(value.strip()) <= 120:
+        return None
+    return {"summary": f"{field} must be 1 to 120 characters", "error": True}
 
 
 def get_tool(name: str) -> ToolDef | None:
@@ -336,6 +344,8 @@ async def create_model_tool(
 ) -> dict[str, Any]:
     from studio_api.mlmodels.service import create_model
 
+    if problem := _name_problem(str(args["name"])):
+        return problem
     model, version = await create_model(
         session,
         project_id,
@@ -398,12 +408,13 @@ async def create_training_run_tool(
         "label_column": str(args.get("label_column", "label")),
         "task": str(args.get("task", "classification")),
     }
+    suffix = f" v{version.version} (agent)"
     run = Run(
         project_id=project_id,
         ml_model_id=model.id,
         model_version_id=version.id,
         dataset_version_id=dataset_version.id,
-        name=f"{model.name} v{version.version} (agent)",
+        name=model.name[: 120 - len(suffix)] + suffix,
         config=config,
         created_by=actor,
     )
@@ -423,6 +434,32 @@ async def create_training_run_tool(
     }
 
 
+async def _run_control(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    actor: uuid.UUID,
+    args: dict[str, Any],
+    action: str,
+    done: str,
+) -> dict[str, Any]:
+    """Stop, pause and resume are the run routes themselves, so the status
+    rules live in one place."""
+    from studio_api.errors import ApiError
+    from studio_api.models import User
+    from studio_api.runs import router as runs
+
+    run = await session.get(Run, uuid.UUID(str(args["run_id"])))
+    user = await session.get(User, actor)
+    if run is None or run.project_id != project_id or user is None:
+        return {"summary": "run not found", "error": True}
+    run_id, name = run.id, run.name
+    try:
+        await getattr(runs, action)(run_id, user, session)
+    except ApiError as exc:
+        return {"summary": exc.message, "error": True}
+    return {"summary": f"{done} {name!r}", "refs": {"run_id": str(run_id)}}
+
+
 @tool(
     "stop_run",
     "Stop a queued or running training run.",
@@ -432,23 +469,9 @@ async def create_training_run_tool(
 async def stop_run_tool(
     session: AsyncSession, project_id: uuid.UUID, actor: uuid.UUID, args: dict[str, Any]
 ) -> dict[str, Any]:
-    from studio_api.jobs import service as jobs_service
-    from studio_api.models import Job, JobStatus, Run, RunStatus
-
-    run = await session.get(Run, uuid.UUID(str(args["run_id"])))
-    if run is None or run.project_id != project_id:
-        return {"summary": "run not found", "error": True}
-    if run.status in (RunStatus.succeeded, RunStatus.failed, RunStatus.stopped):
-        return {"summary": f"run already {run.status.value}", "error": True}
-    if run.job_id is not None:
-        job = await session.get(Job, run.job_id)
-        if job is not None and job.status in (JobStatus.queued, JobStatus.running):
-            await jobs_service.cancel_job(session, job)
-    if run.status == RunStatus.queued:
-        run.status = RunStatus.stopped
-        session.add(run)
-        await session.commit()
-    return {"summary": f"stop requested for run {run.name!r}", "refs": {"run_id": str(run.id)}}
+    return await _run_control(
+        session, project_id, actor, args, "stop_run", "stop requested for run"
+    )
 
 
 @tool(
@@ -460,22 +483,9 @@ async def stop_run_tool(
 async def pause_run_tool(
     session: AsyncSession, project_id: uuid.UUID, actor: uuid.UUID, args: dict[str, Any]
 ) -> dict[str, Any]:
-    from studio_api.jobs import service as jobs_service
-    from studio_api.models import Job, JobStatus, Run, RunStatus
-
-    run = await session.get(Run, uuid.UUID(str(args["run_id"])))
-    if run is None or run.project_id != project_id:
-        return {"summary": "run not found", "error": True}
-    if run.status not in (RunStatus.starting, RunStatus.running):
-        return {"summary": f"run is {run.status.value}, not running", "error": True}
-    run.status = RunStatus.paused
-    session.add(run)
-    await session.commit()
-    if run.job_id is not None:
-        job = await session.get(Job, run.job_id)
-        if job is not None and job.status in (JobStatus.queued, JobStatus.running):
-            await jobs_service.cancel_job(session, job)
-    return {"summary": f"pause requested for run {run.name!r}", "refs": {"run_id": str(run.id)}}
+    return await _run_control(
+        session, project_id, actor, args, "pause_run", "pause requested for run"
+    )
 
 
 @tool(
@@ -487,24 +497,7 @@ async def pause_run_tool(
 async def resume_run_tool(
     session: AsyncSession, project_id: uuid.UUID, actor: uuid.UUID, args: dict[str, Any]
 ) -> dict[str, Any]:
-    from studio_api.jobs import service as jobs_service
-    from studio_api.models import Run, RunStatus
-
-    run = await session.get(Run, uuid.UUID(str(args["run_id"])))
-    if run is None or run.project_id != project_id:
-        return {"summary": "run not found", "error": True}
-    if run.status != RunStatus.paused:
-        return {"summary": f"run is {run.status.value}, not paused", "error": True}
-    run.status = RunStatus.queued
-    session.add(run)
-    await session.commit()
-    job = await jobs_service.enqueue_job(
-        session, "training.run", {"run_id": str(run.id)}, project_id=project_id, created_by=actor
-    )
-    run.job_id = job.id
-    session.add(run)
-    await session.commit()
-    return {"summary": f"resumed run {run.name!r}", "refs": {"run_id": str(run.id)}}
+    return await _run_control(session, project_id, actor, args, "resume_run", "resumed run")
 
 
 # --- Read-only tools (continued) ---------------------------------------------
@@ -1012,6 +1005,8 @@ async def update_model_ir_tool(
     model = await session.get(MlModel, uuid.UUID(str(args["model_id"])))
     if model is None or model.project_id != project_id:
         return {"summary": "model not found", "error": True}
+    if len(str(dict(args["ir"]).get("name", ""))) > _MAX_CLASS_NAME:
+        return {"summary": f"ir.name is longer than {_MAX_CLASS_NAME} characters", "error": True}
     try:
         version = await save_ir(
             session, model, project_id, actor, dict(args["ir"]), author=VersionAuthor.agent
@@ -1047,6 +1042,8 @@ async def write_code_tool(
     if model is None or model.project_id != project_id:
         return {"summary": "model not found", "error": True}
     files = {str(k): str(v) for k, v in args["files"].items()}
+    if any(re.search(rf"\bclass\s+\w{{{_MAX_CLASS_NAME + 1}}}", v) for v in files.values()):
+        return {"summary": f"a class name is over {_MAX_CLASS_NAME} characters", "error": True}
     try:
         version = await save_code(
             session, model, project_id, actor, files, author=VersionAuthor.agent
@@ -1141,10 +1138,10 @@ async def create_hpo_study_tool(
         DEFAULT_MODEL_SEARCH_SPACE,
         DEFAULT_SEARCH_SPACE,
         check_study_model,
+        launch_study,
         metric_for,
         validate_search_space,
     )
-    from studio_api.jobs import service as jobs_service
     from studio_api.models import HpoStudy, VersionStatus
 
     owned = await _project_dataset_version(session, project_id, args["dataset_version_id"])
@@ -1169,6 +1166,9 @@ async def create_hpo_study_tool(
         or not 1 <= max_trials <= 100
     ):
         return {"summary": "invalid direction, algorithm or max_trials", "error": True}
+    label_column = str(args.get("label_column", "label"))
+    if problem := _name_problem(str(args["name"])) or _name_problem(label_column, "label_column"):
+        return problem
     try:
         if model_version_id is not None:
             await check_study_model(session, model_version_id, project_id, direction)
@@ -1184,19 +1184,10 @@ async def create_hpo_study_tool(
         search_space=search_space,
         algorithm=algorithm,
         max_trials=max_trials,
-        label_column=str(args.get("label_column", "label")),
+        label_column=label_column,
         model_version_id=model_version_id,
     )
-    session.add(study)
-    await session.commit()
-    await session.refresh(study)
-    job = await jobs_service.enqueue_job(
-        session, "training.hpo_study", {"study_id": str(study.id)},
-        project_id=project_id, created_by=actor,
-    )
-    study.job_id = job.id
-    session.add(study)
-    await session.commit()
+    await launch_study(session, study, actor)
     return {
         "summary": f"HPO study {study.name!r} launched ({study.max_trials} trials)",
         "refs": {"study_id": str(study.id)},
@@ -1242,6 +1233,11 @@ async def run_explanation_tool(
         return {"summary": "registry version not found", "error": True}
 
     method = str(args.get("method", "permutation_importance"))
+    tool_def = get_tool("run_explanation")
+    assert tool_def is not None
+    methods = tool_def.input_schema["properties"]["method"]["enum"]
+    if method not in methods:
+        return {"summary": f"method must be one of: {', '.join(methods)}", "error": True}
     explanation = Explanation(registry_version_id=version.id, method=method)
     session.add(explanation)
     await session.commit()
@@ -1281,6 +1277,8 @@ async def register_model_tool(
         return {"summary": "run not found", "error": True}
 
     name = str(args["registry_model_name"]).strip()
+    if problem := _name_problem(name, "registry_model_name"):
+        return problem
     registry_model = await session.scalar(
         select(RegistryModel).where(
             RegistryModel.project_id == project_id,
@@ -1411,32 +1409,6 @@ async def rollback_deployment_tool(
     }
 
 
-async def _is_project_target(
-    session: AsyncSession, project_id: uuid.UUID, target_id: uuid.UUID
-) -> bool:
-    """A document is "about" a model, run or deployment of this project."""
-    owners: list[uuid.UUID] = []
-    if model := await session.get(MlModel, target_id):
-        owners.append(model.project_id)
-    if run := await session.get(Run, target_id):
-        owners.append(run.project_id)
-    if entry := await session.get(RegistryModel, target_id):
-        owners.append(entry.project_id)
-    if deployment := await session.get(Deployment, target_id):
-        owners.append(deployment.project_id)
-    if owners:
-        return owners == [project_id]
-    model_version = await session.get(ModelVersion, target_id)
-    if model_version is not None:
-        model = await session.get(MlModel, model_version.ml_model_id)
-        return model is not None and model.project_id == project_id
-    registry_version = await session.get(RegistryVersion, target_id)
-    if registry_version is not None:
-        registry_model = await session.get(RegistryModel, registry_version.registry_model_id)
-        return registry_model is not None and registry_model.project_id == project_id
-    return False
-
-
 @tool(
     "generate_document",
     "Generate (or regenerate) a project document: readme, model_card, "
@@ -1457,10 +1429,11 @@ async def generate_document_tool(
     session: AsyncSession, project_id: uuid.UUID, actor: uuid.UUID, args: dict[str, Any]
 ) -> dict[str, Any]:
     from studio_api.docs.service import generate_document as do_generate
+    from studio_api.docs.service import is_project_target
     from studio_api.models import DocKind
 
     target_id = uuid.UUID(str(args["target_id"])) if args.get("target_id") else None
-    if target_id is not None and not await _is_project_target(session, project_id, target_id):
+    if target_id is not None and not await is_project_target(session, project_id, target_id):
         return {"summary": "target not found", "error": True}
     document = await do_generate(session, project_id, DocKind(str(args["kind"])), actor, target_id)
     return {

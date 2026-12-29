@@ -1,5 +1,5 @@
 [Unit]
-Description=PyTorch Studio AI ({{ app_profile }})
+Description=ID-Torch ({{ app_profile }})
 Requires=docker.service
 After=docker.service network-online.target
 
@@ -9,6 +9,8 @@ RemainAfterExit=true
 WorkingDirectory={{ app_dir }}
 ExecStart=/usr/bin/docker compose -f compose.prod.yaml up -d {{ app_services_map[app_profile] }}
 ExecStop=/usr/bin/docker compose -f compose.prod.yaml down
+# `down` waits out the worker's and the broker's stop_grace_period; the default is 90s.
+TimeoutStopSec=300
 
 [Install]
 WantedBy=multi-user.target

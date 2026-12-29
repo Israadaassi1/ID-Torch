@@ -3,8 +3,8 @@
 Fails (exit 1) if the app's current OpenAPI schema breaks the committed
 baseline (openapi-baseline.json) — an endpoint or a response/request field
 removed, or a field newly required. A PR that intentionally changes the
-contract updates the baseline as part of that same PR, via
-update_openapi_baseline.py; a baseline that moves without anyone having
+contract updates the baseline as part of that same PR (steps in CLAUDE.md,
+"Schema and contract"); a baseline that moves without anyone having
 looked at the diff defeats the point of the gate.
 """
 
@@ -43,8 +43,8 @@ def main() -> int:
     if diff.breaking:
         print(
             "\nBreaking API change(s) detected against openapi-baseline.json.\n"
-            "If intentional, regenerate the baseline as part of this PR:\n"
-            "  uv run python scripts/update_openapi_baseline.py"
+            "If intentional, update the baseline as part of this PR, following\n"
+            '"Schema and contract" in CLAUDE.md (export the schema, then copy it).'
         )
         return 1
 

@@ -16,14 +16,37 @@ app_dir: /opt/studio
 image_registry: ghcr.io/your-org
 image_tag: latest
 
-# Non-secret env baked into the host .env; secrets injected out-of-band.
+# Becomes the host's .env, which every API container receives, so any STUDIO_
+# setting in apps/api settings.py can go here. The file is rewritten on each
+# run: secrets must be listed here too (from Ansible Vault), not edited on the
+# host. Values must not contain a single quote.
 studio_env:
-  STUDIO_ENV: prod
-  STUDIO_DEBUG: "false"
   STUDIO_CORS_ORIGINS: '["https://app.example.com"]'
+  STUDIO_WEB_BASE_URL: https://app.example.com
+  STUDIO_API_BASE_URL: https://app.example.com
+  STUDIO_S3_PUBLIC_ENDPOINT: https://storage.example.com
+  # Required secrets. The database password goes into a URL: URL-safe only.
+  POSTGRES_PASSWORD: "{{ vault_postgres_password }}"
+  STUDIO_S3_SECRET_KEY: "{{ vault_s3_secret_key }}"
+  STUDIO_JWT_SECRET: "{{ vault_jwt_secret }}" # python -c "import secrets; print(secrets.token_urlsafe(48))"
+  # Optional. Each feature stays off while unset.
+  # STUDIO_ANTHROPIC_API_KEY: "{{ vault_anthropic_api_key }}"
+  # STUDIO_SMTP_HOST: smtp.example.com
+  # STUDIO_SMTP_PORT: "587"
+  # STUDIO_SMTP_USER: studio
+  # STUDIO_SMTP_PASSWORD: "{{ vault_smtp_password }}"
+  # STUDIO_SMTP_FROM: noreply@example.com
+  # STUDIO_GITHUB_CLIENT_ID: ""
+  # STUDIO_GITHUB_CLIENT_SECRET: "{{ vault_github_client_secret }}"
+  # STUDIO_SENTRY_DSN: "{{ vault_sentry_dsn }}"
+  # STUDIO_OTEL_EXPORTER_ENDPOINT: http://collector.internal:4318/v1/traces
 
-# nginx edge (app hosts). Cert paths must exist — run certbot first.
+# nginx edge. Cert paths must exist — run certbot first.
 nginx_server_name: app.example.com
 nginx_cert: /etc/letsencrypt/live/app.example.com/fullchain.pem
 nginx_cert_key: /etc/letsencrypt/live/app.example.com/privkey.pem
 nginx_max_body: 25m
+# Public object storage: the host of STUDIO_S3_PUBLIC_ENDPOINT.
+nginx_storage_server_name: storage.example.com
+nginx_storage_cert: /etc/letsencrypt/live/storage.example.com/fullchain.pem
+nginx_storage_cert_key: /etc/letsencrypt/live/storage.example.com/privkey.pem

@@ -58,9 +58,8 @@ class Conversation(TimestampMixin, Base):
     # deleted (FR-2.1 still lists every message) — only what's actually SENT
     # to the model on the next turn is folded: everything up to and
     # including compacted_through_id collapses into this one summary. No FK:
-    # messages are never deleted, and uuid7 ids are monotonic, so this is
-    # just an opaque, always-valid cutoff marker for the id ordering
-    # `_build_request_messages` already queries by.
+    # messages are never deleted. "Up to" is by (created_at, id) of that
+    # message, not by id: a uuid7 goes backwards when the clock does.
     compacted_summary: Mapped[str | None] = mapped_column(Text)
     compacted_through_id: Mapped[uuid.UUID | None] = mapped_column()
 

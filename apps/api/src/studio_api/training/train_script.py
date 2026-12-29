@@ -21,7 +21,8 @@ PENDING = []  # this epoch's metric rows, held until its checkpoint is on disk
 
 
 def emit(step, split, name, value):
-    PENDING.append({"step": step, "split": split, "name": name, "value": float(value)})
+    if math.isfinite(float(value)):  # NaN is not JSON
+        PENDING.append({"step": step, "split": split, "name": name, "value": float(value)})
 
 
 def flush_metrics():
@@ -338,6 +339,12 @@ def main():
                 if task == "classification":
                     correct += int((out.argmax(dim=1) == yb).sum())
         val_loss = vtotal / max(vcount, 1)
+        if not math.isfinite(val_loss):
+            flush_metrics()
+            raise SystemExit(
+                f"training diverged: validation loss is nan/inf at epoch {epoch} "
+                "(look for missing or infinite values in the validation rows)"
+            )
         emit(epoch, "val", "loss", val_loss)
         headline = ("accuracy", correct / max(vcount, 1)) if task == "classification" \
             else ("mse", val_loss)
@@ -634,6 +641,12 @@ def main():
                 vcount += len(xb)
                 correct += int((out.argmax(dim=1) == yb).sum())
         val_loss = vtotal / max(vcount, 1)
+        if not math.isfinite(val_loss):
+            flush_metrics()
+            raise SystemExit(
+                f"training diverged: validation loss is nan/inf at epoch {epoch} "
+                "(look for missing or infinite values in the validation rows)"
+            )
         emit(epoch, "val", "loss", val_loss)
         val_accuracy = correct / max(vcount, 1)
         emit(epoch, "val", "accuracy", val_accuracy)
@@ -946,6 +959,12 @@ def main():
                 vcount += len(xb)
                 correct += int((out.argmax(dim=1) == yb).sum())
         val_loss = vtotal / max(vcount, 1)
+        if not math.isfinite(val_loss):
+            flush_metrics()
+            raise SystemExit(
+                f"training diverged: validation loss is nan/inf at epoch {epoch} "
+                "(look for missing or infinite values in the validation rows)"
+            )
         emit(epoch, "val", "loss", val_loss)
         val_accuracy = correct / max(vcount, 1)
         emit(epoch, "val", "accuracy", val_accuracy)

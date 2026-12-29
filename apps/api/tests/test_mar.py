@@ -29,6 +29,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from studio_api.deploy.bundle import (
     ARCHIVER_VERSION_VERIFIED_AGAINST,
     HANDLER_PY,
@@ -107,7 +109,7 @@ class TestHandlerSource:
         assert 'if "float32" == "long"' in handler
 
     def test_is_valid_python(self) -> None:
-        compile(HANDLER_PY.format(dtype="float32"), "handler.py", "exec")
+        compile(HANDLER_PY.format(dtype="float32", input_shape=None), "handler.py", "exec")
 
 
 def _load_handler(tmp_path: Path, model: Any, dtype: str = "float32") -> Any:
@@ -117,7 +119,7 @@ def _load_handler(tmp_path: Path, model: Any, dtype: str = "float32") -> Any:
 
     scripted = torch.jit.script(model)
     scripted.save(str(tmp_path / "model.ts"))
-    source = HANDLER_PY.format(dtype=dtype)
+    source = HANDLER_PY.format(dtype=dtype, input_shape=None)
     (tmp_path / "generated_handler.py").write_text(source, encoding="utf-8")
     namespace: dict[str, Any] = {"__name__": "generated_handler"}
     exec(compile(source, "generated_handler.py", "exec"), namespace)  # noqa: S102
@@ -238,3 +240,18 @@ class TestHandlerBehavior:
         with torch.no_grad():
             expected = model(torch.tensor([[1, 2, 3]], dtype=torch.long))
         assert results[0]["output"] == expected.tolist()
+
+
+@pytest.mark.parametrize("empty", [[], [[]]])
+def test_an_empty_input_fails_only_its_own_request(tmp_path: Path, empty: Any) -> None:
+    import torch
+
+    # Accepts any size, so an empty input reaches argmax with nothing in it.
+    namespace = _load_handler(tmp_path, torch.nn.ReLU())
+    statuses: dict[int, int] = {}
+    context = _FakeContext(tmp_path)
+    context.set_response_status = lambda code, phrase, idx: statuses.update({idx: code})  # type: ignore[attr-defined]
+    bad, good = namespace["handle"]([{"body": empty}, {"body": [1.0, 2.0]}], context)
+    assert bad["error"]["code"] == "validation.failed"
+    assert good["output"] == [[1.0, 2.0]]
+    assert statuses == {0: 422}

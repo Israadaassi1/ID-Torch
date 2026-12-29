@@ -67,6 +67,21 @@ export default function ProjectPage() {
     const unsubscribe = studioSocket.subscribe(`project:${projectId}`, (envelope) => {
       setLive(true);
       void queryClient.invalidateQueries({ queryKey: ["activity", projectId] });
+      // The summary cards: what background jobs change.
+      const { event } = envelope;
+      const changed =
+        event === "run.status" || event === "run.created"
+          ? "runs"
+          : event.startsWith("dataset.")
+            ? "datasets"
+            : event.startsWith("model.")
+              ? "models"
+              : event.startsWith("registry.")
+                ? "registry"
+                : event.startsWith("deployment.")
+                  ? "deployments"
+                  : null;
+      if (changed) void queryClient.invalidateQueries({ queryKey: [changed, projectId] });
       if (envelope.event.startsWith("member.")) {
         void queryClient.invalidateQueries({ queryKey: ["members", projectId] });
       }

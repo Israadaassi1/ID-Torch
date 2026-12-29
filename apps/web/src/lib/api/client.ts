@@ -3,6 +3,7 @@
 import createClient from "openapi-fetch";
 
 import { API_URL, useAuth } from "@/lib/auth-store";
+import { UNREACHABLE, UnavailableError, useConnection } from "@/lib/connection";
 import type { paths } from "./schema";
 
 /**
@@ -17,6 +18,16 @@ api.use({
     const token = await useAuth.getState().ensureFreshToken();
     if (token) request.headers.set("authorization", `Bearer ${token}`);
     return request;
+  },
+  // fetch itself failed. Say so in words the pages can show.
+  onError({ error }) {
+    if ((error as Error | undefined)?.name === "AbortError") return;
+    // Raised once per outage: replacing it on every failed request would keep
+    // restarting the banner's retry timer.
+    if (!useConnection.getState().down) {
+      useConnection.setState({ down: { reason: UNREACHABLE, retryAt: Date.now() + 2_000 } });
+    }
+    return new UnavailableError();
   },
 });
 
