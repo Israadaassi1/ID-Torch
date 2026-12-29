@@ -8,7 +8,7 @@
 
 ## 2026-12-28
 
-Changes since commit `ed9a647`, including work not yet committed.
+Changes since commit `3c095a1`, including work not yet committed.
 
 ### Read before upgrading
 

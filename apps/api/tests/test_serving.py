@@ -601,10 +601,11 @@ async def test_the_deadline_covers_the_wait_and_leaves_the_process_alone(
         *(predict(build_id, [2.0]) for _ in range(3)), return_exceptions=True
     )
     assert time.monotonic() - started < 5
-    # The first is answered, the second is cut off mid-pass, the third never sent.
-    assert results[0] == GOOD_RESULT
-    assert [getattr(r, "code", r) for r in results[1:]] == [
-        "sandbox.timeout", "sandbox.unavailable",
+    # One is answered, one is cut off mid-pass, one is never sent. Which is which
+    # varies: inputs are checked in threads before the requests queue.
+    assert GOOD_RESULT in results
+    assert sorted(getattr(r, "code", "answered") for r in results) == [
+        "answered", "sandbox.timeout", "sandbox.unavailable",
     ]
     assert await predict(build_id, [0.0]) == GOOD_RESULT
     assert only_server() is server
