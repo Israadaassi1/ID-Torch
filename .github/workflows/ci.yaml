@@ -81,9 +81,13 @@ jobs:
       - name: Dependency vulnerability scan
         # --with, not a project dependency: keeps uv.lock untouched, so
         # `uv sync --frozen` above stays the source of truth for what this
-        # scans. Fails the build on any known vulnerability with a fix
-        # available (pip-audit's default; R1.7).
-        run: uv run --with pip-audit pip-audit
+        # scans. Fails the build on any known vulnerability, with or
+        # without a fix available (R1.7).
+        #
+        # One exception: CVE-2026-137940 in Pillow. As of 2026-12-29 the
+        # newest release (13.0.0) is affected and no fix exists. Remove
+        # the --ignore-vuln flag once a fixed Pillow is released.
+        run: uv run --with pip-audit pip-audit --ignore-vuln CVE-2026-137940
 
   web:
     name: Web — lint, typecheck, test, build

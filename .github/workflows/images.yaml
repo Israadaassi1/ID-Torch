@@ -82,9 +82,11 @@ jobs:
       # this blocking once there's a triage/allowlist process for findings
       # that are genuinely fixable.
       - name: Scan the pushed image for vulnerabilities
-        uses: aquasecurity/trivy-action@0.28.0
+        # Pinned by commit: a tag can be moved or removed, as 0.28.0 was.
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}@${{ steps.build.outputs.digest }}
+          # The metadata step lowercases the owner; an image name must be lowercase.
+          image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}@${{ steps.build.outputs.digest }}
           format: sarif
           output: trivy-results.sarif
           severity: CRITICAL,HIGH

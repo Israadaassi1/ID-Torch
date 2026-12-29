@@ -61,9 +61,11 @@ import httpx  # noqa: E402
 import pytest  # noqa: E402
 from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
+from botocore.exceptions import BotoCoreError  # noqa: E402
 
 from studio_api.db import dispose_engine  # noqa: E402
 from studio_api.main import create_app  # noqa: E402
+from studio_api.storage.service import ensure_buckets  # noqa: E402
 
 API_DIR = Path(__file__).resolve().parent.parent
 
@@ -107,7 +109,8 @@ ALLOW_NO_DB = os.environ.get("STUDIO_TEST_ALLOW_NO_DB", "").lower() in ("1", "tr
 
 @pytest.fixture(scope="session", autouse=True)
 def _database() -> None:
-    """Recreate the test database and apply migrations (validates them too)."""
+    """Recreate the test database, apply migrations (validates them too) and
+    create the storage buckets, which a new MinIO does not have."""
 
     async def recreate() -> None:
         conn = await asyncpg.connect(ADMIN_DSN)
@@ -133,6 +136,16 @@ def _database() -> None:
     cfg.set_main_option("script_location", str(API_DIR / "migrations"))
     cfg.set_main_option("sqlalchemy.url", TEST_DB_URL)
     command.upgrade(cfg, "head")
+
+    try:
+        asyncio.run(ensure_buckets())
+    except BotoCoreError as exc:
+        if not ALLOW_NO_DB:
+            raise
+        warnings.warn(
+            f"Object storage is unreachable ({exc}); tests that store files will fail.",
+            stacklevel=1,
+        )
 
 
 @pytest.fixture(autouse=True)
