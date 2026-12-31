@@ -1,7 +1,7 @@
 """Architecture diagram generation (FR-15.1, R6.5). Pure — no DB, no LLM."""
 
 from studio_api.docs.architecture_diagram import (
-    _label,
+    layer_label,
     render_architecture_markdown,
     render_architecture_mermaid,
 )
@@ -26,28 +26,28 @@ SIMPLE_MLP_IR = {
 class TestLabel:
     def test_linear_shows_in_and_out_features(self) -> None:
         node = {"type": "Linear", "params": {"in_features": 784, "out_features": 128}}
-        assert _label(node) == "Linear(784→128)"
+        assert layer_label(node) == "Linear(784→128)"
 
     def test_conv2d_shows_channels_and_kernel(self) -> None:
         node = {
             "type": "Conv2d",
             "params": {"in_channels": 3, "out_channels": 16, "kernel_size": 3},
         }
-        assert _label(node) == "Conv2d(3→16, k=3)"
+        assert layer_label(node) == "Conv2d(3→16, k=3)"
 
     def test_dropout_shows_p_when_set(self) -> None:
-        assert _label({"type": "Dropout", "params": {"p": 0.5}}) == "Dropout(p=0.5)"
+        assert layer_label({"type": "Dropout", "params": {"p": 0.5}}) == "Dropout(p=0.5)"
 
     def test_dropout_without_p_falls_back_to_bare_type(self) -> None:
-        assert _label({"type": "Dropout", "params": {}}) == "Dropout"
+        assert layer_label({"type": "Dropout", "params": {}}) == "Dropout"
 
     def test_unlabeled_layer_types_fall_back_to_the_bare_type_name(self) -> None:
-        assert _label({"type": "ReLU", "params": {}}) == "ReLU"
-        assert _label({"type": "Flatten", "params": {}}) == "Flatten"
+        assert layer_label({"type": "ReLU", "params": {}}) == "ReLU"
+        assert layer_label({"type": "Flatten", "params": {}}) == "Flatten"
 
     def test_a_quote_in_a_label_is_sanitized_for_mermaid_quoting(self) -> None:
         node = {"type": "LayerNorm", "params": {"normalized_shape": '1"2'}}
-        assert '"' not in _label(node)
+        assert '"' not in layer_label(node)
 
 
 class TestRenderArchitectureMermaid:

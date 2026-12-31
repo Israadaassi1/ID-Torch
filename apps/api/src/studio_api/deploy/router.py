@@ -95,7 +95,8 @@ class EndpointKeyResponse(BaseModel):
 
 
 class PredictRequest(BaseModel):
-    inputs: list[list[float]] | list[float]
+    # The third form is deeper nesting, as an image is; inference.py checks it.
+    inputs: list[list[float]] | list[float] | list[list[list[Any]]]
 
 
 class BuildResponse(BaseModel):
@@ -410,7 +411,9 @@ def _storable(value: Any) -> Any:
     Infinity, and a rejected request must still be logged."""
     if isinstance(value, list):
         return [_storable(item) for item in value]
-    return value if math.isfinite(value) else None
+    if isinstance(value, int) and abs(value) < 2**63:
+        return value
+    return value if isinstance(value, float) and math.isfinite(value) else None
 
 
 @serving.post("/endpoints/{slug}/predict")

@@ -46,6 +46,8 @@ class DocumentSummary(BaseModel):
     title: str
     version: int
     created_at: datetime
+    # Filled by the document list only; None means not known.
+    out_of_date: bool | None = None
 
 
 @router.post("/projects/{project_id}/documents/generate", status_code=status.HTTP_201_CREATED)
@@ -59,7 +61,11 @@ async def generate_document(body: GenerateDocRequest, ctx: ProjectEditor) -> Doc
 @router.get("/projects/{project_id}/documents")
 async def list_documents(ctx: ProjectViewer) -> list[DocumentSummary]:
     docs = await service.latest_documents(ctx.session, ctx.project.id)
-    return [DocumentSummary.model_validate(d) for d in docs]
+    stale = await service.out_of_date(ctx.session, ctx.project.id, docs)
+    return [
+        DocumentSummary.model_validate(d).model_copy(update={"out_of_date": stale[d.id]})
+        for d in docs
+    ]
 
 
 @router.get("/projects/{project_id}/documents/{kind}/history")

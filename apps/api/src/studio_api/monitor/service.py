@@ -51,6 +51,8 @@ def _flatten_samples(inputs: Any) -> list[list[float]]:
     batch of them (same shape endpoint_predict itself accepts) — normalize
     to a list of per-sample feature vectors either way."""
     if isinstance(inputs, list) and inputs and isinstance(inputs[0], list):
+        if inputs[0] and isinstance(inputs[0][0], list):
+            return []  # images and the like have no per-feature statistics
         return [[float(v) for v in row] for row in inputs]
     if isinstance(inputs, list):
         return [[float(v) for v in inputs]]

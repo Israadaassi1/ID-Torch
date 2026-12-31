@@ -29,7 +29,7 @@ _LABELERS = {
 }
 
 
-def _label(node: dict[str, Any]) -> str:
+def layer_label(node: dict[str, Any]) -> str:
     """A short, readable node label: the layer type plus its most
     identifying parameter(s) — falls back to the bare type name for layers
     with no parameters worth surfacing (ReLU, Flatten, ...) or one this
@@ -49,7 +49,7 @@ def render_architecture_mermaid(ir: dict[str, Any]) -> str:
     lines = ["```mermaid", "flowchart TD", f'    input(["Input {input_shape}"])']
     for node in nodes:
         node_id = node["id"]
-        label = _label(node)
+        label = layer_label(node)
         shape = f'(["{label}"])' if node_id == output else f'["{label}"]'
         lines.append(f"    {node_id}{shape}")
         sources = node.get("inputs") or []

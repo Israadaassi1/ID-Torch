@@ -16,6 +16,7 @@ corrupt the structured result.
 """
 
 from studio_api.training.audio_features import AUDIO_FEATURES_SOURCE
+from studio_api.training.seq2seq_text import SEQ2SEQ_SOURCE
 
 _PREDICT_BODY = '''
 import base64
@@ -342,6 +343,8 @@ def main():
             )
         elif mode == "text":
             result = predict_text(entrypoint, INPUTS["text"], INPUTS.get("explain_method"))
+        elif mode == "seq2seq":
+            result = predict_seq2seq(entrypoint, INPUTS["text"])
         elif mode == "audio":
             result = predict_audio(entrypoint, INPUTS["audio_base64"], INPUTS["recipe"])
         else:
@@ -406,9 +409,47 @@ def predict_audio(entrypoint, audio_base64, recipe):
     }
 '''
 
+# Text to text: the trainer's own tokens and greedy decoding, as for audio.
+_PREDICT_SEQ2SEQ = r'''
+
+def predict_seq2seq(entrypoint, text):
+    global torch  # greedy_decode reads it as a module name
+    import torch
+
+    state = json.loads((WORKSPACE / "vocab.json").read_text(encoding="utf-8"))
+    src_vocab, tgt_vocab = state["src_vocab"], state["tgt_vocab"]
+    src_len, tgt_len = state["src_len"], state["tgt_len"]
+    source = torch.tensor([pad(encode_ids(tokenize(text), src_vocab), src_len)])
+    model = _load_model(entrypoint)
+    with torch.no_grad():
+        answer = greedy_decode(model, source, tgt_len, len(tgt_vocab))
+        fed = torch.cat([torch.tensor([[BOS]]), answer[:, :-1]], dim=1)
+        scores = model(torch.cat([source, fed], dim=1))[0, :, : len(tgt_vocab)]
+        scores[:, [PAD, UNK, BOS]] = float("-inf")
+        chances = torch.softmax(scores, dim=-1)
+    ids = answer[0].tolist()
+    # The answer's words and the end mark, which was a choice too.
+    chosen = [i for i in ids if i != PAD]
+    confidence = 1.0
+    for step, i in enumerate(chosen):
+        confidence *= float(chances[step, i])
+    words = {i: tok for tok, i in tgt_vocab.items()}
+    tokens = [words[i] for i in until_eos(ids)]
+    output = " ".join(tokens)
+    return {
+        "predicted_class": output,
+        "output_text": output,
+        "confidence": round(confidence, 4),
+        "probabilities": [],
+        "tokens": tokens,
+    }
+'''
+
 _MAIN_ANCHOR = "\n\ndef main():"
 if _PREDICT_BODY.count(_MAIN_ANCHOR) != 1:
     raise RuntimeError("predict_script: expected exactly one main() to insert audio before")
 PREDICT_SCRIPT = _PREDICT_BODY.replace(
-    _MAIN_ANCHOR, AUDIO_FEATURES_SOURCE + _PREDICT_AUDIO + _MAIN_ANCHOR, 1
+    _MAIN_ANCHOR,
+    AUDIO_FEATURES_SOURCE + _PREDICT_AUDIO + SEQ2SEQ_SOURCE + _PREDICT_SEQ2SEQ + _MAIN_ANCHOR,
+    1,
 )
