@@ -60,6 +60,7 @@ import {
   type History,
   type Positions,
 } from "@/lib/ir-graph";
+import { useUnsavedGuard } from "@/lib/unsaved";
 
 /** Parse "3, 32, 32" into an input shape; null when it isn't 1–4 positive ints. */
 function parseShape(text: string): number[] | null {
@@ -378,12 +379,7 @@ export function ModelBuilder({
   });
   useEffect(() => report.current?.(dirty), [dirty]);
   useEffect(() => () => report.current?.(false), []);
-  useEffect(() => {
-    if (!dirty) return;
-    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
+  useUnsavedGuard(dirty);
 
   const shortcut = useRef<(e: KeyboardEvent) => void>(() => {});
   useEffect(() => {

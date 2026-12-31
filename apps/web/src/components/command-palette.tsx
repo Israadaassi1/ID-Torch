@@ -6,6 +6,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { api } from "@/lib/api/client";
 import { PROJECT_SECTIONS, sectionHref } from "@/lib/nav";
+import { mayLeave } from "@/lib/unsaved";
 import { clampIndex, filterItems, moveIndex, type PaletteItem } from "@/lib/palette";
 
 export type PaletteActions = {
@@ -54,7 +55,9 @@ export function CommandPalette({
     return () => opener?.focus?.();
   }, []);
 
-  const go = (href: string) => () => router.push(href);
+  const go = (href: string) => () => {
+    if (mayLeave()) router.push(href);
+  };
 
   const items = useMemo<PaletteItem[]>(() => {
     const projectItems: PaletteItem[] = (projects.data ?? []).map((p) => ({
