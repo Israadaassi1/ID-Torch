@@ -3,7 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { RunProgressCard } from "@/components/run-progress";
-import type { BestEpoch, RunProgress, SysGauges } from "@/lib/training-progress";
+import type { BestEpoch, LiveProgress, RunProgress, SysGauges } from "@/lib/training-progress";
 
 afterEach(cleanup);
 
@@ -75,6 +75,44 @@ describe("RunProgressCard", () => {
     render(<RunProgressCard status="running" progress={running} best={null} sys={sys} />);
     expect(screen.getByText("GPU mem")).toBeTruthy();
     expect(screen.getByText("512 MB")).toBeTruthy();
+  });
+
+  const live: LiveProgress = {
+    epoch: 4,
+    step: 12,
+    steps: 100,
+    loss: 0.5,
+    samples_per_second: 340,
+    eta_seconds: 8,
+  };
+
+  it("shows where the trainer is inside the epoch", () => {
+    render(<RunProgressCard status="running" progress={running} best={null} live={live} />);
+    expect(screen.getByText("epoch 4: step 12 / 100")).toBeTruthy();
+    expect(screen.getByText("loss 0.5000")).toBeTruthy();
+    expect(screen.getByText("340.0 samples/s")).toBeTruthy();
+    expect(screen.getByText("~8s left in epoch")).toBeTruthy();
+    expect(screen.queryByText(/GPU/)).toBeNull();
+  });
+
+  it("drops a step reading that the run has moved past", () => {
+    const { rerender } = render(
+      <RunProgressCard status="paused" progress={running} best={null} live={live} />,
+    );
+    expect(screen.queryByText(/step 12/)).toBeNull();
+    rerender(
+      <RunProgressCard status="running" progress={running} best={null} live={{ ...live, epoch: 3 }} />,
+    );
+    expect(screen.queryByText(/step 12/)).toBeNull();
+  });
+
+  it("shows the first epoch's steps before any epoch or plan is known", () => {
+    const empty: RunProgress = { done: 0, total: null, fraction: null, elapsedSeconds: null, etaSeconds: null };
+    render(
+      <RunProgressCard status="running" progress={empty} best={null} live={{ ...live, epoch: 1, loss: null }} />,
+    );
+    expect(screen.getByText("epoch 1: step 12 / 100")).toBeTruthy();
+    expect(screen.queryByText(/loss/)).toBeNull();
   });
 
   it("renders no gauge row when no system telemetry has arrived yet", () => {

@@ -9,6 +9,7 @@ const db = vi.hoisted(() => ({
   builds: [] as object[],
   deployment: {} as Record<string, unknown>,
   redeployed: "",
+  driftFetches: 0,
 }));
 
 vi.mock("next/navigation", () => ({ useParams: () => ({ projectId: "p1" }) }));
@@ -26,6 +27,7 @@ vi.mock("@/lib/api/client", () => ({
       if (path.endsWith("/registry")) return { data: [{ id: "m1", name: "Model" }] };
       if (path.endsWith("/{project_id}/runs")) return { data: db.runs };
       if (path.endsWith("/builds")) return { data: db.builds };
+      if (path.endsWith("/drift-reports")) db.driftFetches += 1;
       if (path.endsWith("/{project_id}/deployments")) {
         return {
           data: [
@@ -149,5 +151,17 @@ describe("a superseded build", () => {
     );
     expect(note.className).toContain("text-danger");
     expect(screen.queryByText(/was replaced/)).toBeNull();
+  });
+});
+
+describe("DeployPage drift reports", () => {
+  it("reloads them when the server says one changed", async () => {
+    db.deployment = { status: "healthy", active_build_id: "b1" };
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Drift" }));
+    await waitFor(() => expect(db.driftFetches).toBeGreaterThan(0));
+    const before = db.driftFetches;
+    act(() => handlers.at(-1)!({ event: "deployment.drift", data: {} }));
+    await waitFor(() => expect(db.driftFetches).toBeGreaterThan(before));
   });
 });

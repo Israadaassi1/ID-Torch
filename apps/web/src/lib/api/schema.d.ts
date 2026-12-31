@@ -1783,6 +1783,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/hpo-studies/{study_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retry Study
+         * @description Runs what a failed sweep is still missing. Completed and pruned trials
+         *     are kept and count; failed ones stay as history and are made up.
+         */
+        post: operations["retry_study_api_v1_hpo_studies__study_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/hpo-studies/{study_id}/promote": {
         parameters: {
             query?: never;
@@ -2585,6 +2606,10 @@ export interface components {
             } | null;
             /** Model Version Id */
             model_version_id?: string | null;
+            /** Max Trial Seconds */
+            max_trial_seconds?: number | null;
+            /** Max Trial Memory Mb */
+            max_trial_memory_mb?: number | null;
         };
         /** DatasetResponse */
         DatasetResponse: {
@@ -2727,6 +2752,8 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Out Of Date */
+            out_of_date?: boolean | null;
         };
         /** DriftReportResponse */
         DriftReportResponse: {
@@ -3141,7 +3168,7 @@ export interface components {
         /** PredictRequest */
         PredictRequest: {
             /** Inputs */
-            inputs: number[][] | number[];
+            inputs: number[][] | number[] | unknown[][][];
         };
         /** PredictSampleRequest */
         PredictSampleRequest: {
@@ -3170,6 +3197,8 @@ export interface components {
             original_png?: string | null;
             /** Heatmap Png */
             heatmap_png?: string | null;
+            /** Output Text */
+            output_text?: string | null;
             /** Tokens */
             tokens?: string[] | null;
             /** Attention */
@@ -7443,6 +7472,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TrialResponse"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_study_api_v1_hpo_studies__study_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                study_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudyResponse"];
                 };
             };
             /** @description Validation Error */

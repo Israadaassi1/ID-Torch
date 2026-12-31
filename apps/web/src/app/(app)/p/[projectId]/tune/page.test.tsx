@@ -410,3 +410,81 @@ describe("promoting a built-in network sweep", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("tuned a classifier");
   });
 });
+
+describe("trial budgets", () => {
+  it("sends the limits that were typed, and null otherwise", async () => {
+    await openForm();
+    fireEvent.change(screen.getByLabelText("Time limit per trial (seconds)"), {
+      target: { value: "90" },
+    });
+    await launch();
+    expect(sentBody().max_trial_seconds).toBe(90);
+    expect(sentBody().max_trial_memory_mb).toBeNull();
+  });
+
+  it("offers a memory limit for a model of yours only", async () => {
+    await openForm();
+    fireEvent.change(screen.getByLabelText("Memory limit per trial (MB of RAM)"), {
+      target: { value: "900" },
+    });
+    await launch();
+    expect(sentBody().max_trial_memory_mb).toBe(900);
+    cleanup();
+    post.mockClear();
+    await openForm();
+    fireEvent.change(select("Model"), { target: { value: "" } });
+    expect(screen.queryByLabelText("Memory limit per trial (MB of RAM)")).toBeNull();
+  });
+
+  it("shows the limits and why a trial was pruned", async () => {
+    db.studies = [
+      study({
+        status: "running",
+        objective: { direction: "maximize", max_trial_seconds: 90, max_trial_memory_mb: 900 },
+      }),
+    ];
+    db.trials = [
+      { number: 0, params: {}, value: null, state: "pruned", reason: "over the time budget" },
+    ];
+    renderPage();
+    expect(await screen.findByText(/up to 90 s per trial · up to 900 MB per trial/)).toBeTruthy();
+    expect(await screen.findByText("over the time budget")).toBeTruthy();
+  });
+});
+
+describe("retrying a sweep", () => {
+  const retryButton = () =>
+    screen.findByRole("button", { name: "Retry sweep sweep" }) as Promise<HTMLButtonElement>;
+
+  it("asks once", async () => {
+    let answer: (value: object) => void = () => {};
+    post.mockImplementation(() => new Promise((resolve) => (answer = resolve)));
+    db.studies = [study({ status: "failed", best_params: null })];
+    renderPage();
+    const button = await retryButton();
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(post).toHaveBeenCalled());
+    expect(button.disabled).toBe(true);
+    expect(post.mock.calls).toEqual([
+      ["/api/v1/hpo-studies/{study_id}/retry", { params: { path: { study_id: "s1" } } }],
+    ]);
+    await act(async () => answer({ data: {} }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Retrying sweep."));
+  });
+
+  it("shows the refusal and is offered for failed sweeps only", async () => {
+    post.mockResolvedValue({ error: { error: { message: "Every requested trial already ran." } } });
+    db.studies = [
+      study({ status: "failed", best_params: null }),
+      study({ id: "s2", name: "done" }),
+      study({ id: "s3", name: "going", status: "running" }),
+    ];
+    renderPage();
+    fireEvent.click(await retryButton());
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Every requested trial already ran.",
+    );
+    expect(screen.getAllByRole("button", { name: /^Retry sweep/ })).toHaveLength(1);
+  });
+});

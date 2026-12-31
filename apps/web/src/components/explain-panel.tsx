@@ -32,8 +32,9 @@ type Explanation = {
   result: ExplanationResult | null;
 };
 
-/** Dataset modality of a registry version: run → dataset version → dataset. */
-function useModality(runId: string | null): Modality | "unsupported" | null {
+/** Dataset modality of a registry version: run → dataset version → dataset.
+ * A seq2seq model's data is a table, so its task decides instead. */
+function useModality(runId: string | null): Modality | "seq2seq" | "unsupported" | null {
   const run = useQuery({
     queryKey: ["run", runId],
     enabled: !!runId,
@@ -69,7 +70,22 @@ function useModality(runId: string | null): Modality | "unsupported" | null {
       return data;
     },
   });
-  if (!runId || !datasetVersionId) return "tabular";
+  const modelId = run.data?.ml_model_id ?? null;
+  const model = useQuery({
+    queryKey: ["model", modelId],
+    enabled: !!modelId,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/models/{model_id}", {
+        params: { path: { model_id: modelId! } },
+      });
+      if (error) throw error;
+      return data;
+    },
+  });
+  if (!runId) return "tabular";
+  if (model.data?.task === "seq2seq") return "seq2seq";
+  if (model.isLoading) return null;
+  if (!datasetVersionId) return "tabular";
   if (!dataset.data) return null;
   return toModality(dataset.data.modality);
 }
@@ -121,6 +137,18 @@ export function ExplainPanel({
       <p className="mt-2 text-xs text-fg-muted">
         Explanations and the prediction inspector aren&apos;t available for video models yet.
       </p>
+    );
+  }
+
+  if (modality === "seq2seq") {
+    return (
+      <div className="mt-2 flex flex-col gap-3 border-t border-white/8 pt-2">
+        <p className="text-xs text-fg-muted">
+          No explanation methods for text-to-text models yet. The inspector below answers a
+          text of your own.
+        </p>
+        <PredictionInspector versionId={versionId} modality={modality} />
+      </div>
     );
   }
 
@@ -517,7 +545,7 @@ function PredictionInspector({
   modality,
 }: {
   versionId: string;
-  modality: Modality;
+  modality: Modality | "seq2seq";
 }) {
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -557,6 +585,9 @@ function PredictionInspector({
       const inputs = parseNumberList(text);
       if (!inputs) return setError("Enter numbers separated by commas, e.g. 0.2, 1.5, -3.");
       predict.mutate({ inputs });
+    } else if (modality === "seq2seq") {
+      if (!text.trim()) return setError("Enter some text.");
+      predict.mutate({ text });
     } else if (modality === "text") {
       if (!text.trim()) return setError("Enter some text.");
       predict.mutate({ text, ...(explainMethod ? { explain_method: explainMethod } : {}) });
@@ -644,7 +675,9 @@ function PredictionInspector({
             <Input
               value={text}
               onChange={(e) => setText(e.target.value)}
-              placeholder={modality === "text" ? "Type a sentence" : "0.2, 1.5, -3"}
+              placeholder={
+                modality === "text" || modality === "seq2seq" ? "Type a sentence" : "0.2, 1.5, -3"
+              }
               onKeyDown={(e) => e.key === "Enter" && submit()}
             />
             {modality === "text" && (
@@ -668,7 +701,7 @@ function PredictionInspector({
       {result && (
         <div className="flex flex-col gap-1">
           <span className="text-xs text-fg-secondary">
-            Predicted{" "}
+            {result.output_text != null ? "Answer" : "Predicted"}{" "}
             <strong className="text-fg">{String(result.predicted_class)}</strong> ·{" "}
             {(result.confidence * 100).toFixed(1)}% confident
           </span>

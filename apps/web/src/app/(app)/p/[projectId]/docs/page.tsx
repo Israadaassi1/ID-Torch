@@ -50,10 +50,11 @@ export default function DocsPage() {
   });
 
   const generate = useMutation({
-    mutationFn: async (kind: (typeof KINDS)[number]["kind"]) => {
+    // `target_id` keeps a regeneration on the same document, not a new one.
+    mutationFn: async (body: { kind: (typeof KINDS)[number]["kind"]; target_id?: string | null }) => {
       const { data, error } = await api.POST(
         "/api/v1/projects/{project_id}/documents/generate",
-        { params: { path: { project_id: projectId } }, body: { kind } },
+        { params: { path: { project_id: projectId } }, body },
       );
       if (error) throw error;
       return data;
@@ -110,6 +111,10 @@ export default function DocsPage() {
     return index === -1 ? null : (versions[index + 1]?.id ?? null);
   })();
 
+  // Only the latest version of a document is listed, so only it can be flagged.
+  const freshness = documents.data?.find((d) => d.id === selected)?.out_of_date;
+  const stale = freshness === true;
+
   const previousDoc = useQuery({
     queryKey: ["document", olderVersionId],
     enabled: !!olderVersionId,
@@ -128,7 +133,7 @@ export default function DocsPage() {
                 key={k.kind}
                 variant="ghost"
                 className="justify-start"
-                onClick={() => generate.mutate(k.kind)}
+                onClick={() => generate.mutate({ kind: k.kind })}
                 disabled={generate.isPending}
               >
                 ✦ {k.label}
@@ -148,7 +153,11 @@ export default function DocsPage() {
                   }`}
                 >
                   <span className="truncate">{d.title}</span>
-                  <Badge>v{d.version}</Badge>
+                  <span className="flex shrink-0 items-center gap-1">
+                    {d.out_of_date && <Badge tone="warning">Out of date</Badge>}
+                    {d.out_of_date === null && <Badge>Not tracked</Badge>}
+                    <Badge>v{d.version}</Badge>
+                  </span>
                 </button>
               </li>
             ))}
@@ -176,6 +185,33 @@ export default function DocsPage() {
                     </button>
                   ))}
                 </div>
+              )}
+              {stale && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/30 p-3 text-xs text-warning">
+                  <span className="mr-auto">
+                    What this document describes has changed since it was generated. Pinned
+                    sections are kept.
+                  </span>
+                  <Button
+                    variant="ghost"
+                    className="px-3 py-1 text-xs"
+                    disabled={generate.isPending}
+                    onClick={() =>
+                      generate.mutate({
+                        kind: selectedDoc.data.kind,
+                        target_id: selectedDoc.data.target_id,
+                      })
+                    }
+                  >
+                    Regenerate
+                  </Button>
+                </div>
+              )}
+              {freshness === null && (
+                <p className="text-xs text-fg-muted">
+                  Whether this is still current is not tracked for this version. Regenerate it to
+                  start tracking.
+                </p>
               )}
               <DocViewer
                 key={selectedDoc.data.id}

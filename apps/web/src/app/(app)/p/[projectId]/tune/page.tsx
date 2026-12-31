@@ -189,7 +189,8 @@ function NewStudy({
   // Newest first, so the default is the newest model that fits.
   const modelId = modelChoice !== null && chosenByUser ? modelChoice : (compatible[0]?.id ?? "");
   const ownModel = modelId !== "";
-  const regression = compatible.find((m) => m.id === modelId)?.task === "tabular_regression";
+  const task = compatible.find((m) => m.id === modelId)?.task;
+  const regression = task === "tabular_regression";
   const objective = regression ? "minimize" : direction;
 
   const modelVersions = useQuery({
@@ -221,6 +222,9 @@ function NewStudy({
           algorithm: String(form.get("algorithm")) as "tpe" | "random" | "grid",
           pruner: String(form.get("pruner")) as "none" | "median" | "asha",
           max_trials: Number(form.get("max_trials")),
+          max_trial_seconds: Number(form.get("max_trial_seconds")) || null,
+          // Absent for the built-in network, whose field is not shown.
+          max_trial_memory_mb: Number(form.get("max_trial_memory_mb")) || null,
           label_column: String(form.get("label_column")) || "label",
         },
       });
@@ -363,7 +367,11 @@ function NewStudy({
               value={objective}
               onChange={(e) => setDirection(e.target.value as "maximize" | "minimize")}
             >
-              {!regression && <option value="maximize">Highest validation accuracy</option>}
+              {!regression && (
+                <option value="maximize">
+                  Highest validation {task === "seq2seq" ? "token accuracy" : "accuracy"}
+                </option>
+              )}
               <option value="minimize">Lowest validation loss</option>
             </select>
           </label>
@@ -396,7 +404,22 @@ function NewStudy({
             Label column
             <Input name="label_column" placeholder="label" defaultValue="label" />
           </label>
+          <label className={FIELD}>
+            Time limit per trial (seconds)
+            <Input name="max_trial_seconds" type="number" min={1} max={604800} placeholder="none" />
+          </label>
+          {ownModel && (
+            <label className={FIELD}>
+              Memory limit per trial (MB of RAM)
+              <Input name="max_trial_memory_mb" type="number" min={16} placeholder="none" />
+            </label>
+          )}
         </div>
+        <p className="text-xs text-fg-muted">
+          A trial over a limit is stopped and cannot be the best.
+          {ownModel &&
+            " Memory is main memory, not GPU memory, and includes Python and PyTorch (a few hundred MB)."}
+        </p>
         <SearchSpaceFields space={space} ownModel={ownModel} onChange={setSpace} />
         <div className="flex gap-2">
           <Button
@@ -553,6 +576,14 @@ const isCancelled = (study: Study) =>
   (study.status === "completed" || study.status === "failed") &&
   !!study.summary_md?.startsWith("Sweep cancelled");
 
+const METRIC_LABELS: Record<string, string> = {
+  val_loss: "validation loss",
+  val_accuracy: "validation accuracy",
+  val_miou: "validation mIoU",
+  val_map50: "validation mAP@0.5",
+  val_token_accuracy: "validation token accuracy",
+};
+
 function StudyCard({
   study,
   projectId,
@@ -569,11 +600,10 @@ function StudyCard({
   const direction = String(study.objective.direction ?? "maximize");
   const pruner = String(study.objective.pruner ?? "none");
   // Older "minimize" sweeps really did minimize accuracy, and say so in `metric`.
-  const metric =
-    (study.objective.metric ?? (direction === "minimize" ? "val_loss" : "val_accuracy")) ===
-    "val_loss"
-      ? "validation loss"
-      : "validation accuracy";
+  const stored = String(
+    study.objective.metric ?? (direction === "minimize" ? "val_loss" : "val_accuracy"),
+  );
+  const metric = METRIC_LABELS[stored] ?? "validation accuracy";
   const cancelled = isCancelled(study);
   const failed = study.status === "failed" && !cancelled;
 
@@ -594,6 +624,10 @@ function StudyCard({
               {study.algorithm} · {study.max_trials} trials ·{" "}
               {direction === "minimize" ? "lowest" : "highest"} {metric}
               {pruner !== "none" && ` · ${pruner} pruning`}
+              {!!study.objective.max_trial_seconds &&
+                ` · up to ${String(study.objective.max_trial_seconds)} s per trial`}
+              {!!study.objective.max_trial_memory_mb &&
+                ` · up to ${String(study.objective.max_trial_memory_mb)} MB per trial`}
             </span>
           </div>
           {study.best_value != null && (
@@ -621,6 +655,15 @@ function StudyCard({
         {(study.status === "queued" || study.status === "running") && study.job_id && (
           <CancelAction
             jobId={study.job_id}
+            studyName={study.name}
+            projectId={projectId}
+            onAnnounce={onAnnounce}
+          />
+        )}
+
+        {study.status === "failed" && (
+          <RetryAction
+            studyId={study.id}
             studyName={study.name}
             projectId={projectId}
             onAnnounce={onAnnounce}
@@ -743,6 +786,56 @@ function CancelAction({
           {cancel.error instanceof Error ? cancel.error.message : errorMessage(cancel.error)}
         </ErrorText>
       )}
+    </div>
+  );
+}
+
+function RetryAction({
+  studyId,
+  studyName,
+  projectId,
+  onAnnounce,
+}: {
+  studyId: string;
+  studyName: string;
+  projectId: string;
+  onAnnounce: (message: string) => void;
+}) {
+  const queryClient = useQueryClient();
+  // Set on click, not from the mutation, which reports "pending" a tick later.
+  const [asked, setAsked] = useState(false);
+  const retry = useMutation({
+    mutationFn: async () => {
+      const { error } = await api.POST("/api/v1/hpo-studies/{study_id}/retry", {
+        params: { path: { study_id: studyId } },
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      onAnnounce(`Retrying ${studyName}.`);
+      // The card stays mounted: ready for another failure.
+      setAsked(false);
+      void queryClient.invalidateQueries({ queryKey: ["hpo-studies", projectId] });
+      void queryClient.invalidateQueries({ queryKey: ["hpo-trials", studyId] });
+    },
+    onError: () => setAsked(false),
+  });
+
+  return (
+    <div className="mt-2">
+      <Button
+        variant="ghost"
+        aria-label={`Retry sweep ${studyName}`}
+        title="Keeps the finished trials and runs the rest"
+        disabled={asked}
+        onClick={() => {
+          setAsked(true);
+          retry.mutate();
+        }}
+      >
+        {asked ? "Retrying…" : "Retry sweep"}
+      </Button>
+      {retry.error && <ErrorText>{errorMessage(retry.error)}</ErrorText>}
     </div>
   );
 }
@@ -938,9 +1031,14 @@ function TrialsTable({
                 {t.state}
               </td>
             </tr>
-            {t.state === "failed" && t.reason && (
+            {t.reason && (
               <tr>
-                <td colSpan={4} className="pb-1.5 text-danger [overflow-wrap:anywhere]">
+                <td
+                  colSpan={4}
+                  className={`pb-1.5 [overflow-wrap:anywhere] ${
+                    t.state === "failed" ? "text-danger" : "text-fg-muted"
+                  }`}
+                >
                   {t.reason}
                 </td>
               </tr>

@@ -6,7 +6,17 @@ export type MetricSeries = { split: string; name: string; points: [number, numbe
 export type MetricsByRun = Record<string, MetricSeries[]>;
 
 /** Curves worth overlaying, in display order. */
-export const CHART_KEYS = ["train/loss", "val/loss", "val/accuracy", "val/mse"] as const;
+export const CHART_KEYS = [
+  "train/loss",
+  "val/loss",
+  "val/accuracy",
+  "val/mse",
+  "val/miou",
+  "val/pixel_accuracy",
+  "val/map50",
+  "val/token_accuracy",
+  "val/exact_match",
+] as const;
 
 /** The overlay charts that at least one compared run has data for. */
 export function chartKeys(byRun: MetricsByRun): string[] {

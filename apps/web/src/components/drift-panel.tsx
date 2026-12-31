@@ -24,7 +24,13 @@ const CHECK_TIMEOUT_MS = 30_000;
 
 /** Input-drift history for one endpoint (FR-14.3): run a check on demand and
  * read the per-feature PSI plus the AI's plain-language recommendation. */
-export function DriftPanel({ deploymentId }: { deploymentId: string }) {
+export function DriftPanel({
+  deploymentId,
+  samplingRate,
+}: {
+  deploymentId: string;
+  samplingRate: number;
+}) {
   // `baselineId` is the newest report when the check started; the check is
   // done once a different report tops the list. Comparing ids (not clocks)
   // keeps this immune to client/server time skew.
@@ -88,6 +94,12 @@ export function DriftPanel({ deploymentId }: { deploymentId: string }) {
         </Button>
       </div>
       <ErrorText>{error}</ErrorText>
+      {samplingRate <= 0 && (
+        <p className="text-xs text-warning">
+          Sampling is off: successful requests are not logged, so the drift, missing-value and
+          range checks cannot run.
+        </p>
+      )}
       {notice && <p className="text-xs text-fg-muted">{notice}</p>}
       {!latest && !checking && !notice && (
         <p className="text-xs text-fg-muted">

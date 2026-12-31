@@ -94,6 +94,20 @@ export function sysGauges(merged: MergedSeries): SysGauges {
   };
 }
 
+/** The latest `run.progress` event: where the trainer is inside an epoch.
+ * Live only, never stored, so a reloaded page has none until the next one. */
+export type LiveProgress = {
+  epoch: number;
+  step: number;
+  steps: number;
+  loss: number | null;
+  samples_per_second: number;
+  /** Left in this epoch, not in the run. */
+  eta_seconds: number;
+  /** Percent; absent without a GPU or the library that reads it. */
+  gpu_utilization?: number;
+};
+
 export type BestEpoch = { series: string; epoch: number; value: number; latest: number };
 
 /** Lower is better for losses and errors, higher for everything else. */
@@ -106,7 +120,8 @@ export const isLowerBetter = (name: string) => /loss|mse|mae|rmse|error/i.test(n
 export function bestEpoch(merged: MergedSeries, metricName?: string | null): BestEpoch | null {
   const candidates = [
     metricName ?? "",
-    metricName ? `val/${metricName}` : "",
+    // best_metric says "val_miou" where the series is "val/miou".
+    metricName ? `val/${metricName.replace(/^val_/, "")}` : "",
     "val/accuracy",
     "val/mse",
     "val/loss",

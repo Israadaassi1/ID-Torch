@@ -16,6 +16,27 @@ describe("chartKeys", () => {
   it("lists the overlay-worthy series that any run has, in display order", () => {
     expect(chartKeys(byRun)).toEqual(["train/loss", "val/accuracy"]);
   });
+  it("overlays the text-to-text metrics", () => {
+    const run = {
+      a: ["token_accuracy", "exact_match"].map((name) => ({
+        split: "val",
+        name,
+        points: [[1, 0.5]] as [number, number][],
+      })),
+    };
+    expect(chartKeys(run)).toEqual(["val/token_accuracy", "val/exact_match"]);
+  });
+
+  it("overlays the segmentation and detection metrics", () => {
+    const dense = {
+      a: ["miou", "pixel_accuracy", "map50"].map((name) => ({
+        split: "val",
+        name,
+        points: [[1, 0.5] as [number, number]],
+      })),
+    };
+    expect(chartKeys(dense)).toEqual(["val/miou", "val/pixel_accuracy", "val/map50"]);
+  });
   it("ignores empty series and system metrics", () => {
     expect(chartKeys({ a: [{ split: "val", name: "loss", points: [] }] })).toEqual([]);
     expect(chartKeys({ a: [{ split: "sys", name: "epoch_seconds", points: [[1, 1]] }] })).toEqual([]);
