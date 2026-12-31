@@ -382,9 +382,12 @@ def main():
         val_loss = vtotal / max(vcount, 1)
         if not math.isfinite(val_loss):
             flush_metrics()
+            readable = all(bool(torch.isfinite(part.float()).all())
+                           for batch in val_loader for part in batch)
             raise SystemExit(
                 f"training diverged: validation loss is nan/inf at epoch {epoch} "
-                "(look for missing or infinite values in the validation rows)"
+                + ("(the data is finite: the model's outputs overflowed)" if readable else
+                   "(look for missing or infinite values in the validation rows)")
             )
         emit(epoch, "val", "loss", val_loss)
         headline = ("accuracy", correct / max(vcount, 1)) if task == "classification" \
@@ -705,7 +708,7 @@ def main():
             flush_metrics()
             raise SystemExit(
                 f"training diverged: validation loss is nan/inf at epoch {epoch} "
-                "(look for missing or infinite values in the validation rows)"
+                "(the data is finite: the model's outputs overflowed)"
             )
         emit(epoch, "val", "loss", val_loss)
         results = scorer.results()
@@ -1026,7 +1029,7 @@ def main():
             flush_metrics()
             raise SystemExit(
                 f"training diverged: validation loss is nan/inf at epoch {epoch} "
-                "(look for missing or infinite values in the validation rows)"
+                "(the data is finite: the model's outputs overflowed)"
             )
         emit(epoch, "val", "loss", val_loss)
         val_accuracy = correct / max(vcount, 1)
@@ -1404,6 +1407,11 @@ def _vision_trainer(dataset_class: str, parts: str) -> str:
     )
 
 
+# How a grid becomes boxes, for the prediction inspector: the trainer's own code.
+DETECTION_DECODE = _DETECTION_PARTS[
+    _DETECTION_PARTS.index("def _overlap(") : _DETECTION_PARTS.index("class MeanAveragePrecision")
+]
+
 TRAIN_SEGMENTATION = _vision_trainer("SegmentationDataset", _SEGMENTATION_PARTS)
 TRAIN_DETECTION = _vision_trainer("DetectionDataset", _DETECTION_PARTS)
 
@@ -1532,7 +1540,7 @@ _SEQ2SEQ_VALIDATION = r'''        model.eval()
             flush_metrics()
             raise SystemExit(
                 f"training diverged: validation loss is nan/inf at epoch {epoch} "
-                "(look for missing or infinite values in the validation rows)"
+                "(the data is finite: the model's outputs overflowed)"
             )
         emit(epoch, "val", "loss", val_loss)
         # The headline is per word: whole answers stay at zero for many epochs,

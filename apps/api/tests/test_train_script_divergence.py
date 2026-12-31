@@ -485,4 +485,31 @@ def test_a_nan_in_a_validation_row_stops_the_run_with_a_clear_message(
 
     assert result.returncode != 0
     assert "validation loss is nan/inf at epoch 1" in result.stderr
+    assert classify_error([result.stderr], result.returncode).slug == "config_error"
     assert "NaN" not in (tmp_path / "metrics.jsonl").read_text(encoding="utf-8")
+
+
+OVERFLOWS_IN_EVAL_MODEL = """
+import torch.nn as nn
+
+
+class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(4, 2)
+
+    def forward(self, x):
+        out = self.fc(x)
+        return out if self.training else out * float("inf")
+"""
+
+
+def test_a_model_that_overflows_on_clean_validation_rows_is_not_a_data_problem(
+    tmp_path: Path,
+) -> None:
+    _write_workspace(tmp_path, OVERFLOWS_IN_EVAL_MODEL, {**BASE_CONFIG, "epochs": 2, "lr": 0.01})
+    result = _run(tmp_path)
+
+    assert result.returncode != 0
+    assert "validation loss is nan/inf at epoch 1 (the data is finite" in result.stderr
+    assert classify_error([result.stderr], result.returncode).slug == "gradient_explosion"
