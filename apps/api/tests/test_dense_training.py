@@ -435,10 +435,18 @@ async def test_segmentation_trains_deploys_and_is_refused_where_it_must_be(
         job = await client.get(f"/api/v1/jobs/{r.json()['job_id']}", headers=headers)
         assert job.json()["status"] == "succeeded", job.text
 
+        # The inspector shows the mask; explanations stay refused.
         encoded = base64.b64encode(entries["images/00.png"]).decode()
+        inspect = f"/api/v1/registry-versions/{deployment['version_id']}/predict-sample"
+        r = await client.post(inspect, json={"image_base64": encoded}, headers=headers)
+        assert r.status_code == 200, r.text
+        shares = {region["label"]: region["share"] for region in r.json()["regions"]}
+        mask = Image.open(io.BytesIO(entries["masks/00.png"]))
+        assert shares["1"] == pytest.approx(mask.histogram()[1] / SIZE**2, abs=0.05)
+        assert r.json()["overlay_png"].startswith("data:image/png;base64,")
+        assert r.json()["boxes"] is None
         for url, body in (
-            (f"/api/v1/registry-versions/{deployment['version_id']}/predict-sample",
-             {"image_base64": encoded}),
+            (inspect, {"image_base64": encoded, "explain_method": "grad_cam"}),
             (f"/api/v1/registry-versions/{deployment['version_id']}/explain",
              {"method": "grad_cam"}),
         ):
@@ -515,6 +523,20 @@ async def test_detection_trains_resumes_and_deploys(
         assert r.status_code == 200, r.text
         out = r.json()["output"]
         assert (len(out), len(out[0]), len(out[0][0]), len(out[0][0][0])) == (1, 7, 4, 4)
+
+        # The inspector's surest box is the square, by name.
+        encoded = base64.b64encode(entries["images/00.png"]).decode()
+        r = await client.post(
+            f"/api/v1/registry-versions/{deployment['version_id']}/predict-sample",
+            json={"image_base64": encoded}, headers=setup["headers"],
+        )
+        assert r.status_code == 200, r.text
+        best = r.json()["boxes"][0]
+        x, y, w, h = json.loads(entries["annotations.json"])["annotations"][0]["bbox"]
+        assert best["label"] == r.json()["predicted_class"] == "red"
+        assert best["box"] == pytest.approx(
+            [x / SIZE, y / SIZE, (x + w) / SIZE, (y + h) / SIZE], abs=0.12
+        )
 
 
 @pytest.mark.parametrize("kind", ["segmentation", "detection"])

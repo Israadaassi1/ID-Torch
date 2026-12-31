@@ -143,6 +143,21 @@ _RULES: list[tuple[str, ErrorClass]] = [
         ),
     ),
     (
+        # train_script.py's own message when it found the validation data finite:
+        # the learning rate, not the rows.
+        r"validation loss is nan/inf.*outputs overflowed",
+        ErrorClass(
+            "gradient_explosion",
+            "The model diverged: infinite loss on the validation data",
+            [
+                "Lower the learning rate",
+                "Add normalization layers",
+                "Check the model for operations that can overflow, such as exp or a division",
+            ],
+            config_patch_fn=_tenth_lr,
+        ),
+    ),
+    (
         # train_script.py's own message; ahead of the NaN-loss rule, which would
         # offer a lower learning rate for a hole in the data.
         r"validation loss is nan/inf",

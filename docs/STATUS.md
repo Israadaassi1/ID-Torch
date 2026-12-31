@@ -52,7 +52,6 @@ Audio and video note: audio can be ingested and used for training. Video can onl
 |---|---|
 | In `broker` mode (production) a study's memory limit relies on the figure the trainer reports, which hostile model code can understate. The sandbox's own memory limit still applies. In `subprocess` mode memory is sampled twice a second, so a short spike can be missed. | `api/hpo/budget.py`, `api/sandbox_broker.py` |
 | A sweep that uses up the training-minutes quota is not stopped midway, as with runs. | `api/quotas.py` (`check_training_quota`) |
-| The assistant cannot set a study's time and memory limits. | `api/agent/tools.py` (`create_hpo_study_tool`) |
 | Trials run one after another. A trial on your own model starts a new process that imports PyTorch again, which adds seconds to each trial. | `api/hpo/runner.py` (`_optimize`), `api/hpo/model_trial.py` |
 | There is no cancelled status. A cancelled sweep is stored as completed (it has a best trial) or failed, with a summary starting "Sweep cancelled". | `api/hpo/runner.py` (`CANCELLED_PREFIX`) |
 
@@ -62,7 +61,6 @@ Audio and video note: audio can be ingested and used for training. Video can onl
 |---|---|
 | In container mode, stopping a run while log inserts are stuck in the database removes the container only once they finish. | `api/sandbox_runner.py` (`stop`) |
 | While Redis is down, a run that prints heavily slows to roughly 100 log lines per second. No line is lost. | `api/training/executor.py` (`_append_log`) |
-| A learning rate so high that only the validation loss becomes infinite is diagnosed as a data problem. The advice mentions divergence last. | `api/training/debugger.py` |
 | A progress bar that only uses `\r` shows nothing in the live log until a newline or the end of the output. | `api/training/executor.py` (`_log_lines`) |
 | A process that training code leaves behind no longer holds up the run, but in `subprocess` mode nothing kills it. | `api/training/executor.py` (`_run_and_stream`) |
 | Runs paused before the fix may have several `Artifact` rows for one checkpoint. They remain, and each counts towards the storage quota. | `api/training/executor.py` (`_collect_outputs`), `api/quotas.py` |
@@ -96,13 +94,13 @@ Audio and video note: audio can be ingested and used for training. Video can onl
 
 | Gap | Where |
 |---|---|
-| Segmentation and detection train from scratch: no pretrained weights. The detector learns one box per grid cell. Their explanations and the prediction inspector are refused, and the web app does not draw masks or boxes. | `api/training/trainers.py`, `api/mlmodels/templates.py` |
+| Segmentation and detection train from scratch: no pretrained weights. The detector learns one box per grid cell. Explanations are refused. The prediction inspector shows the mask or the boxes on an image resized to the model's input; boxes under 25% confidence are left out. | `api/training/trainers.py`, `api/mlmodels/templates.py` |
 | Text-to-text models use whole words, no subwords, and greedy answers, no beam search. They need a CSV, not JSONL. Explanations and project generation are refused, and deployed endpoints take and return tensors. The template at its default length of 32 reached 86% exact match on a test task with 3 to 12 words; longer texts were not tried. | `api/training/trainers.py`, `api/training/seq2seq_text.py` |
 | Attention layers do not know word order. A hand-built text-to-text model needs a layer that mixes positions on its source side, as the template's `src_pos` does. | `api/mlmodels/templates.py` (`seq2seq_transformer`) |
 | The self-host zip and the TorchServe archive answer 500, not 422, to a token id beyond the smaller of two vocabularies. The template gives both the same size. | `api/deploy/bundle.py` |
 | A model with `Add` or `Concat`, or a branched one with LSTM, GRU or attention, becomes custom code when its code is edited as text: the parser reads only chains, and graphs with a `Slice` or decoder layer. | `packages/ir/src/studio_ir/parse.py` |
 | The builder checks shapes, not data types. Layer positions on the canvas are not saved. | `apps/web/src/lib/ir-graph.ts` |
-| Following a link inside the app, or changing `?model=` in the address, can drop unsaved builder edits without asking. Switching tab, version or model asks first. | `apps/web/src/app/(app)/p/[projectId]/models/page.tsx` |
+| The browser's Back button can drop unsaved model edits without asking. Links, reloads, the command palette and switching tab or model ask first. | `apps/web/src/lib/unsaved.ts` |
 
 ### Not built
 
@@ -135,9 +133,8 @@ The production tier is **single-host only**. The Ansible roles, nginx config and
 
 ### Not verified
 
-- The work of 2026-12-30 has not run in CI. On 2026-12-31 the API tests passed on Linux (Ubuntu under WSL, CPU PyTorch), and training, deployment and explanations ran in real Docker containers, both directly and through the sandbox broker with the settings of `compose.prod.yaml`. The whole `compose.prod.yaml` stack, with freshly built images behind the project's nginx config and a self-signed certificate, took a segmentation and a seq2seq model from upload to prediction in a browser. Not exercised: a real server, a GPU, and the canvas on a real touch device.
+- On 2026-12-31 all of CI passed on GitHub for the first time, on `main` at `839213a`: the API tests, the container sandbox tests, the web job and the browser test. The images were built and published. Before that, the API tests passed on Linux (Ubuntu under WSL, CPU PyTorch), and training, deployment and explanations ran in real Docker containers, both directly and through the sandbox broker with the settings of `compose.prod.yaml`. The whole `compose.prod.yaml` stack, with freshly built images behind the project's nginx config and a self-signed certificate, took a segmentation and a seq2seq model from upload to prediction in a browser. Not exercised: a real server, a GPU, and the canvas on a real touch device.
 - **The AI features have not been run against the real Anthropic API.** The assistant, AI dataset reports, failure diagnosis by the model, code editing and project generation are tested only with stand-in responses; no API key was available. The model ids in `api/agent/llm_client.py` (`DEFAULT_MODEL`, `CHEAP_MODEL`) are on Anthropic's model list as of December 2026, but no request has been sent with them. Verify by setting `STUDIO_ANTHROPIC_API_KEY`, sending the assistant a message that needs a plan, approving it, and requesting a dataset report.
-- CI has not passed on GitHub yet. On 2026-12-29 the main API tests and the web job passed, but the step "Container sandbox tests (real Docker)" failed with 10 passed and 1 failed. `test_a_served_model_cannot_reach_files_outside_its_workspace` needs PyTorch, and the step ran it in `python:3.12-slim`, which does not have it. The failure also skipped the OpenAPI contract check, the dependency scan and the browser test. The step now builds and uses the API's `runtime` image (`.github/workflows/ci.yaml`). All 11 tests pass with that image on a development machine; the changed step has not run on GitHub yet. Verify by pushing and reading the next workflow run.
 - The TorchServe archive has not been run in a real TorchServe. Its handler is tested with a stand-in context (`apps/api/tests/test_mar.py`). Verify by serving a built `.mar` and sending good and bad input.
 - `docker compose -f infra/compose.dev.yaml watch web` has not been checked on Linux. Verify by editing a file under `apps/web/src` while it runs.
 - Performance targets have not been measured. Verify with the k6 scripts in [load/](../load/README.md) against a deployed API.

@@ -106,7 +106,7 @@ def refuse_per_region(schema_info: dict[str, Any] | None, what: str) -> None:
         raise ApiError(
             "validation.failed",
             f"{what} is not available for {trainer.task.value.replace('_', ' ')} models yet. "
-            "Deploy the model to see its output.",
+            "Try it on an image in the prediction inspector.",
             422,
         )
 

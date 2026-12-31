@@ -3205,6 +3205,37 @@ export interface components {
             attention?: number[] | null;
             /** Layers */
             layers?: components["schemas"]["AttentionLayerResult"][] | null;
+            /** Overlay Png */
+            overlay_png?: string | null;
+            /** Regions */
+            regions?: components["schemas"]["PredictedRegion"][] | null;
+            /** Boxes */
+            boxes?: components["schemas"]["PredictedBox"][] | null;
+        };
+        /** PredictedBox */
+        PredictedBox: {
+            /** Label */
+            label: string;
+            /** Color */
+            color: string;
+            /** Confidence */
+            confidence: number;
+            /** Box */
+            box: number[];
+        };
+        /**
+         * PredictedRegion
+         * @description One class of a segmentation mask.
+         */
+        PredictedRegion: {
+            /** Label */
+            label: string;
+            /** Color */
+            color: string | null;
+            /** Share */
+            share: number;
+            /** Confidence */
+            confidence: number;
         };
         /** ProjectResponse */
         ProjectResponse: {

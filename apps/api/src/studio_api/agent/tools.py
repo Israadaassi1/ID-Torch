@@ -1137,6 +1137,15 @@ async def generate_code_tool(
             "direction": {"type": "string", "enum": ["maximize", "minimize"]},
             "algorithm": {"type": "string", "enum": ["tpe", "random", "grid"]},
             "max_trials": {"type": "integer", "minimum": 1, "maximum": 100},
+            "max_trial_seconds": {
+                "type": "integer", "minimum": 1, "maximum": 604800,
+                "description": "Stop a trial that trains longer than this. Omit for no limit.",
+            },
+            "max_trial_memory_mb": {
+                "type": "integer", "minimum": 16, "maximum": 10000000,
+                "description": "Stop a trial that uses more memory, PyTorch included. "
+                "Needs model_version_id. Omit for no limit.",
+            },
             "label_column": {"type": "string"},
             "search_space": {
                 "type": "object",
@@ -1186,6 +1195,18 @@ async def create_hpo_study_tool(
         or not 1 <= max_trials <= 100
     ):
         return {"summary": "invalid direction, algorithm or max_trials", "error": True}
+    budgets = {
+        key: int(args[key])
+        for key in ("max_trial_seconds", "max_trial_memory_mb")
+        if args.get(key) is not None
+    }
+    if (
+        not 1 <= budgets.get("max_trial_seconds", 1) <= 7 * 24 * 3600
+        or not 16 <= budgets.get("max_trial_memory_mb", 16) <= 10_000_000
+    ):
+        return {"summary": "invalid max_trial_seconds or max_trial_memory_mb", "error": True}
+    if "max_trial_memory_mb" in budgets and not on_model:
+        return {"summary": "max_trial_memory_mb needs a model_version_id", "error": True}
     label_column = str(args.get("label_column", "label"))
     if problem := _name_problem(str(args["name"])) or _name_problem(label_column, "label_column"):
         return problem
@@ -1208,6 +1229,7 @@ async def create_hpo_study_tool(
         objective={
             "metric": metric_for(direction, dataset_version.schema_info, task),
             "direction": direction,
+            **budgets,
         },
         search_space=search_space,
         algorithm=algorithm,

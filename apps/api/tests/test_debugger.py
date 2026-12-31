@@ -41,6 +41,17 @@ def test_nan_validation_loss_is_a_data_problem_not_a_learning_rate_one() -> None
     assert result.config_patch_fn is None
 
 
+def test_infinite_validation_loss_on_finite_data_blames_the_learning_rate() -> None:
+    result = classify_error(
+        ["training diverged: validation loss is nan/inf at epoch 1 (the data is finite: the "
+         "model's outputs overflowed)"],
+        exit_code=1,
+    )
+    assert result.slug == "gradient_explosion"
+    assert result.config_patch_fn is not None
+    assert result.config_patch_fn({"lr": 1.0}) == {"lr": 0.1}
+
+
 @pytest.mark.parametrize(
     ("line", "expected"),
     [

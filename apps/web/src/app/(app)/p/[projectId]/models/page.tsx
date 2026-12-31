@@ -20,6 +20,7 @@ import {
 } from "@/lib/code-diagnostics";
 import { irFromJson, type ModelIr } from "@/lib/ir";
 import { resolveSelection, type Pick } from "@/lib/selection";
+import { mayLeave, useUnsavedGuard } from "@/lib/unsaved";
 import { studioSocket } from "@/lib/ws";
 
 type ShapeReport = {
@@ -28,8 +29,6 @@ type ShapeReport = {
   output_shape: number[];
   total_params: number;
 };
-
-const DISCARD = "Discard your unsaved changes to this model?";
 
 export default function ModelsPage() {
   // useSearchParams needs a Suspense boundary or the production build fails.
@@ -70,8 +69,6 @@ function ModelsWorkspace() {
   });
 
   const active = models.data?.find((m) => m.id === selectedModel) ?? models.data?.[0] ?? null;
-  // Unsaved builder edits: ask before leaving them, and stay on their model.
-  const unsaved = useRef(false);
 
   return (
     <div className="@container">
@@ -82,8 +79,7 @@ function ModelsWorkspace() {
             models={models.data ?? []}
             activeId={active?.id ?? null}
             onSelect={(id) => {
-              if (id !== active?.id && unsaved.current && !window.confirm(DISCARD)) return;
-              setSelectedModel(id);
+              if (id === active?.id || mayLeave()) setSelectedModel(id);
             }}
           />
         </aside>
@@ -97,10 +93,8 @@ function ModelsWorkspace() {
               modelId={active.id}
               name={active.name}
               task={active.task}
-              onUnsaved={(dirty) => {
-                unsaved.current = dirty;
-                if (dirty) setSelectedModel(active.id);
-              }}
+              // Unsaved builder edits stay on their model.
+              onUnsaved={(dirty) => dirty && setSelectedModel(active.id)}
             />
           ) : (
             <Card className="p-10 text-center text-sm text-fg-secondary">
@@ -338,7 +332,7 @@ function ModelDetail({
   const latest = versions.data?.[0];
   const newer = editing && latest && latest.id !== editing.newest ? latest : null;
   const leave = () => {
-    if (editing && !window.confirm(DISCARD)) return false;
+    if (!mayLeave()) return false;
     setEditing(null);
     return true;
   };
@@ -360,7 +354,10 @@ function ModelDetail({
           {versions.data?.map((v) => (
             <button
               key={v.id}
-              onClick={() => (v.id === active?.id || leave()) && setSelectedVersion(v.id)}
+              // The code tab keeps its draft when the version changes.
+              onClick={() =>
+                (v.id === active?.id || tab === "code" || leave()) && setSelectedVersion(v.id)
+              }
               className={`rounded-lg border px-3 py-1 text-sm transition-colors ${
                 v.id === active?.id
                   ? "border-primary/50 bg-primary/10 text-fg"
@@ -502,6 +499,7 @@ function CodeTab({
 
   const source = buffer ?? files.data?.["model.py"] ?? "";
   const dirty = buffer !== null && buffer !== files.data?.["model.py"];
+  useUnsavedGuard(dirty);
 
   // Monaco's own handles. Kept in refs because markers are pushed onto the
   // model imperatively; `editorReady` is the state that actually re-runs the
