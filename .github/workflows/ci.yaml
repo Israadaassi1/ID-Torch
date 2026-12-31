@@ -195,7 +195,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm --filter web build
-          nohup pnpm --filter web start -- -p 3000 > web.log 2>&1 &
+          nohup pnpm --filter web start -p 3000 > web.log 2>&1 &
           timeout 60 bash -c 'until curl -sf http://localhost:3000; do sleep 1; done'
       - name: Install Playwright browsers
         run: pnpm --filter web exec playwright install --with-deps chromium
