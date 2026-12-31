@@ -6,6 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WsEnvelope } from "@/lib/ws";
 
 const handlers = vi.hoisted(() => [] as ((envelope: WsEnvelope) => void)[]);
+const run = vi.hoisted(() => ({
+  id: "r1",
+  name: "Run one",
+  status: "running",
+  config: {},
+  failure: null as { exit_code: string | number; tail: string[] } | null,
+}));
 
 vi.mock("next/navigation", () => ({
   useParams: () => ({ projectId: "p1" }),
@@ -19,21 +26,19 @@ vi.mock("@/lib/ws", () => ({
     },
   },
 }));
-vi.mock("@/lib/api/client", () => {
-  const run = { id: "r1", name: "Run one", status: "running", config: {} };
-  return {
-    api: {
-      GET: async (path: string) => {
-        if (path.endsWith("/runs")) return { data: [run] };
-        if (path.endsWith("/{run_id}")) return { data: run };
-        if (path.endsWith("/logs")) return { data: { lines: [{ seq: 1, line: "first line" }], last_seq: 1 } };
-        return { data: [] };
-      },
-      POST: vi.fn(),
+vi.mock("@/lib/api/client", () => ({
+  api: {
+    GET: async (path: string) => {
+      if (path.endsWith("/runs")) return { data: [run] };
+      if (path.endsWith("/{run_id}")) return { data: run };
+      if (path.endsWith("/logs")) return { data: { lines: [{ seq: 1, line: "first line" }], last_seq: 1 } };
+      if (path.endsWith("/diagnosis")) return { response: { status: 404 } };
+      return { data: [] };
     },
-    errorMessage: (e: unknown) => String(e),
-  };
-});
+    POST: vi.fn(),
+  },
+  errorMessage: (e: unknown) => String(e),
+}));
 
 import TrainPage from "./page";
 
@@ -47,6 +52,7 @@ beforeEach(() => {
   vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(200);
 });
 afterEach(() => {
+  Object.assign(run, { status: "running", failure: null });
   cleanup();
   vi.restoreAllMocks();
 });
@@ -58,6 +64,51 @@ function log(seq: number, line: string) {
     }
   });
 }
+
+describe("train page live progress", () => {
+  it("shows a run.progress event of the open run only", async () => {
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <TrainPage />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("first line");
+    const progress = (run_id: string, step: number) =>
+      act(() => {
+        for (const handler of handlers) {
+          handler({
+            event: "run.progress",
+            data: { run_id, epoch: 1, step, steps: 9, loss: 1, samples_per_second: 2, eta_seconds: 3 },
+          } as unknown as WsEnvelope);
+        }
+      });
+
+    progress("r1", 4);
+    progress("other", 7);
+
+    expect(screen.getByText("epoch 1: step 4 / 9")).toBeTruthy();
+    expect(screen.queryByText(/step 7/)).toBeNull();
+  });
+});
+
+describe("train page failed run", () => {
+  it.each([
+    ["time_limit", false],
+    ["sandbox_unavailable", false],
+    [1, true],
+  ])("with exit code %s waits for a diagnosis: %s", async (exit_code, waits) => {
+    Object.assign(run, { status: "failed", failure: { exit_code, tail: ["why it failed"] } });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <TrainPage />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("why it failed");
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
+
+    expect(screen.queryByText(/analysing this failure/) !== null).toBe(waits);
+  });
+});
 
 describe("train page log box", () => {
   it("scrolls only itself, and follows new lines only from its bottom", async () => {

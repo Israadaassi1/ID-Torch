@@ -4,6 +4,7 @@ import { Card } from "@/components/ui";
 import {
   formatDuration,
   type BestEpoch,
+  type LiveProgress,
   type RunProgress,
   type SysGauges,
 } from "@/lib/training-progress";
@@ -23,14 +24,18 @@ export function RunProgressCard({
   best,
   status,
   sys,
+  live,
 }: {
   progress: RunProgress;
   best: BestEpoch | null;
   status: string;
   sys?: SysGauges;
+  live?: LiveProgress | null;
 }) {
+  // A late event for an epoch whose metrics are already in says nothing new.
+  const current = live && status === "running" && live.epoch > progress.done ? live : null;
   // Nothing to show for a run that hasn't produced an epoch and has no plan.
-  if (progress.done === 0 && progress.total === null) return null;
+  if (progress.done === 0 && progress.total === null && !current) return null;
 
   const percent = progress.fraction === null ? null : Math.round(progress.fraction * 100);
   return (
@@ -63,6 +68,18 @@ export function RunProgressCard({
             style={{ width: `${percent}%` }}
           />
         </div>
+      )}
+
+      {current && (
+        <p className="mt-2 flex flex-wrap gap-x-3 font-mono text-xs text-fg-secondary">
+          <span>
+            epoch {current.epoch}: step {current.step} / {current.steps}
+          </span>
+          {current.loss !== null && <span>loss {current.loss.toFixed(4)}</span>}
+          <span>{current.samples_per_second.toFixed(1)} samples/s</span>
+          <span>~{formatDuration(current.eta_seconds)} left in epoch</span>
+          {current.gpu_utilization !== undefined && <span>GPU {current.gpu_utilization}%</span>}
+        </p>
       )}
 
       {best && (

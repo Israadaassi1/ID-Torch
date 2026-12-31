@@ -18,6 +18,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from studio_ir.schema import (
+    INPUT_ROLES,
     MERGE_LAYER_TYPES,
     IrValidationError,
     LayerNode,
@@ -53,7 +54,10 @@ def _single_node_flops(node: LayerNode, in_shape: Shape, out_shape: Shape) -> in
 
     if t == "Linear":
         bias = 0 if p.get("bias") is False else _num(p.get("out_features"), 0)
-        return 2 * _num(p.get("in_features"), 0) * _num(p.get("out_features"), 0) + bias
+        positions = _numel(out_shape[:-1])  # 1 for a flat input
+        return positions * (
+            2 * _num(p.get("in_features"), 0) * _num(p.get("out_features"), 0) + bias
+        )
     if t == "Conv1d":
         kernel = _num(p.get("kernel_size"), 1)
         macs = (
@@ -124,8 +128,8 @@ def _single_node_flops(node: LayerNode, in_shape: Shape, out_shape: Shape) -> in
         d = in_shape[1] if len(in_shape) > 1 else 0
         ff = _num(p.get("dim_feedforward"), 2048)
         return 8 * s * d * d + 4 * s * s * d + 4 * s * d * ff + 4 * s * d
-    # Flatten, Dropout (inference), Embedding (a lookup), and Identity do no
-    # arithmetic.
+    # Flatten, Dropout (inference), Embedding (a lookup), Identity and Slice do
+    # no arithmetic.
     return 0
 
 
@@ -137,6 +141,18 @@ def _merge_node_flops(node: LayerNode, in_shapes: list[Shape], out_shape: Shape)
     if node.type == "Add":
         return max(0, len(in_shapes) - 1) * _numel(out_shape)
     return 0  # Concat
+
+
+def _decoder_flops(node: LayerNode, target: Shape, memory: Shape) -> int:
+    """Masked self-attention and feed-forward on the target as for an encoder
+    layer, plus cross-attention (queries from the target, keys and values from
+    the memory) and a third norm."""
+    t, d = target
+    s = memory[0]
+    ff = _num(node.params.get("dim_feedforward"), 2048)
+    self_attention = 8 * t * d * d + 4 * t * t * d
+    cross_attention = 4 * t * d * d + 4 * s * d * d + 4 * t * s * d
+    return self_attention + cross_attention + 4 * t * d * ff + 6 * t * d
 
 
 class NodeCost(BaseModel):
@@ -199,9 +215,13 @@ def build_cost_report(
     for node, node_report in zip(ir.nodes, report.nodes, strict=True):
         # Non-None for every node: the guard above rejected an incomplete report.
         out_shape: Shape = tuple(node_report.output_shape or ())
-        if node.type in MERGE_LAYER_TYPES:
+        if node.type in MERGE_LAYER_TYPES or node.type in INPUT_ROLES:
             in_shapes = [shapes_by_id[i] for i in node.inputs]
-            flops = _merge_node_flops(node, in_shapes, out_shape)
+            flops = (
+                _decoder_flops(node, *in_shapes)
+                if node.type in INPUT_ROLES
+                else _merge_node_flops(node, in_shapes, out_shape)
+            )
             in_numel = sum(_numel(s) for s in in_shapes)
         else:
             in_shape = model_input if not node.inputs else shapes_by_id[node.inputs[0]]

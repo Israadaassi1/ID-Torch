@@ -669,6 +669,660 @@
     ],
     "total_params": 8
    }
+  },
+  "residual_add": {
+   "ir": {
+    "name": "Residual",
+    "input_shape": [
+     3,
+     8,
+     8
+    ],
+    "nodes": [
+     {
+      "id": "stem",
+      "type": "Conv2d",
+      "params": {
+       "in_channels": 3,
+       "out_channels": 8,
+       "kernel_size": 3,
+       "padding": 1
+      },
+      "inputs": []
+     },
+     {
+      "id": "conv",
+      "type": "Conv2d",
+      "params": {
+       "in_channels": 8,
+       "out_channels": 8,
+       "kernel_size": 3,
+       "padding": 1
+      },
+      "inputs": [
+       "stem"
+      ]
+     },
+     {
+      "id": "bn",
+      "type": "BatchNorm2d",
+      "params": {
+       "num_features": 8
+      },
+      "inputs": [
+       "conv"
+      ]
+     },
+     {
+      "id": "add",
+      "type": "Add",
+      "params": {},
+      "inputs": [
+       "bn",
+       "stem"
+      ]
+     },
+     {
+      "id": "act",
+      "type": "ReLU",
+      "params": {},
+      "inputs": [
+       "add"
+      ]
+     }
+    ],
+    "output": "act"
+   },
+   "report": {
+    "input_shape": [
+     3,
+     8,
+     8
+    ],
+    "nodes": [
+     {
+      "id": "stem",
+      "type": "Conv2d",
+      "output_shape": [
+       8,
+       8,
+       8
+      ],
+      "param_count": 224
+     },
+     {
+      "id": "conv",
+      "type": "Conv2d",
+      "output_shape": [
+       8,
+       8,
+       8
+      ],
+      "param_count": 584
+     },
+     {
+      "id": "bn",
+      "type": "BatchNorm2d",
+      "output_shape": [
+       8,
+       8,
+       8
+      ],
+      "param_count": 16
+     },
+     {
+      "id": "add",
+      "type": "Add",
+      "output_shape": [
+       8,
+       8,
+       8
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "act",
+      "type": "ReLU",
+      "output_shape": [
+       8,
+       8,
+       8
+      ],
+      "param_count": 0
+     }
+    ],
+    "output_shape": [
+     8,
+     8,
+     8
+    ],
+    "total_params": 824
+   }
+  },
+  "concat_channels": {
+   "ir": {
+    "name": "Cat",
+    "input_shape": [
+     3,
+     8,
+     8
+    ],
+    "nodes": [
+     {
+      "id": "a",
+      "type": "Conv2d",
+      "params": {
+       "in_channels": 3,
+       "out_channels": 4,
+       "kernel_size": 3,
+       "padding": 1
+      },
+      "inputs": []
+     },
+     {
+      "id": "b",
+      "type": "Conv2d",
+      "params": {
+       "in_channels": 3,
+       "out_channels": 6,
+       "kernel_size": 3,
+       "padding": 1
+      },
+      "inputs": []
+     },
+     {
+      "id": "cat",
+      "type": "Concat",
+      "params": {
+       "dim": 0
+      },
+      "inputs": [
+       "a",
+       "b"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Conv2d",
+      "params": {
+       "in_channels": 10,
+       "out_channels": 2,
+       "kernel_size": 3,
+       "padding": 1
+      },
+      "inputs": [
+       "cat"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "report": {
+    "input_shape": [
+     3,
+     8,
+     8
+    ],
+    "nodes": [
+     {
+      "id": "a",
+      "type": "Conv2d",
+      "output_shape": [
+       4,
+       8,
+       8
+      ],
+      "param_count": 112
+     },
+     {
+      "id": "b",
+      "type": "Conv2d",
+      "output_shape": [
+       6,
+       8,
+       8
+      ],
+      "param_count": 168
+     },
+     {
+      "id": "cat",
+      "type": "Concat",
+      "output_shape": [
+       10,
+       8,
+       8
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "head",
+      "type": "Conv2d",
+      "output_shape": [
+       2,
+       8,
+       8
+      ],
+      "param_count": 182
+     }
+    ],
+    "output_shape": [
+     2,
+     8,
+     8
+    ],
+    "total_params": 462
+   }
+  },
+  "concat_last_dim": {
+   "ir": {
+    "name": "CatLast",
+    "input_shape": [
+     8
+    ],
+    "nodes": [
+     {
+      "id": "a",
+      "type": "Linear",
+      "params": {
+       "in_features": 8,
+       "out_features": 3
+      },
+      "inputs": []
+     },
+     {
+      "id": "b",
+      "type": "Identity",
+      "params": {},
+      "inputs": []
+     },
+     {
+      "id": "c",
+      "type": "Linear",
+      "params": {
+       "in_features": 8,
+       "out_features": 5
+      },
+      "inputs": []
+     },
+     {
+      "id": "cat",
+      "type": "Concat",
+      "params": {
+       "dim": 0
+      },
+      "inputs": [
+       "c",
+       "a",
+       "b"
+      ]
+     }
+    ],
+    "output": "cat"
+   },
+   "report": {
+    "input_shape": [
+     8
+    ],
+    "nodes": [
+     {
+      "id": "a",
+      "type": "Linear",
+      "output_shape": [
+       3
+      ],
+      "param_count": 27
+     },
+     {
+      "id": "b",
+      "type": "Identity",
+      "output_shape": [
+       8
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "c",
+      "type": "Linear",
+      "output_shape": [
+       5
+      ],
+      "param_count": 45
+     },
+     {
+      "id": "cat",
+      "type": "Concat",
+      "output_shape": [
+       16
+      ],
+      "param_count": 0
+     }
+    ],
+    "output_shape": [
+     16
+    ],
+    "total_params": 72
+   }
+  },
+  "custom_on_a_branch": {
+   "ir": {
+    "name": "Partly",
+    "input_shape": [
+     8
+    ],
+    "nodes": [
+     {
+      "id": "fc",
+      "type": "Linear",
+      "params": {
+       "in_features": 8,
+       "out_features": 8
+      },
+      "inputs": []
+     },
+     {
+      "id": "block",
+      "type": "Custom",
+      "params": {
+       "class_name": "MyBlock"
+      },
+      "inputs": [
+       "fc"
+      ]
+     },
+     {
+      "id": "side",
+      "type": "Linear",
+      "params": {
+       "in_features": 8,
+       "out_features": 8
+      },
+      "inputs": [
+       "fc"
+      ]
+     },
+     {
+      "id": "add",
+      "type": "Add",
+      "params": {},
+      "inputs": [
+       "block",
+       "side"
+      ]
+     }
+    ],
+    "output": "add"
+   },
+   "report": {
+    "input_shape": [
+     8
+    ],
+    "nodes": [
+     {
+      "id": "fc",
+      "type": "Linear",
+      "output_shape": [
+       8
+      ],
+      "param_count": 72
+     },
+     {
+      "id": "block",
+      "type": "Custom",
+      "output_shape": null,
+      "param_count": null
+     },
+     {
+      "id": "side",
+      "type": "Linear",
+      "output_shape": [
+       8
+      ],
+      "param_count": 72
+     },
+     {
+      "id": "add",
+      "type": "Add",
+      "output_shape": null,
+      "param_count": null
+     }
+    ],
+    "output_shape": null,
+    "total_params": 144
+   }
+  },
+  "encoder_decoder": {
+   "ir": {
+    "name": "Seq2Seq",
+    "input_shape": [
+     9
+    ],
+    "nodes": [
+     {
+      "id": "src",
+      "type": "Slice",
+      "params": {
+       "dim": 0,
+       "start": 0,
+       "length": 5
+      },
+      "inputs": []
+     },
+     {
+      "id": "src_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 8
+      },
+      "inputs": [
+       "src"
+      ]
+     },
+     {
+      "id": "enc",
+      "type": "TransformerEncoderLayer",
+      "params": {
+       "d_model": 8,
+       "nhead": 2,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "src_emb"
+      ]
+     },
+     {
+      "id": "tgt",
+      "type": "Slice",
+      "params": {
+       "dim": 0,
+       "start": 5,
+       "length": 4
+      },
+      "inputs": []
+     },
+     {
+      "id": "tgt_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 8
+      },
+      "inputs": [
+       "tgt"
+      ]
+     },
+     {
+      "id": "dec",
+      "type": "TransformerDecoderLayer",
+      "params": {
+       "d_model": 8,
+       "nhead": 2,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "tgt_emb",
+       "enc"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 8,
+       "out_features": 11
+      },
+      "inputs": [
+       "dec"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "report": {
+    "nodes": [
+     {
+      "id": "src",
+      "type": "Slice",
+      "output_shape": [
+       5
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "src_emb",
+      "type": "Embedding",
+      "output_shape": [
+       5,
+       8
+      ],
+      "param_count": 88
+     },
+     {
+      "id": "enc",
+      "type": "TransformerEncoderLayer",
+      "output_shape": [
+       5,
+       8
+      ],
+      "param_count": 600
+     },
+     {
+      "id": "tgt",
+      "type": "Slice",
+      "output_shape": [
+       4
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "tgt_emb",
+      "type": "Embedding",
+      "output_shape": [
+       4,
+       8
+      ],
+      "param_count": 88
+     },
+     {
+      "id": "dec",
+      "type": "TransformerDecoderLayer",
+      "output_shape": [
+       4,
+       8
+      ],
+      "param_count": 904
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "output_shape": [
+       4,
+       11
+      ],
+      "param_count": 99
+     }
+    ],
+    "output_shape": [
+     4,
+     11
+    ],
+    "total_params": 1779
+   },
+   "flops": {
+    "src": 0,
+    "src_emb": 0,
+    "enc": 6080,
+    "tgt": 0,
+    "tgt_emb": 0,
+    "dec": 7744,
+    "head": 748
+   }
+  },
+  "slice_last_dim": {
+   "ir": {
+    "name": "Crop",
+    "input_shape": [
+     3,
+     8
+    ],
+    "nodes": [
+     {
+      "id": "cut",
+      "type": "Slice",
+      "params": {
+       "dim": 1,
+       "start": 4,
+       "length": 4
+      },
+      "inputs": []
+     },
+     {
+      "id": "fc",
+      "type": "Linear",
+      "params": {
+       "in_features": 4,
+       "out_features": 2
+      },
+      "inputs": [
+       "cut"
+      ]
+     }
+    ],
+    "output": "fc"
+   },
+   "report": {
+    "nodes": [
+     {
+      "id": "cut",
+      "type": "Slice",
+      "output_shape": [
+       3,
+       4
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "fc",
+      "type": "Linear",
+      "output_shape": [
+       3,
+       2
+      ],
+      "param_count": 10
+     }
+    ],
+    "output_shape": [
+     3,
+     2
+    ],
+    "total_params": 10
+   },
+   "flops": {
+    "cut": 0,
+    "fc": 54
+   }
   }
  },
  "errors": {
@@ -875,6 +1529,709 @@
     "output": "fc2"
    },
    "message": "fc2: Linear in_features=7 but the incoming feature size is 8."
+  },
+  "add_mismatch": {
+   "ir": {
+    "name": "A",
+    "input_shape": [
+     8
+    ],
+    "nodes": [
+     {
+      "id": "a",
+      "type": "Linear",
+      "params": {
+       "in_features": 8,
+       "out_features": 4
+      },
+      "inputs": []
+     },
+     {
+      "id": "b",
+      "type": "Identity",
+      "params": {},
+      "inputs": []
+     },
+     {
+      "id": "add",
+      "type": "Add",
+      "params": {},
+      "inputs": [
+       "a",
+       "b"
+      ]
+     }
+    ],
+    "output": "add"
+   },
+   "message": "add: Add needs identical shapes on every branch, got [[4], [8]]."
+  },
+  "concat_dim_range": {
+   "ir": {
+    "name": "B",
+    "input_shape": [
+     8
+    ],
+    "nodes": [
+     {
+      "id": "a",
+      "type": "Identity",
+      "params": {},
+      "inputs": []
+     },
+     {
+      "id": "b",
+      "type": "ReLU",
+      "params": {},
+      "inputs": []
+     },
+     {
+      "id": "cat",
+      "type": "Concat",
+      "params": {
+       "dim": 1
+      },
+      "inputs": [
+       "a",
+       "b"
+      ]
+     }
+    ],
+    "output": "cat"
+   },
+   "message": "cat: Concat dim=1 is out of range for rank-1 shapes [[8], [8]]."
+  },
+  "concat_rank": {
+   "ir": {
+    "name": "C",
+    "input_shape": [
+     2,
+     4
+    ],
+    "nodes": [
+     {
+      "id": "a",
+      "type": "Identity",
+      "params": {},
+      "inputs": []
+     },
+     {
+      "id": "b",
+      "type": "Flatten",
+      "params": {},
+      "inputs": []
+     },
+     {
+      "id": "cat",
+      "type": "Concat",
+      "params": {
+       "dim": 0
+      },
+      "inputs": [
+       "a",
+       "b"
+      ]
+     }
+    ],
+    "output": "cat"
+   },
+   "message": "cat: Concat needs the same rank on every branch, got [[2, 4], [8]]."
+  },
+  "concat_axis": {
+   "ir": {
+    "name": "D",
+    "input_shape": [
+     3,
+     8,
+     8
+    ],
+    "nodes": [
+     {
+      "id": "a",
+      "type": "Conv2d",
+      "params": {
+       "in_channels": 3,
+       "out_channels": 4,
+       "kernel_size": 3,
+       "padding": 1
+      },
+      "inputs": []
+     },
+     {
+      "id": "b",
+      "type": "MaxPool2d",
+      "params": {
+       "kernel_size": 2
+      },
+      "inputs": []
+     },
+     {
+      "id": "cat",
+      "type": "Concat",
+      "params": {
+       "dim": 0
+      },
+      "inputs": [
+       "a",
+       "b"
+      ]
+     }
+    ],
+    "output": "cat"
+   },
+   "message": "cat: Concat branches must match on every axis except dim=0, got [[4, 8, 8], [3, 4, 4]]."
+  },
+  "slice_range": {
+   "ir": {
+    "name": "Seq2Seq",
+    "input_shape": [
+     9
+    ],
+    "nodes": [
+     {
+      "id": "src",
+      "type": "Slice",
+      "params": {
+       "dim": 0,
+       "start": 0,
+       "length": 5
+      },
+      "inputs": []
+     },
+     {
+      "id": "src_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 8
+      },
+      "inputs": [
+       "src"
+      ]
+     },
+     {
+      "id": "enc",
+      "type": "TransformerEncoderLayer",
+      "params": {
+       "d_model": 8,
+       "nhead": 2,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "src_emb"
+      ]
+     },
+     {
+      "id": "tgt",
+      "type": "Slice",
+      "params": {
+       "dim": 0,
+       "start": 8,
+       "length": 4
+      },
+      "inputs": []
+     },
+     {
+      "id": "tgt_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 8
+      },
+      "inputs": [
+       "tgt"
+      ]
+     },
+     {
+      "id": "dec",
+      "type": "TransformerDecoderLayer",
+      "params": {
+       "d_model": 8,
+       "nhead": 2,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "tgt_emb",
+       "enc"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 8,
+       "out_features": 11
+      },
+      "inputs": [
+       "dec"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "message": "tgt: Slice takes positions 8 to 12 of dim 0, but the incoming shape is [9]."
+  },
+  "slice_dim": {
+   "ir": {
+    "name": "Seq2Seq",
+    "input_shape": [
+     9
+    ],
+    "nodes": [
+     {
+      "id": "src",
+      "type": "Slice",
+      "params": {
+       "dim": 1,
+       "start": 0,
+       "length": 5
+      },
+      "inputs": []
+     },
+     {
+      "id": "src_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 8
+      },
+      "inputs": [
+       "src"
+      ]
+     },
+     {
+      "id": "enc",
+      "type": "TransformerEncoderLayer",
+      "params": {
+       "d_model": 8,
+       "nhead": 2,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "src_emb"
+      ]
+     },
+     {
+      "id": "tgt",
+      "type": "Slice",
+      "params": {
+       "dim": 0,
+       "start": 5,
+       "length": 4
+      },
+      "inputs": []
+     },
+     {
+      "id": "tgt_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 8
+      },
+      "inputs": [
+       "tgt"
+      ]
+     },
+     {
+      "id": "dec",
+      "type": "TransformerDecoderLayer",
+      "params": {
+       "d_model": 8,
+       "nhead": 2,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "tgt_emb",
+       "enc"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 8,
+       "out_features": 11
+      },
+      "inputs": [
+       "dec"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "message": "src: Slice dim=1 is out of range for the incoming shape [9]."
+  },
+  "decoder_target_d_model": {
+   "ir": {
+    "name": "Seq2Seq",
+    "input_shape": [
+     9
+    ],
+    "nodes": [
+     {
+      "id": "src",
+      "type": "Slice",
+      "params": {
+       "dim": 0,
+       "start": 0,
+       "length": 5
+      },
+      "inputs": []
+     },
+     {
+      "id": "src_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 8
+      },
+      "inputs": [
+       "src"
+      ]
+     },
+     {
+      "id": "enc",
+      "type": "TransformerEncoderLayer",
+      "params": {
+       "d_model": 8,
+       "nhead": 2,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "src_emb"
+      ]
+     },
+     {
+      "id": "tgt",
+      "type": "Slice",
+      "params": {
+       "dim": 0,
+       "start": 5,
+       "length": 4
+      },
+      "inputs": []
+     },
+     {
+      "id": "tgt_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 6
+      },
+      "inputs": [
+       "tgt"
+      ]
+     },
+     {
+      "id": "dec",
+      "type": "TransformerDecoderLayer",
+      "params": {
+       "d_model": 8,
+       "nhead": 2,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "tgt_emb",
+       "enc"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 8,
+       "out_features": 11
+      },
+      "inputs": [
+       "dec"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "message": "dec: TransformerDecoderLayer d_model=8 but the target feature size is 6."
+  },
+  "decoder_memory_d_model": {
+   "ir": {
+    "name": "Seq2Seq",
+    "input_shape": [
+     9
+    ],
+    "nodes": [
+     {
+      "id": "src",
+      "type": "Slice",
+      "params": {
+       "dim": 0,
+       "start": 0,
+       "length": 5
+      },
+      "inputs": []
+     },
+     {
+      "id": "src_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 6
+      },
+      "inputs": [
+       "src"
+      ]
+     },
+     {
+      "id": "enc",
+      "type": "TransformerEncoderLayer",
+      "params": {
+       "d_model": 6,
+       "nhead": 2,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "src_emb"
+      ]
+     },
+     {
+      "id": "tgt",
+      "type": "Slice",
+      "params": {
+       "dim": 0,
+       "start": 5,
+       "length": 4
+      },
+      "inputs": []
+     },
+     {
+      "id": "tgt_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 8
+      },
+      "inputs": [
+       "tgt"
+      ]
+     },
+     {
+      "id": "dec",
+      "type": "TransformerDecoderLayer",
+      "params": {
+       "d_model": 8,
+       "nhead": 2,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "tgt_emb",
+       "enc"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 8,
+       "out_features": 11
+      },
+      "inputs": [
+       "dec"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "message": "dec: TransformerDecoderLayer d_model=8 but the memory feature size is 6."
+  },
+  "decoder_heads": {
+   "ir": {
+    "name": "Seq2Seq",
+    "input_shape": [
+     9
+    ],
+    "nodes": [
+     {
+      "id": "src",
+      "type": "Slice",
+      "params": {
+       "dim": 0,
+       "start": 0,
+       "length": 5
+      },
+      "inputs": []
+     },
+     {
+      "id": "src_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 8
+      },
+      "inputs": [
+       "src"
+      ]
+     },
+     {
+      "id": "enc",
+      "type": "TransformerEncoderLayer",
+      "params": {
+       "d_model": 8,
+       "nhead": 2,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "src_emb"
+      ]
+     },
+     {
+      "id": "tgt",
+      "type": "Slice",
+      "params": {
+       "dim": 0,
+       "start": 5,
+       "length": 4
+      },
+      "inputs": []
+     },
+     {
+      "id": "tgt_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 8
+      },
+      "inputs": [
+       "tgt"
+      ]
+     },
+     {
+      "id": "dec",
+      "type": "TransformerDecoderLayer",
+      "params": {
+       "d_model": 8,
+       "nhead": 3,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "tgt_emb",
+       "enc"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 8,
+       "out_features": 11
+      },
+      "inputs": [
+       "dec"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "message": "dec: d_model=8 must be divisible by nhead=3."
+  },
+  "linear_sequence_mismatch": {
+   "ir": {
+    "name": "Seq2Seq",
+    "input_shape": [
+     9
+    ],
+    "nodes": [
+     {
+      "id": "src",
+      "type": "Slice",
+      "params": {
+       "dim": 0,
+       "start": 0,
+       "length": 5
+      },
+      "inputs": []
+     },
+     {
+      "id": "src_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 8
+      },
+      "inputs": [
+       "src"
+      ]
+     },
+     {
+      "id": "enc",
+      "type": "TransformerEncoderLayer",
+      "params": {
+       "d_model": 8,
+       "nhead": 2,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "src_emb"
+      ]
+     },
+     {
+      "id": "tgt",
+      "type": "Slice",
+      "params": {
+       "dim": 0,
+       "start": 5,
+       "length": 4
+      },
+      "inputs": []
+     },
+     {
+      "id": "tgt_emb",
+      "type": "Embedding",
+      "params": {
+       "num_embeddings": 11,
+       "embedding_dim": 8
+      },
+      "inputs": [
+       "tgt"
+      ]
+     },
+     {
+      "id": "dec",
+      "type": "TransformerDecoderLayer",
+      "params": {
+       "d_model": 8,
+       "nhead": 2,
+       "dim_feedforward": 16,
+       "dropout": 0.0
+      },
+      "inputs": [
+       "tgt_emb",
+       "enc"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 9,
+       "out_features": 11
+      },
+      "inputs": [
+       "dec"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "message": "head: Linear expects a flat input (F,), got [4, 8]. Add a Flatten layer first."
   }
  }
 }

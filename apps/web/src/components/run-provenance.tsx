@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 
 import { Card } from "@/components/ui";
 import { api } from "@/lib/api/client";
-import { formatEnvironment, shortCodeHash } from "@/lib/provenance";
+import { formatEnvironment, formatPackages, shortCodeHash } from "@/lib/provenance";
 
 /** Run provenance (FR-8.1, R2.4): what data it trained on, what seed, the
  * python/torch/device environment the trainer recorded at run start, and the
@@ -46,6 +46,7 @@ export function RunProvenance({
   });
 
   const envLines = formatEnvironment(environment);
+  const packages = formatPackages(environment);
   const shortHash = shortCodeHash(codeHash);
   if (!datasetVersionId && envLines.length === 0 && !shortHash) return null;
 
@@ -71,6 +72,18 @@ export function RunProvenance({
         <span title={codeHash ?? undefined}>
           code <span className="font-mono text-fg">{shortHash}</span>
         </span>
+      )}
+      {packages.length > 0 && (
+        <details className="w-full">
+          <summary className="cursor-pointer">Installed packages ({packages.length})</summary>
+          <ul className="mt-1 grid max-h-48 grid-cols-1 gap-x-4 overflow-y-auto font-mono text-fg sm:grid-cols-3">
+            {packages.map((line) => (
+              <li key={line} className="[overflow-wrap:anywhere]">
+                {line}
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
     </Card>
   );

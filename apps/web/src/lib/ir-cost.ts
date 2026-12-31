@@ -7,7 +7,7 @@
  * fragmentation, cuDNN workspaces) is not. Treat them as "the right order of
  * magnitude", which is what you need to compare architectures and pick a batch size. */
 
-import type { IrNode, ModelIr, ShapeResult } from "./ir";
+import { rolesOf, type IrNode, type ModelIr, type ShapeResult } from "./ir";
 
 const numel = (shape: readonly number[]) => shape.reduce((a, b) => a * b, 1);
 
@@ -27,7 +27,8 @@ export function nodeFlops(node: IrNode, inShape: readonly number[], outShape: re
   switch (node.type) {
     case "Linear": {
       const bias = p.bias === false ? 0 : num(p.out_features, 0);
-      return 2 * num(p.in_features, 0) * num(p.out_features, 0) + bias;
+      const positions = numel(outShape.slice(0, -1)); // 1 for a flat input
+      return positions * (2 * num(p.in_features, 0) * num(p.out_features, 0) + bias);
     }
     case "Conv1d": {
       const kernel = num(p.kernel_size, 1);
@@ -99,11 +100,20 @@ export function nodeFlops(node: IrNode, inShape: readonly number[], outShape: re
       const ff = num(p.dim_feedforward, 2048);
       return 8 * s * d * d + 4 * s * s * d + 4 * s * d * ff + 4 * s * d;
     }
-    // Flatten, Dropout (inference), Embedding (a lookup) and Identity do no
-    // arithmetic.
+    // Flatten, Dropout (inference), Embedding (a lookup), Identity and Slice do
+    // no arithmetic.
     default:
       return 0;
   }
+}
+
+/** Masked self-attention and feed-forward on the target as for an encoder
+ *  layer, plus cross-attention to the memory and a third norm. */
+function decoderFlops(node: IrNode, [t, d]: readonly number[], [s]: readonly number[]): number {
+  const ff = num(node.params.dim_feedforward, 2048);
+  const selfAttention = 8 * t * d * d + 4 * t * t * d;
+  const crossAttention = 4 * t * d * d + 4 * s * d * d + 4 * t * s * d;
+  return selfAttention + crossAttention + 4 * t * d * ff + 6 * t * d;
 }
 
 export type NodeCost = { id: string; type: string; flops: number };
@@ -140,22 +150,30 @@ export function estimateCost(ir: ModelIr, shapes: ShapeResult, opts: CostOptions
   const copies = OPTIMIZER_COPIES[opts.optimizer ?? "adam"];
 
   const perNode: NodeCost[] = [];
-  let inShape = ir.input_shape;
+  const outOf = new Map<string, number[]>();
   let activationValues = numel(ir.input_shape); // the input batch is kept too
   let widest = 0;
   for (const resolved of shapes.nodes) {
     const node = ir.nodes.find((n) => n.id === resolved.id);
     if (!node) break;
-    // An unknown shape stops the walk: it comes from an opaque Custom node
-    // (R4.6), whose own cost is unknowable, and continuing past it would
-    // produce totals that read as the model's while omitting that block.
-    // The server refuses outright; here the estimate stops and `complete`
-    // on the shape result is what tells the UI to say so.
-    if (resolved.output_shape === null) break;
-    perNode.push({ id: node.id, type: node.type, flops: nodeFlops(node, inShape, resolved.output_shape) });
-    activationValues += numel(resolved.output_shape);
-    widest = Math.max(widest, numel(inShape) + numel(resolved.output_shape));
-    inShape = resolved.output_shape;
+    // An unknown shape (a Custom node, R4.6, or a layer not connected yet) has
+    // no cost, and neither has what reads it. Other branches still count;
+    // `complete` on the shape result tells the UI the totals are partial.
+    if (resolved.output_shape === null) continue;
+    // A merge reads several branches; no inputs means the model input.
+    const read = node.inputs.map((i) => outOf.get(i) ?? ir.input_shape);
+    const inShapes = read.length ? read : [ir.input_shape];
+    const out = resolved.output_shape;
+    // Add is an elementwise sum; Concat only copies (as in studio_ir/cost.py).
+    const flops = rolesOf(node.type)
+      ? decoderFlops(node, inShapes[0], inShapes[1])
+      : node.type === "Add"
+        ? (inShapes.length - 1) * numel(out)
+        : nodeFlops(node, inShapes[0], out);
+    perNode.push({ id: node.id, type: node.type, flops });
+    activationValues += numel(out);
+    widest = Math.max(widest, inShapes.reduce((sum, s) => sum + numel(s), numel(out)));
+    outOf.set(node.id, out);
   }
 
   const flopsPerSample = perNode.reduce((s, n) => s + n.flops, 0);

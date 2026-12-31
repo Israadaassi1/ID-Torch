@@ -68,14 +68,24 @@ jobs:
         run: uv run mypy
       - name: Pytest
         run: uv run pytest -q
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the API image for the sandbox tests
+        # The image production sandboxes run: the served-model test needs its
+        # torch and its source tree. Reads the cache images.yaml writes.
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          target: runtime
+          load: true
+          tags: studio-api:ci
+          cache-from: type=gha,scope=studio-api
       - name: Container sandbox tests (real Docker)
-        # Skipped in the run above: they need an image with `python` in it,
-        # and the sandbox never pulls one itself.
+        # Skipped in the run above: they need an image, and the sandbox
+        # never pulls one itself.
         env:
-          STUDIO_TEST_SANDBOX_IMAGE: python:3.12-slim
-        run: |
-          docker pull "$STUDIO_TEST_SANDBOX_IMAGE"
-          uv run pytest -q tests/test_sandbox_container.py
+          STUDIO_TEST_SANDBOX_IMAGE: studio-api:ci
+        run: uv run pytest -q tests/test_sandbox_container.py
       - name: OpenAPI contract diff
         run: uv run python scripts/check_openapi_contract.py
       - name: Dependency vulnerability scan
@@ -185,7 +195,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm --filter web build
-          nohup pnpm --filter web start -- -p 3000 > web.log 2>&1 &
+          nohup pnpm --filter web start -p 3000 > web.log 2>&1 &
           timeout 60 bash -c 'until curl -sf http://localhost:3000; do sleep 1; done'
       - name: Install Playwright browsers
         run: pnpm --filter web exec playwright install --with-deps chromium

@@ -12,18 +12,22 @@ Auto-approve mode (project.settings.auto_approve_agent) still records
 the plan for audit, then executes it without pausing.
 """
 
+import asyncio
+import contextlib
 import json
 import logging
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select, tuple_, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from studio_api import quotas
 from studio_api.agent import llm_client
-from studio_api.agent.compaction import maybe_compact
+from studio_api.agent.compaction import history_rows, maybe_compact
 from studio_api.agent.context import build_context_block
 from studio_api.agent.history import request_history
 from studio_api.agent.messages import add_message
@@ -33,7 +37,6 @@ from studio_api.errors import ApiError
 from studio_api.events.service import publish
 from studio_api.models import (
     Conversation,
-    Message,
     MessageRole,
     Plan,
     PlanStatus,
@@ -46,6 +49,17 @@ from studio_api.models import (
 logger = logging.getLogger("studio.agent")
 
 MAX_ITERATIONS = 15
+
+# A plan runs inside an API request. While it does, its process moves
+# plans.updated_at forward; one left behind this long has no process.
+HEARTBEAT_SECONDS = 15
+STALE_AFTER_SECONDS = 300
+
+_OUTCOME_UNKNOWN = (
+    "Outcome unknown: the server stopped while this step was running. It was not run "
+    "again; check the current state before repeating it."
+)
+_NOT_RUN = "Not run: the server stopped before reaching this step."
 
 
 @dataclass
@@ -164,16 +178,7 @@ async def _auto_approve_enabled(session: AsyncSession, project_id: uuid.UUID) ->
 async def _build_request_messages(
     session: AsyncSession, conversation: Conversation
 ) -> list[dict[str, Any]]:
-    query = select(Message).where(Message.conversation_id == conversation.id)
-    if conversation.compacted_through_id is not None:
-        # "After the cutoff" by the key the rows are ordered by. Ids alone do
-        # not say: a uuid7 goes backwards when the clock does.
-        cutoff = await session.get(Message, conversation.compacted_through_id)
-        if cutoff is not None:
-            query = query.where(
-                tuple_(Message.created_at, Message.id) > (cutoff.created_at, cutoff.id)
-            )
-    rows = (await session.scalars(query.order_by(Message.created_at, Message.id))).all()
+    rows = await history_rows(session, conversation)
     messages = request_history(
         [{"role": m.role.value, "content": m.content} for m in rows],
         conversation.compacted_summary,
@@ -362,8 +367,69 @@ async def _execute_plan_steps(
     approve_all: bool,
     approved_ids: set[uuid.UUID] | None = None,
 ) -> None:
+    async with _heartbeat(session.bind, plan.id):
+        await _run_steps(session, plan, user_id, approve_all, approved_ids)
+
+
+@contextlib.asynccontextmanager
+async def _heartbeat(bind: Any, plan_id: uuid.UUID) -> AsyncIterator[None]:
+    """Keeps a running plan from looking dead, however long one step takes."""
+
+    async def beat() -> None:
+        while True:
+            await asyncio.sleep(HEARTBEAT_SECONDS)
+            try:
+                async with AsyncSession(bind) as session:
+                    held = await session.scalar(_touch(plan_id))
+                    await session.commit()
+            except Exception:  # noqa: BLE001 — the next beat may get through
+                logger.warning("plan heartbeat failed", exc_info=True)
+                continue
+            if held is None:
+                return
+
+    task = asyncio.create_task(beat())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+def _touch(plan_id: uuid.UUID) -> Any:
+    return (
+        update(Plan)
+        .where(Plan.id == plan_id, Plan.status == PlanStatus.executing)
+        .values(updated_at=func.clock_timestamp())
+        .returning(Plan.id)
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def _hold(session: AsyncSession, plan_id: uuid.UUID) -> None:
+    """Opens every transaction that writes for a running plan. It locks the row,
+    so recovery cannot slip in before the commit, and it refuses a plan that
+    recovery has already closed."""
+    if await session.scalar(_touch(plan_id)) is None:
+        await session.rollback()
+        raise ApiError(
+            "plan.interrupted",
+            "This plan was closed as interrupted while it was still running.",
+            409,
+        )
+
+
+async def _run_steps(
+    session: AsyncSession,
+    plan: Plan,
+    user_id: uuid.UUID,
+    approve_all: bool,
+    approved_ids: set[uuid.UUID] | None,
+) -> None:
     channel = conv_channel(plan.conversation_id)
-    steps = await plan_steps(session, plan.id)
+    plan_id = plan.id
+    steps = await plan_steps(session, plan_id)
     results: list[dict[str, Any]] = []
     failed = False
     for step in steps:
@@ -372,6 +438,7 @@ async def _execute_plan_steps(
         if not step.mutating:
             approved = True
         if failed or not approved:
+            await _hold(session, plan_id)
             step.status = StepStatus.skipped if failed else StepStatus.rejected
             session.add(step)
             await session.commit()
@@ -381,17 +448,19 @@ async def _execute_plan_steps(
                 else "The user declined this step."
             )
             results.append(_tool_result(step.tool_use_id, {"summary": summary}, is_error=True))
-            await _publish_step(channel, plan, step)
+            await _publish_step(channel, plan_id, step)
             continue
 
+        await _hold(session, plan_id)
         step.status = StepStatus.running
         session.add(step)
         await session.commit()
-        await _publish_step(channel, plan, step)
+        await _publish_step(channel, plan_id, step)
 
         block = {"id": step.tool_use_id, "name": step.tool_name, "input": step.tool_args}
         result_block = await _run_tool(session, plan.project_id, user_id, block, channel)
         payload = json.loads(str(result_block["content"]))
+        await _hold(session, plan_id)
         if result_block["is_error"]:
             step.status = StepStatus.failed
             step.error = _db_text(payload.get("summary"))
@@ -402,24 +471,113 @@ async def _execute_plan_steps(
             step.result_refs = payload.get("refs")
         session.add(step)
         await session.commit()
-        await _publish_step(channel, plan, step)
+        await _publish_step(channel, plan_id, step)
         results.append(result_block)
-
-    plan.status = PlanStatus.failed if failed else PlanStatus.completed
-    session.add(plan)
-    await session.commit()
 
     conversation = await session.get(Conversation, plan.conversation_id)
     assert conversation is not None
+    # The final status and the results commit together: a plan that reads as
+    # finished always has them.
+    await _hold(session, plan_id)
+    plan.status = PlanStatus.failed if failed else PlanStatus.completed
+    session.add(plan)
     await _store_tool_results(session, conversation, results)
 
 
-async def _publish_step(channel: str, plan: Plan, step: PlanStep) -> None:
+# --- Plans whose process died -------------------------------------------------
+
+
+async def recover_stale_plans(
+    bind: AsyncEngine | Any, conversation_id: uuid.UUID | None = None
+) -> int:
+    """Closes plans left `executing` by a process that is gone. Nothing is run
+    again. Safe to call from several processes at once."""
+    stale = [
+        Plan.status == PlanStatus.executing,
+        Plan.updated_at < func.clock_timestamp() - timedelta(seconds=STALE_AFTER_SECONDS),
+    ]
+    if conversation_id is not None:
+        stale.append(Plan.conversation_id == conversation_id)
+    async with AsyncSession(bind, expire_on_commit=False) as session:
+        ids = (await session.scalars(select(Plan.id).where(*stale))).all()
+        await session.commit()
+        recovered = 0
+        for plan_id in ids:
+            # Matches for one caller only, and not at all if a heartbeat got in.
+            conv_id = await session.scalar(
+                update(Plan)
+                .where(Plan.id == plan_id, *stale)
+                .values(status=PlanStatus.failed)
+                .returning(Plan.conversation_id)
+                .execution_options(synchronize_session=False)
+            )
+            if conv_id is None:
+                await session.commit()
+                continue
+            await _close_interrupted(session, plan_id, conv_id)
+            recovered += 1
+    return recovered
+
+
+async def _close_interrupted(
+    session: AsyncSession, plan_id: uuid.UUID, conversation_id: uuid.UUID
+) -> None:
+    steps = await plan_steps(session, plan_id)
+    results, lines, changed = [], [], []
+    for step in steps:
+        if step.status == StepStatus.running:
+            step.status, step.error = StepStatus.failed, _OUTCOME_UNKNOWN
+            changed.append(step)
+        elif step.status == StepStatus.pending:
+            step.status, step.result_summary = StepStatus.skipped, _NOT_RUN
+            changed.append(step)
+        summary, is_error = _stored_outcome(step)
+        payload: dict[str, Any] = {"summary": summary}
+        if step.result_refs:
+            payload["refs"] = step.result_refs
+        results.append(_tool_result(step.tool_use_id, payload, is_error=is_error))
+        lines.append(f"- {step.title}: {summary}")
+
+    if all(s.status in (StepStatus.succeeded, StepStatus.rejected) for s in steps):
+        await session.execute(
+            update(Plan)
+            .where(Plan.id == plan_id)
+            .values(status=PlanStatus.completed)
+            .execution_options(synchronize_session=False)
+        )
+    await add_message(session, conversation_id, MessageRole.user, results)
+    note = "The server stopped while this plan was running. Nothing was run again.\n"
+    message = await add_message(
+        session,
+        conversation_id,
+        MessageRole.assistant,
+        [{"type": "text", "text": note + "\n".join(lines)}],
+    )
+    await session.commit()
+
+    channel = conv_channel(conversation_id)
+    for step in changed:
+        await _publish_step(channel, plan_id, step)
+    await publish(channel, "message.created", {"message_id": str(message.id)})
+
+
+def _stored_outcome(step: PlanStep) -> tuple[str, bool]:
+    """What a step's row still says about it: (summary, is it an error)."""
+    if step.status == StepStatus.succeeded:
+        return step.result_summary or "Succeeded.", False
+    if step.status == StepStatus.failed:
+        return step.error or "Failed.", True
+    if step.status == StepStatus.rejected:
+        return "The user declined this step.", True
+    return step.result_summary or "Skipped because an earlier step failed.", True
+
+
+async def _publish_step(channel: str, plan_id: uuid.UUID, step: PlanStep) -> None:
     await publish(
         channel,
         "plan.step_update",
         {
-            "plan_id": str(plan.id),
+            "plan_id": str(plan_id),
             "step_id": str(step.id),
             "status": step.status.value,
             "result_summary": step.result_summary,

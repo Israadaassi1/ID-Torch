@@ -16,8 +16,11 @@ import { api, errorMessage } from "@/lib/api/client";
 import { runControlError } from "@/lib/run-controls";
 import { LOG_PAGE_SIZE, fetchAllLogs, mergeLogs, tailLines } from "@/lib/log-pages";
 import { resolveSelection, type Pick } from "@/lib/selection";
-import { bestEpoch, runProgress, sysGauges } from "@/lib/training-progress";
+import { bestEpoch, runProgress, sysGauges, type LiveProgress } from "@/lib/training-progress";
 import { studioSocket, type WsEnvelope } from "@/lib/ws";
+
+/** Failures no diagnosis is queued for: the run's code did nothing wrong. */
+const UNDIAGNOSED = new Set<unknown>(["time_limit", "sandbox_unavailable"]);
 
 const STATUS_TONE: Record<string, Tone> = {
   queued: "default",
@@ -278,7 +281,18 @@ function LaunchPanel({
           <Input name="lr" type="number" step="any" defaultValue={0.001} title="learning rate" />
           <Input name="batch_size" type="number" defaultValue={32} min={1} title="batch size" />
         </div>
-        {isTabular && <Input name="label_column" defaultValue="label" title="label column" />}
+        {chosenModelTask === "seq2seq" ? (
+          <>
+            <label className="text-xs text-fg-muted">
+              Target column (the dataset needs a source column too)
+            </label>
+            <Input key="target" name="label_column" defaultValue="target" title="target column" />
+          </>
+        ) : (
+          isTabular && (
+            <Input key="label" name="label_column" defaultValue="label" title="label column" />
+          )
+        )}
         <label className="text-xs text-fg-muted">
           Early stop patience (epochs without improvement, optional)
         </label>
@@ -313,6 +327,7 @@ function RunDetail({
   const queryClient = useQueryClient();
   const [livePoints, setLivePoints] = useState<MetricPoint[]>([]);
   const [liveLogs, setLiveLogs] = useState<{ seq: number; line: string }[]>([]);
+  const [liveProgress, setLiveProgress] = useState<LiveProgress | null>(null);
   const logBox = useRef<HTMLDivElement>(null);
   const followLogs = useRef(true);
 
@@ -360,12 +375,15 @@ function RunDetail({
       if (data.run_id !== runId) return;
       if (envelope.event === "run.metrics") {
         setLivePoints((prev) => [...prev, ...(data.points as MetricPoint[])]);
+      } else if (envelope.event === "run.progress") {
+        setLiveProgress(data as unknown as LiveProgress);
       } else if (envelope.event === "run.log") {
         setLiveLogs((prev) => [
           ...prev,
           { seq: data.seq as number, line: data.line as string },
         ]);
       } else if (envelope.event === "run.status") {
+        setLiveProgress(null); // from before a pause, or the end
         void queryClient.invalidateQueries({ queryKey: ["run", runId] });
         void queryClient.invalidateQueries({ queryKey: ["run-metrics", runId] });
         void queryClient.invalidateQueries({ queryKey: ["run-logs", runId] });
@@ -446,7 +464,15 @@ function RunDetail({
       }));
 
   const lossSeries = seriesFor(["train/loss", "val/loss"]);
-  const accSeries = seriesFor(["val/accuracy", "val/mse"]);
+  const accSeries = seriesFor([
+    "val/accuracy",
+    "val/mse",
+    "val/miou",
+    "val/pixel_accuracy",
+    "val/map50",
+    "val/token_accuracy",
+    "val/exact_match",
+  ]);
 
   const dedupedLogs = mergeLogs(logs.data?.lines ?? [], liveLogs);
   const { shown: shownLogs, hidden: hiddenLogs } = tailLines(dedupedLogs);
@@ -553,9 +579,11 @@ function RunDetail({
         )}
         best={bestEpoch(merged, run.data?.best_metric?.name as string | undefined)}
         sys={sysGauges(merged)}
+        live={liveProgress}
       />
 
-      {status === "failed" && (
+      {/* Without a diagnosis to come, the card would wait for ever. */}
+      {status === "failed" && !UNDIAGNOSED.has(run.data?.failure?.exit_code) && (
         <div className="empty:hidden overflow-x-auto break-words">
           <DiagnosisCard runId={runId} onApplied={onReproduced} />
         </div>

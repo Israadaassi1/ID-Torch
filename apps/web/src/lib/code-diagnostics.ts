@@ -21,6 +21,8 @@
 import {
   inferShapes,
   layerDef,
+  MERGE_LAYER_TYPES,
+  rolesOf,
   structureProblems,
   type ModelIr,
   type ParamValue,
@@ -402,13 +404,22 @@ export function modelCodeDiagnostics(
     extract.forward.every((f) => declared.has(f.id));
   const nodes: ModelIr["nodes"] = [];
   for (const layer of extract.layers) {
-    if (!layerDef(layer.type)) {
+    // Add/Concat are graph operations, not `nn` modules.
+    if (!layerDef(layer.type) || MERGE_LAYER_TYPES.has(layer.type) || layer.type === "Slice") {
       found.push(
         diag(
           layer.callSpan,
           "warning",
           `\`nn.${layer.type}\` is outside the supported layer set, so this version saves as custom code (no graph or shape report).`,
         ),
+      );
+      modelled = false;
+      continue;
+    }
+    if (rolesOf(layer.type)) {
+      // Takes two inputs; only chains are followed here.
+      found.push(
+        diag(layer.callSpan, "info", `Not checked here: \`nn.${layer.type}\` takes two inputs.`),
       );
       modelled = false;
       continue;
@@ -448,7 +459,10 @@ export function modelCodeDiagnostics(
       diag(
         extract.opaque,
         "info",
-        `Not checked here: ${extract.opaque.what}. The code still saves and runs — the server keeps it as custom code.`,
+        // The server reads slices and decoder layers back into a graph.
+        /\bx\[:|nn\.TransformerDecoderLayer\(/.test(source)
+          ? `Not checked here: ${extract.opaque.what}. The server still checks it on save.`
+          : `Not checked here: ${extract.opaque.what}. The code still saves and runs — the server keeps it as custom code.`,
       ),
     );
   } else if (!extract.hasInit || !extract.hasForward) {

@@ -19,6 +19,14 @@ export function formatEnvironment(env: Record<string, unknown> | null | undefine
   return lines;
 }
 
+/** The trainer's installed packages as "name version" lines; none for runs
+ * recorded before they were captured. */
+export function formatPackages(env: Record<string, unknown> | null | undefined): string[] {
+  const packages = env?.packages;
+  if (!packages || typeof packages !== "object") return [];
+  return Object.entries(packages).map(([name, version]) => `${name} ${String(version)}`);
+}
+
 /** Shortens the run's pinned code snapshot hash (R2.4) to a `git`-style
  * short form for display; the full hash still round-trips through the API
  * for anyone who wants to compare two runs exactly. */

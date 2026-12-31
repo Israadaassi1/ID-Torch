@@ -310,7 +310,15 @@ async def get_run_logs_tail(
 TEMPLATE_PARAM_HINTS = {
     "audio_classification_cnn": "num_classes, n_mels, frames (log-mel input, 101 frames = 1 s)",
     "image_classification_cnn": "input_shape [C,H,W], num_classes",
-    "segmentation_fcn": "input_shape [C,H,W], num_classes (no trainer yet: build/export only)",
+    "object_detection_grid": (
+        "input_shape [C,H,W] with H and W divisible by 8, num_classes; trains from scratch on "
+        "images with a COCO annotations.json"
+    ),
+    "segmentation_fcn": (
+        "input_shape [C,H,W] with H and W divisible by 4, num_classes; trains from scratch on "
+        "images/ and masks/"
+    ),
+    "seq2seq_transformer": "vocab_size, src_len, tgt_len, embed_dim, nhead",
     "tabular_mlp": "num_features, num_outputs",
     "tabular_regression_mlp": "num_features, num_targets",
     "text_classification_transformer": "vocab_size, seq_len, num_classes, embed_dim, nhead",
@@ -368,7 +376,9 @@ async def create_model_tool(
 
 @tool(
     "create_training_run",
-    "Launch a training run for a model version on a ready tabular dataset version.",
+    "Launch a training run for a model version on a ready dataset version. A seq2seq model "
+    "needs a CSV with a source and a target text column (label_column names the target if it "
+    "is not called target).",
     _obj(
         {
             "model_version_id": {"type": "string"},
@@ -386,8 +396,10 @@ async def create_model_tool(
 async def create_training_run_tool(
     session: AsyncSession, project_id: uuid.UUID, actor: uuid.UUID, args: dict[str, Any]
 ) -> dict[str, Any]:
+    from studio_api.errors import ApiError
     from studio_api.jobs import service as jobs_service
     from studio_api.models import VersionStatus
+    from studio_api.training.trainers import check_fit
 
     version = await session.get(ModelVersion, uuid.UUID(str(args["model_version_id"])))
     if version is None:
@@ -399,6 +411,13 @@ async def create_training_run_tool(
     if owned is None or owned[0].status != VersionStatus.ready:
         return {"summary": "dataset version missing or not ready", "error": True}
     dataset_version = owned[0]
+    try:
+        check_fit(
+            model.task, version.shape_report, dataset_version.schema_info,
+            str(args.get("label_column", "label")),
+        )
+    except ApiError as exc:
+        return {"summary": exc.message, "error": True}
 
     config = {
         "epochs": int(args.get("epochs", 5)),
@@ -1133,6 +1152,7 @@ async def generate_code_tool(
 async def create_hpo_study_tool(
     session: AsyncSession, project_id: uuid.UUID, actor: uuid.UUID, args: dict[str, Any]
 ) -> dict[str, Any]:
+    from studio_api import quotas
     from studio_api.errors import ApiError
     from studio_api.hpo.runner import (
         DEFAULT_MODEL_SEARCH_SPACE,
@@ -1170,9 +1190,14 @@ async def create_hpo_study_tool(
     if problem := _name_problem(str(args["name"])) or _name_problem(label_column, "label_column"):
         return problem
     try:
+        task = None
         if model_version_id is not None:
-            await check_study_model(session, model_version_id, project_id, direction)
+            task = await check_study_model(
+                session, model_version_id, project_id, direction, dataset_version.schema_info,
+                label_column,
+            )
         validate_search_space(search_space, algorithm, on_model=on_model)
+        await quotas.check_training_quota(session, project_id)
     except ApiError as exc:
         return {"summary": exc.message, "error": True}
 
@@ -1180,7 +1205,10 @@ async def create_hpo_study_tool(
         project_id=project_id,
         dataset_version_id=dataset_version.id,
         name=str(args["name"]),
-        objective={"metric": metric_for(direction), "direction": direction},
+        objective={
+            "metric": metric_for(direction, dataset_version.schema_info, task),
+            "direction": direction,
+        },
         search_space=search_space,
         algorithm=algorithm,
         max_trials=max_trials,
@@ -1322,6 +1350,7 @@ async def set_stage_tool(
 ) -> dict[str, Any]:
     from studio_api.models import ProjectMember, RegistryModel, RegistryVersion, Role, Stage
     from studio_api.models.project import ROLE_ORDER
+    from studio_api.projects.scope import key_project
     from studio_api.registry.service import set_stage as do_set_stage
 
     version = await session.get(RegistryVersion, uuid.UUID(str(args["registry_version_id"])))
@@ -1342,6 +1371,11 @@ async def set_stage_tool(
         if require_admin and ROLE_ORDER[actor_role] < ROLE_ORDER[Role.admin]:
             return {
                 "summary": "promoting to production requires an admin in this project",
+                "error": True,
+            }
+        if require_admin and key_project(session) is not None:
+            return {
+                "summary": "promoting to production requires signing in, not an API key",
                 "error": True,
             }
 

@@ -721,3 +721,17 @@ async def test_generate_document_tool(client: httpx.AsyncClient, db_session: Asy
         result = await _call(db_session, "generate_document", pid, user, {"kind": "readme"})
         assert result.get("error") is not True
         assert "document_id" in result["refs"]
+
+
+async def test_the_sandbox_tool_shows_the_end_of_output_that_was_cut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from studio_api import sandbox_runner
+    from studio_api.agent.sandbox import MAX_OUTPUT_CHARS, run_sandboxed
+
+    monkeypatch.setattr(sandbox_runner, "MAX_OUTPUT_BYTES", 10_000)
+    result = await run_sandboxed("for n in range(5000): print(n)", {})
+
+    assert result.stdout.startswith(sandbox_runner.OUTPUT_CUT)
+    assert result.stdout.endswith("4998\n4999\n")
+    assert len(result.stdout) <= MAX_OUTPUT_CHARS

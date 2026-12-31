@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager as ContextManager
 from contextlib import contextmanager
 from functools import partial
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, cast
 
@@ -98,8 +99,10 @@ def class_distribution_chart(class_counts: dict[str, int]) -> Chart:
     )
 
 
-MAX_GALLERY_CLASSES = 8
-MAX_GALLERY_SAMPLES_PER_CLASS = 4
+MAX_GALLERY_IMAGES = 128  # across all labels; CIFAR100 still gets one each
+MAX_GALLERY_SAMPLES_PER_CLASS = 16
+MAX_GALLERY_ATTEMPTS = 3  # undecodable files stepped over per sample
+MAX_GALLERY_DECODES = 384  # tries in all, so an archive of broken files stays cheap
 GALLERY_THUMBNAIL_PX = 64
 
 GallerySamples = dict[str, list[dict[str, str]]]
@@ -124,7 +127,7 @@ def thumbnail_data_uri(data: bytes) -> str | None:
     return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
 
 
-def image_gallery_chart(samples: GallerySamples) -> Chart | None:
+def image_gallery_chart(samples: GallerySamples, classes_total: int = 0) -> Chart | None:
     """Sample thumbnails per class (R4.5, FR-4.1).
 
     The one chart type that shows the data itself rather than a statistic
@@ -133,22 +136,24 @@ def image_gallery_chart(samples: GallerySamples) -> Chart | None:
     which any distribution chart can reveal.
 
     Capped hard on purpose: the payload is stored as JSON and fetched whole
-    by the Data page, so this is at most MAX_GALLERY_CLASSES x
-    MAX_GALLERY_SAMPLES_PER_CLASS thumbnails at GALLERY_THUMBNAIL_PX — a
-    glance at the dataset, not a browsable gallery of it. Classes are
-    ordered as encountered in the archive, which is the folder order the
-    uploader already sees."""
+    by the Data page, so this is at most MAX_GALLERY_IMAGES thumbnails at
+    GALLERY_THUMBNAIL_PX. Labels are ordered as encountered in the archive,
+    which is the folder order the uploader already sees. `classes_total` is
+    recorded only when there are more labels than are shown."""
     classes = [
         {"label": label, "samples": items} for label, items in samples.items() if items
     ]
     if not classes:
         return None
-    return {
+    chart: Chart = {
         "key": "image_gallery",
         "type": "gallery",
         "title": "Sample images",
         "classes": classes,
     }
+    if classes_total > MAX_GALLERY_IMAGES:
+        chart["classes_total"] = classes_total
+    return chart
 
 
 # --- Time series (R4.5, FR-4.1) ---------------------------------------------
@@ -554,7 +559,9 @@ Opener = Callable[[], ContextManager[BinaryIO]]
 
 
 @contextmanager
-def _media_entries(path: Path, extensions: set[str]) -> Iterator[Iterator[tuple[str, Opener]]]:
+def _media_entries(
+    path: Path, extensions: set[str], skip_folder: str | None = None
+) -> Iterator[Iterator[tuple[str, Opener]]]:
     """The files a profiler should look at, as (name, opener) pairs.
 
     A `.zip` yields each member whose extension is in `extensions`; anything
@@ -571,7 +578,8 @@ def _media_entries(path: Path, extensions: set[str]) -> Iterator[Iterator[tuple[
             for info in zf.infolist():
                 if info.is_dir():
                     continue
-                if PurePosixPath(info.filename).suffix.lower() not in extensions:
+                entry = PurePosixPath(info.filename)
+                if entry.suffix.lower() not in extensions or skip_folder in entry.parts[:-1]:
                     continue
                 # ZipExtFile is a binary stream; zipfile types it as IO[bytes].
                 yield info.filename, cast(Opener, partial(zf.open, info))
@@ -586,7 +594,40 @@ def _stream_md5(stream: BinaryIO) -> str:
     return digest.hexdigest()
 
 
-def profile_images(path: Path) -> tuple[dict[str, Any], list[Finding], list[Chart]]:
+def _gallery_samples(entries: Iterator[tuple[str, Opener]]) -> tuple[GallerySamples, int]:
+    """Thumbnails dealt round-robin across labels, so a rare class is not crowded
+    out, and the number of labels seen. Reads names for every entry and bytes
+    only for the ones it tries."""
+    by_label: dict[str, list[tuple[str, Opener]]] = {}
+    for name, opener in entries:
+        by_label.setdefault(class_label(name), []).append((name, opener))
+
+    samples: GallerySamples = {label: [] for label in by_label}
+    waiting = {label: iter(files) for label, files in by_label.items()}
+    total = decodes = 0
+    for _ in range(MAX_GALLERY_SAMPLES_PER_CLASS):
+        for label, files in waiting.items():
+            if total >= MAX_GALLERY_IMAGES:
+                return samples, len(by_label)
+            for name, opener in islice(files, MAX_GALLERY_ATTEMPTS):
+                if decodes >= MAX_GALLERY_DECODES:
+                    return samples, len(by_label)
+                decodes += 1
+                try:
+                    with opener() as fh:
+                        thumbnail = thumbnail_data_uri(fh.read())
+                except Exception:  # noqa: BLE001 — unreadable member, try the next
+                    continue
+                if thumbnail is not None:
+                    samples[label].append({"name": name, "thumbnail_png": thumbnail})
+                    total += 1
+                    break
+    return samples, len(by_label)
+
+
+def profile_images(
+    path: Path, skip_folder: str | None = None
+) -> tuple[dict[str, Any], list[Finding], list[Chart]]:
     """Profile an image-folder zip, or a single image file."""
     from PIL import Image
 
@@ -596,10 +637,9 @@ def profile_images(path: Path) -> tuple[dict[str, Any], list[Finding], list[Char
     modes: dict[str, int] = {}
     corrupted: list[str] = []
     hashes: dict[str, list[str]] = {}
-    gallery: GallerySamples = {}
     profiled = 0
 
-    with _media_entries(path, IMAGE_EXTENSIONS) as entries:
+    with _media_entries(path, IMAGE_EXTENSIONS, skip_folder) as entries:
         for name, opener in entries:
             if profiled >= MAX_PROFILED_IMAGES:
                 break
@@ -615,14 +655,6 @@ def profile_images(path: Path) -> tuple[dict[str, Any], list[Finding], list[Char
                     img.verify()
                 widths.append(width)
                 heights.append(height)
-                label = class_label(name)
-                bucket = gallery.get(label)
-                if bucket is None and len(gallery) < MAX_GALLERY_CLASSES:
-                    bucket = gallery.setdefault(label, [])
-                if bucket is not None and len(bucket) < MAX_GALLERY_SAMPLES_PER_CLASS:
-                    thumbnail = thumbnail_data_uri(data)
-                    if thumbnail is not None:
-                        bucket.append({"name": name, "thumbnail_png": thumbnail})
             except Exception:  # noqa: BLE001 — any decode failure = corrupted
                 corrupted.append(name)
 
@@ -655,7 +687,10 @@ def profile_images(path: Path) -> tuple[dict[str, Any], list[Finding], list[Char
                 list(modes.keys()), [float(v) for v in modes.values()],
             )
         )
-    gallery_chart = image_gallery_chart(gallery)
+    # A second pass over every name: the statistics above stop at
+    # MAX_PROFILED_IMAGES, which in archive order can miss whole folders.
+    with _media_entries(path, IMAGE_EXTENSIONS, skip_folder) as entries:
+        gallery_chart = image_gallery_chart(*_gallery_samples(entries))
     if gallery_chart is not None:
         charts.append(gallery_chart)
     return summary, findings, charts

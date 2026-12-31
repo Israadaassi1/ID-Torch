@@ -1,7 +1,8 @@
 """IR schema + layer registry.
 
 v1 scope: sequential chains of the supported layer set (docs/01-srs.md
-Appendix A), plus composite Sequential/Residual/Concat blocks (R4.6):
+Appendix A), plus the two-input `TransformerDecoderLayer`, the `Slice`
+tensor op, and composite Sequential/Residual/Concat blocks (R4.6):
 `Add`/`Concat` nodes may take 2+ inputs, letting a branch split off an
 earlier node and merge back later (a ResNet-style skip connection, or a
 channel-concat block). Plus the opaque `Custom` node (R4.6, FR-5.4): a
@@ -91,7 +92,24 @@ class ModelIR(BaseModel):
                         f"Node {node.id!r} (Custom) has an implausibly long class_name."
                     )
 
-            if node.type in MERGE_LAYER_TYPES:
+            if node.type == SLICE_LAYER_TYPE:
+                _check_slice(node)
+
+            if node.type in INPUT_ROLES:
+                roles = INPUT_ROLES[node.type]
+                if len(node.inputs) != len(roles) or len(set(node.inputs)) != len(roles):
+                    raise IrValidationError(
+                        f"Node {node.id!r} ({node.type}) needs exactly {len(roles)} different "
+                        f"inputs, in this order: {', '.join(roles)}."
+                    )
+                unknown_inputs = [i for i in node.inputs if i not in declared]
+                if unknown_inputs:
+                    raise IrValidationError(
+                        f"Node {node.id!r} inputs {unknown_inputs} are not declared "
+                        "before it (use an Identity node to name the model input as "
+                        "a branch)."
+                    )
+            elif node.type in MERGE_LAYER_TYPES:
                 # A merge node always combines already-computed branches —
                 # "the raw model input" isn't one of `declared`, by design:
                 # give it an explicit Identity(inputs=[]) node and reference
@@ -135,6 +153,22 @@ class ModelIR(BaseModel):
         describes the model's structure but not all of its implementation.
         Codegen refuses such an IR, and the source stays authoritative."""
         return any(node.type == CUSTOM_LAYER_TYPE for node in self.nodes)
+
+
+def _check_slice(node: LayerNode) -> None:
+    """Codegen writes these into the source as they are, so they are checked
+    here as well as against the incoming shape."""
+    dim, start, length = (node.params[name] for name in ("dim", "start", "length"))
+    if not (
+        all(type(v) is int for v in (dim, start, length))
+        and 0 <= dim <= 3
+        and start >= 0
+        and length >= 1
+    ):
+        raise IrValidationError(
+            f"Node {node.id!r} (Slice) needs whole numbers: dim from 0 to 3, start 0 or "
+            f"more, length 1 or more (got dim={dim!r}, start={start!r}, length={length!r})."
+        )
 
 
 class LayerSpec(BaseModel):
@@ -206,20 +240,23 @@ LAYER_SPECS: dict[str, LayerSpec] = {
     # adds 1 for the real batched tensor, the same convention Flatten's
     # start_dim already uses.
     "Concat": LayerSpec(required=["dim"]),
-    # TransformerDecoderLayer (R4.6) is deliberately NOT in this set: its
-    # real forward signature is `forward(tgt, memory, ...)` — a second
-    # "memory" input from an *encoder*, playing a different role than tgt
-    # (cross-attention, not a same-shape combine). `Add`/`Concat` above
-    # solve the merge-two-branches case (residual/concat blocks) but don't
-    # help here: this needs a real two-role multi-input node type, not a
-    # generic combine op, which is a separate, not-yet-built piece. Five of
-    # the six missing Appendix A layers landed, plus composite merge blocks;
-    # this is what's left for the opaque/general-DAG follow-up.
+    # Two inputs in fixed roles, see INPUT_ROLES.
+    "TransformerDecoderLayer": LayerSpec(
+        required=["d_model", "nhead"], optional=["dim_feedforward", "dropout"]
+    ),
+    # `x[:, start:start+length]`: like Add/Concat a plain tensor op, not an
+    # nn.Module. `dim` is counted without the batch dimension, as for Concat.
+    "Slice": LayerSpec(required=["dim", "start", "length"]),
 }
 
 # Layer types that merge 2+ branches back together instead of taking exactly
 # one input — see validate_structure and the comment on LAYER_SPECS["Add"].
 MERGE_LAYER_TYPES = {"Add", "Concat"}
+
+# Layer types whose inputs are not interchangeable: `inputs[i]` plays role i.
+INPUT_ROLES: dict[str, tuple[str, ...]] = {"TransformerDecoderLayer": ("target", "memory")}
+
+SLICE_LAYER_TYPE = "Slice"
 
 CUSTOM_LAYER_TYPE = "Custom"
 
@@ -233,4 +270,10 @@ CUSTOM_CLASS_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]
 # throughout the platform, which PyTorch does not default to) — forced at
 # codegen time, not a user-configurable IR param, and stripped back out
 # when re-parsing generated code so it never becomes an "unknown param".
-FORCE_BATCH_FIRST = {"LSTM", "GRU", "MultiheadAttention", "TransformerEncoderLayer"}
+FORCE_BATCH_FIRST = {
+    "LSTM",
+    "GRU",
+    "MultiheadAttention",
+    "TransformerEncoderLayer",
+    "TransformerDecoderLayer",
+}

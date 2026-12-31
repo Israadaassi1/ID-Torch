@@ -31,10 +31,10 @@ snippets and the prediction inspector (R1.1). Before that, every method
 process — the second half of docs/11-remaining-roadmap.md finding #1.
 """
 
-import asyncio
 import json
 import subprocess
 import sys
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -42,8 +42,9 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from studio_api import sandbox_runner
+from studio_api.errors import ApiError
 from studio_api.explain.explain_script import EXPLAIN_SCRIPT
-from studio_api.jobs.runtime import JobContext, job_handler
+from studio_api.jobs.runtime import JobCancelled, JobContext, job_handler
 from studio_api.mlmodels.service import load_snapshot
 from studio_api.models import (
     Dataset,
@@ -56,6 +57,7 @@ from studio_api.models import (
 )
 from studio_api.settings import get_settings
 from studio_api.storage import service as storage
+from studio_api.training.trainers import refuse_per_region, refuse_seq2seq
 
 TABULAR_METHODS = {"permutation_importance", "shap", "embedding_projection"}
 IMAGE_METHODS = {
@@ -75,12 +77,14 @@ METHODS_BY_MODALITY = {
 MAX_STDERR_CHARS = 2000
 
 
-def _run_explain_script(workspace: Path, inputs: dict[str, Any]) -> dict[str, Any]:
+def _run_explain_script(
+    workspace: Path, inputs: dict[str, Any], cancel: threading.Event | None = None
+) -> dict[str, Any]:
     """Run one explanation in a sandboxed subprocess and return its result.
 
-    Blocking on purpose — the caller hands it to `asyncio.to_thread`, exactly
-    as it did when this was in-process compute. Unlike the trainer there is
-    no progress to stream, so a plain `subprocess.run` with a timeout is
+    Blocking on purpose — the caller hands it to `JobContext.run_in_thread`,
+    which sets `cancel` if the job is cancelled. Unlike the trainer there is
+    no progress to stream, so `sandbox_runner.run` with a timeout is
     enough; the timeout is new (in-process compute could previously hang the
     worker indefinitely) and sits below the 30-minute staleness window
     `jobs/service.py::reap_stale_jobs` uses, so a hung explanation fails as
@@ -90,7 +94,7 @@ def _run_explain_script(workspace: Path, inputs: dict[str, Any]) -> dict[str, An
     launch = sandbox_runner.resolve_launch(workspace, [sys.executable, "explain_runner.py"])
     timeout = get_settings().explain_timeout_seconds
     try:
-        proc = sandbox_runner.run(launch, timeout=timeout)
+        proc = sandbox_runner.run(launch, timeout=timeout, cancel=cancel)
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError(f"explanation timed out after {timeout}s") from exc
 
@@ -115,6 +119,8 @@ async def compute_explanation(ctx: JobContext) -> None:
     engine, sessions = _sessions()
     try:
         await _run(ctx, sessions, explanation_id)
+    except JobCancelled:
+        raise  # jobs/abandoned.py closes out the explanation
     except Exception as exc:  # noqa: BLE001 — record failure on the explanation
         async with sessions() as session:
             explanation = await session.get(Explanation, explanation_id)
@@ -159,6 +165,16 @@ async def _run(
             await session.commit()
             return
 
+        try:  # queued before the router refused these
+            refuse_per_region(dataset_version.schema_info, "Explanation")
+            await refuse_seq2seq(session, registry_version.model_version_id, "Explanation")
+        except ApiError as exc:
+            explanation.status = ExplanationStatus.failed
+            explanation.error = exc.message
+            session.add(explanation)
+            await session.commit()
+            return
+
         method = explanation.method
         modality = dataset.modality or Modality.tabular
         valid_methods = METHODS_BY_MODALITY.get(modality)
@@ -186,12 +202,14 @@ async def _run(
             (dataset_version.schema_info or {}).get("label_column") or "label"
         )
 
+    from studio_api.datasets.ingest import download_file
+
     with sandbox_runner.workspace() as workspace:
         for path, content in files.items():
             target = workspace / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
-        await storage.download_to("runs", checkpoint_key, str(workspace / "checkpoint.pt"))
+        await download_file(ctx, "runs", checkpoint_key, workspace / "checkpoint.pt")
 
         inputs: dict[str, Any] = {
             "modality": modality.value,
@@ -208,19 +226,22 @@ async def _run(
 
             await _fetch_dataset_text(dataset_version, workspace / "data.jsonl")
             vocab_key = checkpoint_key.rsplit("/", 1)[0] + "/vocab.json"
-            await storage.download_to("runs", vocab_key, str(workspace / "vocab.json"))
+            await download_file(ctx, "runs", vocab_key, workspace / "vocab.json")
             inputs |= {"seq_len": int((input_shape or [32])[0])}
         else:
             keys = await storage.list_keys("datasets", dataset_version.storage_prefix)
             csv_keys = [k for k in keys if k.endswith(".csv")]
             if not csv_keys:
                 raise ValueError("explanation requires a tabular dataset version")
-            await storage.download_to("datasets", csv_keys[0], str(workspace / "data.csv"))
+            await download_file(ctx, "datasets", csv_keys[0], workspace / "data.csv")
             inputs |= {"label_column": label_column}
 
-        result = await asyncio.to_thread(_run_explain_script, workspace, inputs)
+        result = await ctx.run_in_thread(
+            lambda cancel: _run_explain_script(workspace, inputs, cancel)
+        )
 
     async with sessions() as session:
+        await ctx.check_cancelled_in(session)
         explanation = await session.get(Explanation, explanation_id)
         assert explanation is not None
         explanation.status = ExplanationStatus.ready

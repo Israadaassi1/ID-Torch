@@ -19,6 +19,8 @@ from studio_api.models import (
     Comment,
     CommentTarget,
     Dataset,
+    MlModel,
+    ModelVersion,
     RegistryModel,
     RegistryVersion,
     Role,
@@ -186,7 +188,7 @@ async def _check_references(
     session: AsyncSession, project_id: uuid.UUID, body: CreateCommentRequest
 ) -> None:
     """The ids in the body must point inside this project. A code_file target
-    (the web app sends a model version id) is not checked."""
+    is a model version id (the code viewer on the models page)."""
     owner: uuid.UUID | None = None
     if body.target_type == CommentTarget.run:
         run = await session.get(Run, body.target_id)
@@ -198,7 +200,13 @@ async def _check_references(
         version = await session.get(RegistryVersion, body.target_id)
         model = await session.get(RegistryModel, version.registry_model_id) if version else None
         owner = model.project_id if model else None
-    if body.target_type != CommentTarget.code_file and owner != project_id:
+    elif body.target_type == CommentTarget.code_file:
+        code_version = await session.get(ModelVersion, body.target_id)
+        ml_model = (
+            await session.get(MlModel, code_version.ml_model_id) if code_version else None
+        )
+        owner = ml_model.project_id if ml_model else None
+    if owner != project_id:
         raise ApiError("resource.not_found", "Comment target not found.", 404)
 
     if body.parent_id is not None:

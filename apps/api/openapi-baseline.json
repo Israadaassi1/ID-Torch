@@ -1723,7 +1723,7 @@
       "required": true,
       "schema": {
        "type": "string",
-       "pattern": "^[a-zA-Z0-9_\\-]{1,80}$",
+       "maxLength": 300,
        "title": "Chart Key"
       }
      }
@@ -5292,6 +5292,50 @@
     }
    }
   },
+  "/api/v1/hpo-studies/{study_id}/retry": {
+   "post": {
+    "tags": [
+     "hpo"
+    ],
+    "summary": "Retry Study",
+    "description": "Runs what a failed sweep is still missing. Completed and pruned trials\nare kept and count; failed ones stay as history and are made up.",
+    "operationId": "retry_study_api_v1_hpo_studies__study_id__retry_post",
+    "parameters": [
+     {
+      "name": "study_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Study Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/StudyResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/hpo-studies/{study_id}/promote": {
    "post": {
     "tags": [
@@ -7501,6 +7545,32 @@
        }
       ],
       "title": "Model Version Id"
+     },
+     "max_trial_seconds": {
+      "anyOf": [
+       {
+        "type": "integer",
+        "maximum": 604800.0,
+        "minimum": 1.0
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Trial Seconds"
+     },
+     "max_trial_memory_mb": {
+      "anyOf": [
+       {
+        "type": "integer",
+        "maximum": 10000000.0,
+        "minimum": 16.0
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Trial Memory Mb"
      }
     },
     "type": "object",
@@ -7828,6 +7898,17 @@
       "type": "string",
       "format": "date-time",
       "title": "Created At"
+     },
+     "out_of_date": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Out Of Date"
      }
     },
     "type": "object",
@@ -8818,6 +8899,16 @@
          "type": "number"
         },
         "type": "array"
+       },
+       {
+        "items": {
+         "items": {
+          "items": {},
+          "type": "array"
+         },
+         "type": "array"
+        },
+        "type": "array"
        }
       ],
       "title": "Inputs"
@@ -8949,6 +9040,17 @@
        }
       ],
       "title": "Heatmap Png"
+     },
+     "output_text": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Output Text"
      },
      "tokens": {
       "anyOf": [

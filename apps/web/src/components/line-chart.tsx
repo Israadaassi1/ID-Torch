@@ -98,12 +98,23 @@ export function LineChart({
         {chartSummary(series, valueFormat, xFormat)}
       </p>
       <div className="mt-1 flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-        <div className="flex flex-wrap gap-x-4 gap-y-1">
+        <div className="gap-x-4 gap-y-1" style={{ display: "flex", flexWrap: "wrap", columnGap: 16 }}>
           {series.map((s, i) => (
-            <span key={s.label} className="flex items-center gap-1.5 text-xs text-fg-secondary">
+            <span
+              key={s.label}
+              className="text-xs text-fg-secondary"
+              style={{ display: "flex", alignItems: "center", gap: 6 }}
+            >
               <span
-                className="inline-block size-2 rounded-full"
-                style={{ background: SERIES_COLORS[i % SERIES_COLORS.length] }}
+                className="rounded-full"
+                style={{
+                  // Sized and coloured inline too: the printed report has no stylesheet.
+                  display: "inline-block",
+                  width: 8,
+                  height: 8,
+                  printColorAdjust: "exact",
+                  background: SERIES_COLORS[i % SERIES_COLORS.length],
+                }}
               />
               {s.label}
             </span>
@@ -115,6 +126,7 @@ export function LineChart({
           </span>
           <button
             type="button"
+            data-doc-ui
             onClick={() => void exportPng()}
             className="text-[10px] text-fg-muted hover:text-fg-secondary"
           >
@@ -149,7 +161,7 @@ function DataTable({
 }) {
   const table = chartTable(series);
   return (
-    <details className="mt-2 text-xs text-fg-muted">
+    <details data-doc-ui className="mt-2 text-xs text-fg-muted">
       <summary className="cursor-pointer select-none hover:text-fg-secondary">
         View data as table
       </summary>

@@ -1,4 +1,12 @@
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+// This page is rendered on the server, where the same-origin build's empty
+// NEXT_PUBLIC_API_URL is no address: the compose stack names the API instead.
+function apiUrl(): string {
+  return (
+    process.env.STUDIO_API_INTERNAL_URL ||
+    process.env.NEXT_PUBLIC_API_URL ||
+    "http://localhost:8000"
+  );
+}
 
 type ReadyResponse = {
   status: string;
@@ -7,7 +15,7 @@ type ReadyResponse = {
 
 async function getReadiness(): Promise<ReadyResponse | null> {
   try {
-    const res = await fetch(`${API_URL}/api/v1/health/ready`, {
+    const res = await fetch(`${apiUrl()}/api/v1/health/ready`, {
       cache: "no-store",
     });
     if (!res.ok) return null;

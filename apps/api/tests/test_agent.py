@@ -1018,9 +1018,8 @@ async def test_an_existing_conversation_is_repaired_on_the_way_out(
         )
         assert r.status_code == 200, r.text
         sent = _result_blocks(scripted_llm["requests"][0])
-        assert [b["content"] for b in sent] == (
-            ["toolu_old"] if case == "misordered" else []
-        )
+        # A cutoff that had parted the call from its result is read from the call.
+        assert [b["content"] for b in sent] == ["toolu_old"]
 
 
 @pytest.mark.parametrize("second", ["approve", "reject"])

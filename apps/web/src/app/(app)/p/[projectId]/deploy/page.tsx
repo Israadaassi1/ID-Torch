@@ -48,6 +48,8 @@ export default function DeployPage() {
         void queryClient.invalidateQueries({ queryKey: ["deployments", projectId] });
         void queryClient.invalidateQueries({ queryKey: ["registry-versions"] });
         void queryClient.invalidateQueries({ queryKey: ["alerts", projectId] });
+        // A report's narrative is filled in after the report is first shown.
+        void queryClient.invalidateQueries({ queryKey: ["drift-reports"] });
         // The failed-redeploy banner and export details read the builds.
         void queryClient.invalidateQueries({ queryKey: ["deployment-builds"] });
       }
@@ -792,7 +794,7 @@ function DeploymentCard({
         {serving && tryOut && <TryEndpoint slug={deployment.slug} apiKey={key} />}
         {serving && driftOpen && (
           <div className="overflow-x-auto break-words">
-            <DriftPanel deploymentId={deployment.id} />
+            <DriftPanel deploymentId={deployment.id} samplingRate={deployment.sampling_rate} />
           </div>
         )}
         {serving && (

@@ -59,7 +59,8 @@ def image_classification_cnn(
 def segmentation_fcn(
     input_shape: list[int] | None = None, num_classes: int = 2
 ) -> ModelIR:
-    """A fully-convolutional encoder/decoder for dense per-pixel labels:
+    """A fully-convolutional encoder/decoder for dense per-pixel labels, trained
+    from scratch (there are no pretrained weights):
     the output is (num_classes, H, W) — one logit per class per pixel at the
     input resolution — not a single per-image label.
 
@@ -148,6 +149,51 @@ def segmentation_fcn(
         ],
         output="head",
     )
+
+
+def object_detection_grid(
+    input_shape: list[int] | None = None, num_classes: int = 3
+) -> ModelIR:
+    """A small anchor-free grid detector, trained from scratch (there are no
+    pretrained weights). The output is (5 + num_classes, H/8, W/8): for each
+    cell an objectness logit, the box centre within the cell, the box size as a
+    share of the image, and one score per class. See the detection trainer."""
+    shape = input_shape or [3, 64, 64]
+    channels, height, width = shape
+    if height % 8 or width % 8:
+        raise ApiError(
+            "validation.failed",
+            f"object_detection_grid needs height and width divisible by 8 (got {height}x{width}).",
+            422,
+        )
+    nodes: list[LayerNode] = []
+    previous: list[str] = []
+    widths = [channels, 16, 32, 64, 64]
+    for i, (c_in, c_out) in enumerate(zip(widths, widths[1:], strict=False), start=1):
+        nodes += [
+            LayerNode(
+                id=f"conv{i}", type="Conv2d",
+                params={"in_channels": c_in, "out_channels": c_out, "kernel_size": 3,
+                        "padding": 1},
+                inputs=previous,
+            ),
+            LayerNode(id=f"bn{i}", type="BatchNorm2d", params={"num_features": c_out},
+                      inputs=[f"conv{i}"]),
+            LayerNode(id=f"act{i}", type="ReLU", inputs=[f"bn{i}"]),
+        ]
+        previous = [f"act{i}"]
+        if i < len(widths) - 1:  # three pools: one cell per 8x8 pixels
+            nodes.append(LayerNode(id=f"pool{i}", type="MaxPool2d",
+                                   params={"kernel_size": 2}, inputs=previous))
+            previous = [f"pool{i}"]
+    nodes.append(
+        LayerNode(
+            id="head", type="Conv2d",
+            params={"in_channels": widths[-1], "out_channels": 5 + num_classes, "kernel_size": 1},
+            inputs=previous,
+        )
+    )
+    return ModelIR(name="GridDetector", input_shape=shape, nodes=nodes, output="head")
 
 
 def tabular_mlp(num_features: int = 20, num_outputs: int = 2) -> ModelIR:
@@ -269,6 +315,58 @@ def text_classification_transformer(
                     output="head")
 
 
+def seq2seq_transformer(
+    vocab_size: int = 5000,
+    src_len: int = 32,
+    tgt_len: int = 32,
+    embed_dim: int = 128,
+    nhead: int = 4,
+) -> ModelIR:
+    """Encoder-decoder for text to text. One input of src_len + tgt_len token
+    ids (the source, then the target so far), one score per target position and
+    word.
+
+    The attention layers have no notion of order, so the source embeddings go
+    through a 1x1 convolution over the positions, which mixes them by where they
+    are. The decoder needs no such layer: its causal mask lets it tell the
+    positions apart, and mixing positions there would show it later words.
+    """
+    if src_len < 1 or tgt_len < 1:
+        raise ApiError("validation.failed", "src_len and tgt_len must be at least 1.", 422)
+    layer = {"d_model": embed_dim, "nhead": nhead, "dim_feedforward": embed_dim * 2}
+    embedding = {"num_embeddings": vocab_size, "embedding_dim": embed_dim}
+    return ModelIR(
+        name="Seq2SeqTransformer",
+        input_shape=[src_len + tgt_len],
+        nodes=[
+            LayerNode(id="src", type="Slice", params={"dim": 0, "start": 0, "length": src_len}),
+            LayerNode(id="src_emb", type="Embedding", params=embedding, inputs=["src"]),
+            LayerNode(
+                id="src_pos", type="Conv1d",
+                params={"in_channels": src_len, "out_channels": src_len, "kernel_size": 1},
+                inputs=["src_emb"],
+            ),
+            LayerNode(id="encoder", type="TransformerEncoderLayer", params=layer,
+                      inputs=["src_pos"]),
+            LayerNode(
+                id="tgt", type="Slice",
+                params={"dim": 0, "start": src_len, "length": tgt_len},
+            ),
+            LayerNode(id="tgt_emb", type="Embedding", params=embedding, inputs=["tgt"]),
+            # No dropout: the decoder reads its position off the words before
+            # it, and dropout there stops it learning to count.
+            LayerNode(id="decoder", type="TransformerDecoderLayer",
+                      params={**layer, "dropout": 0.0}, inputs=["tgt_emb", "encoder"]),
+            LayerNode(
+                id="head", type="Linear",
+                params={"in_features": embed_dim, "out_features": vocab_size},
+                inputs=["decoder"],
+            ),
+        ],
+        output="head",
+    )
+
+
 def audio_classification_cnn(
     n_mels: int = 64, frames: int = 101, num_classes: int = 10
 ) -> ModelIR:
@@ -338,12 +436,28 @@ def build_template(
             seg_shape if isinstance(seg_shape, list) else None,
             int(seg_classes) if isinstance(seg_classes, int) else 2,
         )
+    if template == "object_detection_grid":
+        det_shape = params.get("input_shape")
+        det_classes = params.get("num_classes", 3)
+        return object_detection_grid(
+            det_shape if isinstance(det_shape, list) else None,
+            int(det_classes) if isinstance(det_classes, int) else 3,
+        )
     if template == "audio_classification_cnn":
         audio = {k: v for k, v in params.items() if isinstance(v, int)}
         return audio_classification_cnn(
             n_mels=audio.get("n_mels", 64),
             frames=audio.get("frames", 101),
             num_classes=audio.get("num_classes", 10),
+        )
+    if template == "seq2seq_transformer":
+        sizes = {k: v for k, v in params.items() if isinstance(v, int)}
+        return seq2seq_transformer(
+            vocab_size=sizes.get("vocab_size", 5000),
+            src_len=sizes.get("src_len", 32),
+            tgt_len=sizes.get("tgt_len", 32),
+            embed_dim=sizes.get("embed_dim", 128),
+            nhead=sizes.get("nhead", 4),
         )
     if template == "tabular_mlp":
         num_features = params.get("num_features", 20)
@@ -380,7 +494,9 @@ def build_template(
 TEMPLATES = [
     "audio_classification_cnn",
     "image_classification_cnn",
+    "object_detection_grid",
     "segmentation_fcn",
+    "seq2seq_transformer",
     "tabular_mlp",
     "tabular_regression_mlp",
     "text_classification_transformer",

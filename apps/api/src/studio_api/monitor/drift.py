@@ -4,36 +4,49 @@ Population Stability Index (PSI) per input feature: recent prediction
 inputs vs the training-distribution baseline (the dataset the deployed
 version was trained on). Severity thresholds follow the common PSI bands
 (<0.1 stable, 0.1-0.25 moderate, >0.25 significant). A warning+ report
-raises an alert with a key-gated AI recommendation."""
+raises an alert, which gets an AI explanation after it is stored and sent."""
 
+import csv
+import io
+import logging
 import math
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from studio_api.email import send_email
 from studio_api.events.service import emit
 from studio_api.jobs.runtime import JobContext, job_handler
 from studio_api.models import (
-    Alert,
     AlertSeverity,
     Deployment,
     DriftReport,
     DriftSeverity,
     PredictionLog,
-    Project,
     RegistryVersion,
-    User,
+    Run,
+)
+from studio_api.monitor.serving_alerts import (
+    SUPPRESS_REPEAT_WITHIN,
+    AlertRule,
+    explain_alert,
+    raise_alert,
 )
 
 PSI_WARNING = 0.1
 PSI_CRITICAL = 0.25
 N_BINS = 10
 MIN_RECENT = 20  # need enough recent samples to be meaningful
+# Missing and out-of-range values: the rise of a feature's share over the
+# training data, in absolute terms.
+SHARE_RISE_WARNING = 0.05
+SHARE_RISE_CRITICAL = 0.25
+MIN_BAD_REQUESTS = 3  # one or two bad requests, however large, are not a trend
+
+logger = logging.getLogger("studio.monitor")
 
 
 def _bins(values: list[float], n: int = N_BINS) -> list[float]:
@@ -164,11 +177,142 @@ def data_quality_report(
     return {"error_rate": round(error_rate, 4), "out_of_range_rate": per_feature}
 
 
+def bad_value_shares(
+    rows: Sequence[tuple[Any, bool]],
+    width: int,
+    sampling_rate: float,
+    is_bad: Callable[[int, Any], bool],
+) -> tuple[list[float], list[int], int] | None:
+    """Per feature: the share of live samples whose value `is_bad(feature, value)`,
+    how many separate requests had one, and the number of samples seen.
+    `rows` is (inputs, is_error). Errors are always logged and successes only at
+    `sampling_rate`, so each success stands for 1/rate requests. None when
+    successes were not logged at all, or nothing has this model's width."""
+    if sampling_rate <= 0:
+        return None
+    requests = [0] * width
+    weights = [0.0] * width
+    total = 0.0
+    samples = 0
+    for inputs, is_error in rows:
+        if not isinstance(inputs, list) or not inputs:
+            continue
+        weight = 1.0 if is_error else 1.0 / min(sampling_rate, 1.0)
+        bad_here: set[int] = set()
+        for sample in inputs if isinstance(inputs[0], list) else [inputs]:
+            if len(sample) != width:
+                continue
+            total += weight
+            samples += 1
+            for i, value in enumerate(sample):
+                if is_bad(i, value):
+                    bad_here.add(i)
+                    weights[i] += weight
+        for i in bad_here:
+            requests[i] += 1
+    if not samples:
+        return None
+    return [w / total for w in weights], requests, samples
+
+
+def missing_shares(
+    rows: Sequence[tuple[Any, bool]], width: int, sampling_rate: float
+) -> tuple[list[float], list[int], int] | None:
+    """Missing or non-finite values, which the log keeps as null."""
+    return bad_value_shares(rows, width, sampling_rate, lambda _, value: value is None)
+
+
+def _share_rule(
+    kind: str,
+    what: str,
+    columns: list[str],
+    baseline: list[float],
+    live: list[float],
+    requests: list[int],
+    samples: int,
+) -> AlertRule | None:
+    if samples < MIN_RECENT:
+        return None
+    risen = [
+        (after - before, name, before, after)
+        for name, before, after, count in zip(columns, baseline, live, requests, strict=True)
+        if after - before > SHARE_RISE_WARNING and count >= MIN_BAD_REQUESTS
+    ]
+    if not risen:
+        return None
+    risen.sort(reverse=True)
+    details = "; ".join(
+        f"{name}: {after:.0%} now against {before:.0%} in training"
+        for _, name, before, after in risen[:10]
+    )
+    more = f" (and {len(risen) - 10} more features)" if len(risen) > 10 else ""
+    return AlertRule(
+        kind=kind,
+        title=f"{kind}: {len(risen)} feature(s), up to {risen[0][0]:.0%} above training"[:200],
+        body_md=f"{what} across {samples} logged samples. {details}{more}.",
+        severity=(
+            AlertSeverity.critical if risen[0][0] >= SHARE_RISE_CRITICAL else AlertSeverity.warning
+        ),
+    )
+
+
+def missing_values_rule(
+    columns: list[str],
+    baseline: list[float],
+    live: list[float],
+    requests: list[int],
+    samples: int,
+) -> AlertRule | None:
+    """FR-14.3: features missing clearly more often now than in training."""
+    return _share_rule(
+        "Missing input values",
+        "Missing or non-finite values rose over the training data",
+        columns, baseline, live, requests, samples,
+    )
+
+
+def out_of_range_rule(
+    columns: list[str], live: list[float], requests: list[int], samples: int
+) -> AlertRule | None:
+    """FR-14.3: features often outside the training data's [min, max], where
+    the training share is zero by definition."""
+    return _share_rule(
+        "Out-of-range input values",
+        "Values outside the training minimum and maximum appeared",
+        columns, [0.0] * len(columns), live, requests, samples,
+    )
+
+
+def read_table(text: str, columns: list[str]) -> tuple[list[list[float]], list[float]]:
+    """The complete rows of the training CSV, and each column's missing share
+    over all rows. In a numeric column whatever is not a finite number
+    ("", "NA", "nan", ...) is missing."""
+    rows: list[list[float]] = []
+    missing = [0] * len(columns)
+    total = 0
+    for row in csv.DictReader(io.StringIO(text)):
+        total += 1
+        values: list[float] = []
+        for i, column in enumerate(columns):
+            try:
+                value = float(row[column])
+            except (TypeError, ValueError, KeyError):
+                value = math.nan
+            if math.isfinite(value):
+                values.append(value)
+            else:
+                missing[i] += 1
+        if len(values) == len(columns):
+            rows.append(values)
+    return rows, [m / total if total else 0.0 for m in missing]
+
+
 def flatten_argmax(predictions: Sequence[Any]) -> list[int]:
     """Each `PredictionLog.prediction` dict's `argmax` is one int per sample
     in that call's batch (never a bare scalar — `inference.predict` always
     unsqueezes to a batch of at least 1). Flattens across rows and tolerates
-    the field being absent (older logs, or a non-classification response)."""
+    the field being absent (older logs, or a non-classification response), and
+    nested argmaxes (a sequence per sample)."""
     out: list[int] = []
     for prediction in predictions:
         if not isinstance(prediction, dict):
@@ -176,10 +320,13 @@ def flatten_argmax(predictions: Sequence[Any]) -> list[int]:
         argmax = prediction.get("argmax")
         if argmax is None:
             continue
-        if isinstance(argmax, list):
-            out.extend(int(x) for x in argmax)
-        else:
-            out.append(int(argmax))
+        stack = [argmax]
+        while stack:
+            value = stack.pop()
+            if isinstance(value, list):
+                stack.extend(reversed(value))
+            elif value is not None:
+                out.append(int(value))
     return out
 
 
@@ -195,25 +342,15 @@ def prediction_drift_report(prior: Sequence[Any], recent: Sequence[Any]) -> dict
     return {"psi": round(score, 4), "severity": severity_for(score).value}
 
 
-class DriftRecommendation(BaseModel):
-    summary: str = Field(description="One or two sentences: what drifted and the risk")
-    recommended_action: str = Field(
-        description="Concrete next step (retrain, investigate feature X, etc.)"
-    )
-
-
-SYSTEM_PROMPT = """You are the monitoring analyst inside ID-Torch. Input drift was \
-detected on a deployed model. Explain it and recommend an action, grounded strictly in \
-the per-feature PSI values provided. Do not invent feature names. Be concise."""
-
-
-async def _baseline_inputs(
+async def _baseline(
     session: AsyncSession, deployment: Deployment
-) -> list[list[float]] | None:
+) -> tuple[list[str], list[list[float]], list[float]] | None:
     """Reconstruct the training feature distribution from the dataset the
-    deployed version trained on. v1 tabular: read the dataset CSV columns."""
+    deployed version trained on. v1 tabular: read the dataset CSV columns.
+    Returns (columns, complete rows, missing share per column)."""
     from studio_api.models import DatasetVersion
     from studio_api.storage import service as storage
+    from studio_api.training.trainers import is_seq2seq
 
     registry_version = await session.get(RegistryVersion, deployment.registry_version_id)
     if registry_version is None or registry_version.dataset_version_id is None:
@@ -222,8 +359,20 @@ async def _baseline_inputs(
     if dataset_version is None:
         return None
 
+    # A seq2seq endpoint is sent token ids, which no column of its table holds.
+    if await is_seq2seq(session, registry_version.model_version_id):
+        return None
+
     schema = dataset_version.schema_info or {}
-    label = schema.get("label_column") or "label"
+    # The label is chosen per run, not by the dataset.
+    run = (
+        await session.get(Run, registry_version.run_id)
+        if registry_version.run_id is not None
+        else None
+    )
+    label = (
+        (run.config or {}).get("label_column") if run is not None else None
+    ) or schema.get("label_column") or "label"
     columns = [
         c["name"]
         for c in schema.get("columns", [])
@@ -232,8 +381,6 @@ async def _baseline_inputs(
     if not columns:
         return None
 
-    import csv
-    import io
     import tempfile
     from pathlib import Path
 
@@ -245,14 +392,8 @@ async def _baseline_inputs(
         local = Path(tmp) / "data.csv"
         await storage.download_to("datasets", csv_keys[0], str(local))
         text = local.read_text(encoding="utf-8")
-    reader = csv.DictReader(io.StringIO(text))
-    rows: list[list[float]] = []
-    for row in reader:
-        try:
-            rows.append([float(row[c]) for c in columns])
-        except (ValueError, KeyError):
-            continue
-    return rows or None
+    rows, missing = read_table(text, columns)
+    return columns, rows, missing
 
 
 @job_handler("analysis.drift_check")
@@ -261,17 +402,53 @@ async def drift_check(ctx: JobContext) -> None:
 
     deployment_id = uuid.UUID(str(ctx.args["deployment_id"]))
     engine, sessions = _sessions()
+    raised: list[tuple[uuid.UUID, uuid.UUID | None]] = []
     try:
-        await _run_drift(sessions, ctx, deployment_id)
+        try:
+            await _run_drift(sessions, ctx, deployment_id, raised)
+        finally:
+            # After the drift report, so a slow model cannot hold that up either.
+            for alert_id, report_id in raised:
+                await _explain(sessions, deployment_id, alert_id, report_id)
     finally:
         await engine.dispose()
+
+
+async def _explain(
+    sessions: async_sessionmaker[AsyncSession],
+    deployment_id: uuid.UUID,
+    alert_id: uuid.UUID,
+    report_id: uuid.UUID | None,
+) -> None:
+    """Explain one alert; a drift alert's text is also its report's narrative."""
+    text = await explain_alert(sessions, alert_id)
+    if text is None or report_id is None:
+        return
+    async with sessions() as session:
+        await session.execute(
+            update(DriftReport).where(DriftReport.id == report_id).values(narrative_md=text)
+        )
+        await session.commit()
+        project_id = await session.scalar(
+            select(Deployment.project_id).where(Deployment.id == deployment_id)
+        )
+    if project_id is not None:
+        await emit(
+            None,
+            event="deployment.drift",
+            project_id=project_id,
+            payload={"deployment_id": str(deployment_id)},
+            record_activity=False,
+        )
 
 
 async def _run_drift(
     sessions: async_sessionmaker[AsyncSession],
     ctx: JobContext,
     deployment_id: uuid.UUID,
+    raised: list[tuple[uuid.UUID, uuid.UUID | None]],
 ) -> None:
+    """`raised` collects the alerts that still need their AI explanation."""
     async with sessions() as session:
         deployment = await session.get(Deployment, deployment_id)
         if deployment is None:
@@ -309,11 +486,77 @@ async def _run_drift(
                 .limit(500)
             )
         ).all()
-        baseline = await _baseline_inputs(session, deployment)
+        # No older than the repeat window, or a quiet endpoint would be alerted
+        # about the same requests again each time that window passes.
+        latest_rows = (
+            await session.execute(
+                select(PredictionLog.inputs, PredictionLog.is_error)
+                .where(
+                    PredictionLog.deployment_id == deployment_id,
+                    PredictionLog.created_at >= datetime.now(UTC) - SUPPRESS_REPEAT_WITHIN,
+                )
+                .order_by(PredictionLog.created_at.desc())
+                .limit(500)
+            )
+        ).all()
+        table = await _baseline(session, deployment)
         project_id = deployment.project_id
+        sampling_rate = deployment.sampling_rate
 
-    recent = _flatten_samples(recent_rows)
-    if baseline is None or len(recent) < MIN_RECENT:
+    if sampling_rate <= 0:
+        logger.info(
+            "deployment %s: sampling rate is 0, so successful requests are not logged "
+            "and the input checks cannot run",
+            deployment_id,
+        )
+
+    # Before the drift checks, which give up without enough successful traffic:
+    # a client sending only NaN has none, and is exactly what this is for.
+    missing_rate: dict[str, float] = {}
+    if table is not None:
+        columns, rows, training_missing = table
+        live = [(inputs, is_error) for inputs, is_error in latest_rows]
+        rules: list[AlertRule | None] = []
+        found = missing_shares(live, len(columns), sampling_rate)
+        if found is not None:
+            shares, requests, samples = found
+            missing_rate = {f"feature_{i}": round(v, 4) for i, v in enumerate(shares)}
+            rules.append(
+                missing_values_rule(columns, training_missing, shares, requests, samples)
+            )
+        if rows:
+            lows = [min(column) for column in zip(*rows, strict=True)]
+            highs = [max(column) for column in zip(*rows, strict=True)]
+            found = bad_value_shares(
+                live,
+                len(columns),
+                sampling_rate,
+                lambda i, value: value is not None and not lows[i] <= value <= highs[i],
+            )
+            if found is not None:
+                rules.append(out_of_range_rule(columns, *found))
+        for rule in rules:
+            if rule is None:
+                continue
+            alert_id = await raise_alert(sessions, project_id, deployment_id, rule)
+            if alert_id is not None:
+                raised.append((alert_id, None))
+
+    if table is None or not table[1]:
+        return
+    columns, baseline, _ = table
+    successful = _flatten_samples(recent_rows)
+    # The model accepted these, so another width means the columns are wrong.
+    recent = [sample for sample in successful if len(sample) == len(columns)]
+    if len(recent) < len(successful):
+        logger.warning(
+            "deployment %s: %d of %d accepted samples do not match the %d training columns",
+            deployment_id,
+            len(successful) - len(recent),
+            len(successful),
+            len(columns),
+        )
+    if len(recent) < MIN_RECENT:
         return  # not enough signal to assess
 
     n_features = len(baseline[0])
@@ -337,39 +580,11 @@ async def _run_drift(
 
     error_rate = sum(1 for _, is_err in recent_calls if is_err) / len(recent_calls)
     quality = data_quality_report(baseline, recent, error_rate)
+    quality["missing_rate"] = missing_rate
     pred_drift = prediction_drift_report(
         flatten_argmax(prior_predictions),
         flatten_argmax([p for p, is_err in recent_calls if not is_err]),
     )
-
-    # Lazy (matches learning/explainers.py's _ai_explainer): keeps this
-    # module's pure PSI/severity logic importable without the AI client's
-    # dependencies pulled in for every caller, most of which never hit this.
-    narrative: str | None = None
-    if severity != DriftSeverity.ok:
-        from studio_api import quotas
-        from studio_api.agent import llm_client
-
-        async with sessions() as quota_session:
-            quota_ok = await quotas.ai_quota_ok(quota_session, project_id)
-        # Quota-exhausted degrades the same as "not configured" — the
-        # narrative is a nice-to-have on top of the PSI/KS numbers already
-        # computed and stored above, never worth failing the drift job over.
-        if llm_client.is_configured() and quota_ok:
-            # Alert copy — cheap tier (docs/06-ai-agent-spec.md §2): a short
-            # summary + action, not an analytical task worth opus pricing.
-            rec, usage = await llm_client.generate_structured(
-                DriftRecommendation,
-                system=SYSTEM_PROMPT,
-                user_content=(
-                    "Per-feature input drift (PSI):\n"
-                    + "\n".join(f"{k}: {v}" for k, v in per_feature.items())
-                ),
-                model=llm_client.CHEAP_MODEL,
-                max_tokens=512,
-                thinking=False,
-            )
-            narrative = f"**{rec.summary}**\n\n{rec.recommended_action}"
 
     async with sessions() as session:
         report = DriftReport(
@@ -385,40 +600,37 @@ async def _run_drift(
             prediction_drift=pred_drift,
             data_quality=quality,
             severity=severity,
-            narrative_md=narrative,
         )
         session.add(report)
-        if severity != DriftSeverity.ok:
-            session.add(
-                Alert(
-                    project_id=project_id,
-                    deployment_id=deployment_id,
-                    severity=(
-                        AlertSeverity.critical
-                        if severity == DriftSeverity.critical
-                        else AlertSeverity.warning
-                    ),
-                    title=f"Input drift detected (max PSI {max_psi:.2f})",
-                    body_md=(
-                        "Feature distributions have shifted from the training "
-                        f"baseline. Max PSI is {max_psi:.3f}."
-                    ),
-                    ai_recommendation_md=narrative,
-                )
-            )
         await session.commit()
+        report_id = report.id
 
-        if severity != DriftSeverity.ok:
-            project = await session.get(Project, project_id)
-            owner = await session.get(User, project.owner_id) if project is not None else None
-            if project is not None and owner is not None:
-                await send_email(
-                    owner.email,
-                    f"[{severity.value.title()}] Input drift detected in {project.name}",
-                    "Feature distributions for a deployed model have shifted from the "
-                    f"training baseline (max PSI {max_psi:.3f}). Review the alert in "
-                    "Studio for details and recommended actions.",
-                )
+    if severity != DriftSeverity.ok:
+        worst = sorted(
+            zip(columns, per_feature.values(), strict=False), key=lambda f: f[1], reverse=True
+        )
+        alert_id = await raise_alert(
+            sessions,
+            project_id,
+            deployment_id,
+            AlertRule(
+                kind="Input drift detected",
+                title=f"Input drift detected (max PSI {max_psi:.2f})",
+                body_md=(
+                    "Feature distributions have shifted from the training baseline. "
+                    f"Max PSI is {max_psi:.3f}. PSI per feature: "
+                    + ", ".join(f"{name} {value:.3f}" for name, value in worst[:10])
+                    + "."
+                ),
+                severity=(
+                    AlertSeverity.critical
+                    if severity == DriftSeverity.critical
+                    else AlertSeverity.warning
+                ),
+            ),
+        )
+        if alert_id is not None:
+            raised.append((alert_id, report_id))
 
     await emit(
         None,

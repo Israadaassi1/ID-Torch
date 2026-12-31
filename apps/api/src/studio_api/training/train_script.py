@@ -5,6 +5,15 @@ Contract with the executor:
 - reads ./config.json and ./data.csv, imports the model from ./model.py
 - appends metric lines to $STUDIO_METRICS_FILE as JSONL:
     {"step": int, "split": "train|val|sys", "name": str, "value": float}
+- first of all deletes ./studio_waiting, before an import a workspace file could
+  shadow: that is how a queued run is seen to have started
+- with config "report_memory", writes its peak memory to ./studio_memory.json
+  with each epoch's metrics
+- with config "record_environment", writes ./studio_environment.json (Python
+  version and installed packages) before the model is imported
+- overwrites ./studio_progress.json about once a second within an epoch, for
+  the live view only: {"epoch", "step", "steps", "loss", "samples_per_second",
+  "eta_seconds"} and "gpu_utilization" where it can be read
 - writes ./outputs/best.pt, ./outputs/last.pt, ./outputs/optimizer.pt,
   ./outputs/summary.json
 - resuming: reads ./resume.pt and, if present, ./resume_optimizer.pt, which
@@ -13,11 +22,40 @@ Contract with the executor:
 '''
 
 from studio_api.training.audio_features import AUDIO_FEATURES_SOURCE
+from studio_api.training.environment import ENVIRONMENT_SOURCE
+from studio_api.training.seq2seq_text import SEQ2SEQ_SOURCE
 
 # Checkpointing shared by every trainer (spliced into each script, which can
 # import nothing from studio_api).
 _CHECKPOINTING = r'''
 PENDING = []  # this epoch's metric rows, held until its checkpoint is on disk
+PROGRESS_SECONDS = 1.0
+_reported = time.monotonic()
+
+
+def report_progress(epoch, step, steps, total, count, started):
+    # For the live view only: one file, overwritten, that nothing depends on.
+    global _reported
+    now = time.monotonic()
+    if now - _reported < PROGRESS_SECONDS:
+        return
+    _reported = now
+    elapsed = max(time.time() - started, 1e-6)
+    loss = total / max(count, 1)
+    row = {"epoch": epoch, "step": step, "steps": steps,
+           "loss": loss if math.isfinite(loss) else None,
+           "samples_per_second": count / elapsed,
+           "eta_seconds": elapsed / step * (steps - step)}
+    if torch.cuda.is_available():
+        try:  # needs pynvml, which not every image has
+            row["gpu_utilization"] = torch.cuda.utilization()
+        except Exception:
+            pass
+    try:
+        with open("studio_progress.json", "w") as fh:
+            json.dump(row, fh)
+    except OSError:
+        pass
 
 
 def emit(step, split, name, value):
@@ -26,6 +64,7 @@ def emit(step, split, name, value):
 
 
 def flush_metrics():
+    report_memory()  # first: whoever sees these metrics sees the figure too
     # One write, so a kill cannot leave half an epoch's rows behind.
     with open(METRICS_PATH, "a") as fh:
         fh.write("".join(json.dumps(row) + "\n" for row in PENDING))
@@ -93,9 +132,10 @@ def resume_progress(model, optimizer, scaler, lr, use_amp):
         PENDING.extend(state["metrics"])
         flush_metrics()
     return progress
-'''
+''' + ENVIRONMENT_SOURCE
 
 TRAIN_TABULAR = r'''
+import os; os.path.exists("studio_waiting") and os.unlink("studio_waiting")  # first: see executor
 import json
 import math
 import os
@@ -269,7 +309,7 @@ def main():
         model.train()
         total, count = 0.0, 0
         grad_norm_total, grad_norm_batches = 0.0, 0
-        for xb, yb in train_loader:
+        for step, (xb, yb) in enumerate(train_loader, 1):
             xb, yb = xb.to(device), yb.to(device)
             optimizer.zero_grad()
             with torch.autocast(device_type=device.type, enabled=use_amp):
@@ -288,6 +328,7 @@ def main():
             scaler.update()
             total += float(loss) * len(xb)
             count += len(xb)
+            report_progress(epoch, step, len(train_loader), total, count, started)
         train_loss = total / max(count, 1)
         avg_grad_norm = grad_norm_total / max(grad_norm_batches, 1)
         train_elapsed = time.time() - started
@@ -391,6 +432,7 @@ if __name__ == "__main__":
 # datasets/ingest.py's zip convention) — same metrics/checkpoint contract
 # as TRAIN_TABULAR (including resume.pt / start_epoch).
 TRAIN_IMAGE = r'''
+import os; os.path.exists("studio_waiting") and os.unlink("studio_waiting")  # first: see executor
 import json
 import math
 import os
@@ -519,6 +561,24 @@ class ImageFolderDataset(Dataset):
         return torch.from_numpy(array.copy()), label
 
 
+class Accuracy:
+    def __init__(self):
+        self.correct, self.count = 0, 0
+
+    def add(self, out, yb):
+        self.correct += int((out.argmax(dim=1) == yb).sum())
+        self.count += len(yb)
+
+    def results(self):
+        return {"accuracy": self.correct / max(self.count, 1)}
+
+
+def objective(classes):
+    """The loss; the loss of a model that has learned nothing; and what scores a
+    validation pass, the first of its results being the headline."""
+    return nn.CrossEntropyLoss(), math.log(max(len(classes), 2)), Accuracy
+
+
 def main():
     seed = int(CONFIG.get("seed", 42))
     set_seed(seed)
@@ -557,13 +617,12 @@ def main():
     if os.path.exists("resume.pt"):
         model.load_state_dict(torch.load("resume.pt", map_location="cpu"))
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    criterion = nn.CrossEntropyLoss()
+    criterion, chance_loss, scorer_class = objective(classes)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     early_stop_patience = CONFIG.get("early_stop_patience")
     early_stop_patience = int(early_stop_patience) if early_stop_patience else None
 
-    # The loss of a uniform guess. Both health checks below are judged against it.
-    chance_loss = math.log(max(len(classes), 2))
+    # Both health checks below are judged against chance_loss (see objective).
     progress = resume_progress(model, optimizer, scaler, lr, use_amp)
     start_epoch = progress["epoch"]
     best, best_model = progress["best"], progress["best_model"]
@@ -576,7 +635,7 @@ def main():
         model.train()
         total, count = 0.0, 0
         grad_norm_total, grad_norm_batches = 0.0, 0
-        for xb, yb in train_loader:
+        for step, (xb, yb) in enumerate(train_loader, 1):
             xb, yb = xb.to(device), yb.to(device)
             optimizer.zero_grad()
             with torch.autocast(device_type=device.type, enabled=use_amp):
@@ -591,6 +650,7 @@ def main():
             scaler.update()
             total += float(loss) * len(xb)
             count += len(xb)
+            report_progress(epoch, step, len(train_loader), total, count, started)
         train_loss = total / max(count, 1)
         avg_grad_norm = grad_norm_total / max(grad_norm_batches, 1)
         train_elapsed = time.time() - started
@@ -632,14 +692,14 @@ def main():
             stalled_grad_epochs = 0
 
         model.eval()
-        vtotal, vcount, correct = 0.0, 0, 0
+        vtotal, vcount, scorer = 0.0, 0, scorer_class()
         with torch.no_grad():
             for xb, yb in val_loader:
                 xb, yb = xb.to(device), yb.to(device)
                 out = model(xb)
                 vtotal += float(criterion(out, yb)) * len(xb)
                 vcount += len(xb)
-                correct += int((out.argmax(dim=1) == yb).sum())
+                scorer.add(out, yb)
         val_loss = vtotal / max(vcount, 1)
         if not math.isfinite(val_loss):
             flush_metrics()
@@ -648,15 +708,16 @@ def main():
                 "(look for missing or infinite values in the validation rows)"
             )
         emit(epoch, "val", "loss", val_loss)
-        val_accuracy = correct / max(vcount, 1)
-        emit(epoch, "val", "accuracy", val_accuracy)
+        results = scorer.results()
+        headline, score = next(iter(results.items()))
+        for name, value in results.items():
+            emit(epoch, "val", name, value)
         emit(epoch, "sys", "epoch_seconds", time.time() - started)
 
-        score = val_accuracy
         if best_unknown:
             pass  # see resume_progress
         elif best is None or score > best["score"]:
-            best = {"score": score, "name": "val_accuracy", "value": float(val_accuracy),
+            best = {"score": score, "name": f"val_{headline}", "value": float(score),
                     "step": epoch}
             best_model = cpu_state(model)
             epochs_without_improvement = 0
@@ -668,7 +729,7 @@ def main():
             "first_train_loss": first_train_loss, "stalled_grad_epochs": stalled_grad_epochs,
             "epochs_without_improvement": epochs_without_improvement})
         print(f"epoch {epoch}/{epochs} train_loss={train_loss:.4f} "
-              f"val_loss={val_loss:.4f} val_accuracy={val_accuracy:.4f}", flush=True)
+              f"val_loss={val_loss:.4f} val_{headline}={score:.4f}", flush=True)
 
         if early_stop_patience is not None and epochs_without_improvement >= early_stop_patience:
             print(f"early stopping: no improvement for {epochs_without_improvement} "
@@ -692,6 +753,7 @@ if __name__ == "__main__":
 # trainers, PLUS ./outputs/vocab.json (tokenizer vocab + label order), since
 # unlike tabular/image, text can't be re-encoded consistently without it.
 TRAIN_TEXT = r'''
+import os; os.path.exists("studio_waiting") and os.unlink("studio_waiting")  # first: see executor
 import json
 import math
 import os
@@ -894,7 +956,7 @@ def main():
         model.train()
         total, count = 0.0, 0
         grad_norm_total, grad_norm_batches = 0.0, 0
-        for xb, yb in train_loader:
+        for step, (xb, yb) in enumerate(train_loader, 1):
             xb, yb = xb.to(device), yb.to(device)
             optimizer.zero_grad()
             with torch.autocast(device_type=device.type, enabled=use_amp):
@@ -909,6 +971,7 @@ def main():
             scaler.update()
             total += float(loss) * len(xb)
             count += len(xb)
+            report_progress(epoch, step, len(train_loader), total, count, started)
         train_loss = total / max(count, 1)
         avg_grad_norm = grad_norm_total / max(grad_norm_batches, 1)
         train_elapsed = time.time() - started
@@ -1066,7 +1129,7 @@ def _derive(base: str, replacements: list[tuple[str, str]]) -> str:
         count = base.count(anchor)
         if count != 1:
             raise RuntimeError(
-                f"TRAIN_AUDIO anchor occurs {count}x in TRAIN_IMAGE, expected 1: {anchor[:60]!r}"
+                f"trainer anchor occurs {count}x in the base trainer, expected 1: {anchor[:60]!r}"
             )
         base = base.replace(anchor, replacement)
     return base
@@ -1106,5 +1169,435 @@ TRAIN_AUDIO = _derive(
             '        raise SystemExit("no images found under the extracted dataset")\n',
             _AUDIO_MAIN_DATASET,
         ),
+    ],
+)
+
+
+# Segmentation and detection, derived from TRAIN_IMAGE the same way: only the
+# dataset and what `objective` returns differ.
+#
+# Contract with the executor: ./vision/items.json and the files it names
+# (datasets/layouts.py writes them), config.json's `classes`, `input_shape` and
+# `output_shape` (the model's, without the batch).
+
+_VISION_READING = r'''
+def read_image(path, channels, height, width):
+    mode = "L" if channels == 1 else "RGB"
+    image = Image.open(path).convert(mode).resize((width, height))
+    array = np.asarray(image, dtype="float32") / 255.0
+    array = array[None] if channels == 1 else array.transpose(2, 0, 1)
+    return torch.from_numpy(array.copy())
+
+
+class VisionDataset(Dataset):
+    def __init__(self, root, shape):
+        self.root, self.shape = Path(root), shape
+        entries = json.loads((self.root / "items.json").read_text(encoding="utf-8"))
+        # The second field is the image folder trainer's label; there is none here.
+        self.items = [(entry, "") for entry in entries]
+
+    def __len__(self):
+        return len(self.items)
+
+    def image(self, entry):
+        return read_image(self.root / entry["image"], *self.shape)
+
+'''
+
+_SEGMENTATION_PARTS = r'''
+class SegmentationDataset(VisionDataset):
+    def __getitem__(self, idx):
+        entry = self.items[idx][0]
+        _channels, height, width = self.shape
+        # Indexes, so never converted to another mode, and resized without blending.
+        mask = Image.open(self.root / entry["mask"]).resize((width, height), Image.NEAREST)
+        return self.image(entry), torch.from_numpy(np.array(mask).astype("int64"))
+
+
+class MeanIoU:
+    def __init__(self, classes):
+        self.classes = classes
+        self.confusion = torch.zeros(classes * classes, dtype=torch.long)
+
+    def add(self, out, yb):
+        pairs = (yb * self.classes + out.argmax(dim=1)).flatten().cpu()
+        self.confusion += torch.bincount(pairs, minlength=self.classes * self.classes)
+
+    def results(self):
+        table = self.confusion.reshape(self.classes, self.classes).double()
+        hit = table.diag()
+        union = table.sum(0) + table.sum(1) - hit
+        present = union > 0  # a class in neither truth nor prediction says nothing
+        return {"miou": float((hit[present] / union[present]).mean()),
+                "pixel_accuracy": float(hit.sum() / table.sum())}
+
+
+def objective(classes):
+    outputs = int(CONFIG["output_shape"][0])
+    return nn.CrossEntropyLoss(), math.log(outputs), lambda: MeanIoU(outputs)
+
+'''
+
+_DETECTION_PARTS = r'''
+class DetectionDataset(VisionDataset):
+    """An image and its boxes as rows of [class, cx, cy, width, height] (shares
+    of the image), padded with class -1 so that a batch stacks."""
+
+    def __init__(self, root, shape):
+        super().__init__(root, shape)
+        self.most = max(len(entry["boxes"]) for entry, _ in self.items)
+
+    def __getitem__(self, idx):
+        entry = self.items[idx][0]
+        boxes = torch.full((max(self.most, 1), 5), -1.0)
+        if entry["boxes"]:
+            boxes[: len(entry["boxes"])] = torch.tensor(entry["boxes"], dtype=torch.float32)
+        return self.image(entry), boxes
+
+
+class GridLoss(nn.Module):
+    """The model answers (5 + classes, S, S): per cell an objectness logit, the
+    box centre within the cell and its size (both through a sigmoid), and class
+    scores. A cell learns one box; where two centres share it, the last wins."""
+
+    def forward(self, out, boxes):
+        out = out.float()
+        count, _depth, rows, cols = out.shape
+        present = torch.zeros(count, rows, cols, device=out.device)
+        where = torch.zeros(count, 4, rows, cols, device=out.device)
+        which = torch.full((count, rows, cols), -100, dtype=torch.long, device=out.device)
+        for n, m in (boxes[..., 0] >= 0).nonzero().tolist():
+            label, cx, cy, width, height = boxes[n, m].tolist()
+            i, j = min(int(cx * cols), cols - 1), min(int(cy * rows), rows - 1)
+            present[n, j, i] = 1.0
+            where[n, :, j, i] = torch.tensor(
+                [cx * cols - i, cy * rows - j, width, height], device=out.device)
+            which[n, j, i] = int(label)
+        filled = present > 0
+        number = filled.sum().clamp(min=1)
+        cell = nn.functional.binary_cross_entropy_with_logits(
+            out[:, 0], present, reduction="none")
+        # Empty cells vastly outnumber the others: count them at half weight.
+        loss = (cell[filled].sum() + 0.5 * cell[~filled].sum()) / number
+        if filled.any():
+            predicted = out[:, 1:5].sigmoid().permute(0, 2, 3, 1)[filled]
+            loss = loss + 5.0 * (predicted - where.permute(0, 2, 3, 1)[filled]).abs().sum() / number
+            loss = loss + nn.functional.cross_entropy(out[:, 5:], which, ignore_index=-100)
+        return loss
+
+
+def _overlap(box, others):
+    left_top = torch.maximum(box[:2], others[:, :2])
+    right_bottom = torch.minimum(box[2:], others[:, 2:])
+    inner = (right_bottom - left_top).clamp(min=0).prod(dim=1)
+    areas = (others[:, 2:] - others[:, :2]).prod(dim=1) + (box[2:] - box[:2]).prod()
+    return inner / (areas - inner).clamp(min=1e-9)
+
+
+def _corners(cx, cy, width, height):
+    return torch.stack(
+        [cx - width / 2, cy - height / 2, cx + width / 2, cy + height / 2], dim=-1)
+
+
+def _decode(out):
+    """One image's grid as (scores, classes, corner boxes), after suppressing
+    boxes that overlap a surer one of the same class."""
+    _depth, rows, cols = out.shape
+    j, i = torch.meshgrid(torch.arange(rows), torch.arange(cols), indexing="ij")
+    best, label = (out[0].sigmoid() * out[5:].softmax(dim=0)).max(dim=0)
+    box = out[1:5].sigmoid()
+    boxes = _corners((i + box[0]) / cols, (j + box[1]) / rows, box[2], box[3])
+    scores, label, boxes = best.flatten(), label.flatten(), boxes.reshape(-1, 4)
+    order = scores.argsort(descending=True)[:100]
+    kept = []
+    for index in order.tolist():
+        same = [k for k in kept if label[k] == label[index]]
+        if not same or float(_overlap(boxes[index], boxes[same]).max()) < 0.5:
+            kept.append(index)
+    return scores[kept], label[kept], boxes[kept]
+
+
+class MeanAveragePrecision:
+    """mAP at IoU 0.5 over the whole validation set, against every true box."""
+
+    def __init__(self):
+        self.images = 0
+        self.found = {}  # class -> [(score, image, box)]
+        self.truth = {}  # class -> {image: [boxes]}
+
+    def add(self, out, boxes):
+        for grid, real in zip(out.float().cpu(), boxes.cpu()):
+            image = self.images
+            self.images += 1
+            for label, cx, cy, width, height in real[real[:, 0] >= 0]:
+                per_image = self.truth.setdefault(int(label), {})
+                per_image.setdefault(image, []).append(_corners(cx, cy, width, height))
+            for score, label, box in zip(*_decode(grid)):
+                self.found.setdefault(int(label), []).append((float(score), image, box))
+
+    def _average_precision(self, label):
+        truth = {image: torch.stack(boxes) for image, boxes in self.truth[label].items()}
+        total = sum(len(boxes) for boxes in truth.values())
+        taken = set()
+        hits = []
+        for _score, image, box in sorted(self.found.get(label, []), key=lambda d: -d[0]):
+            hit = False
+            if image in truth:
+                overlap = _overlap(box, truth[image])
+                for index in overlap.argsort(descending=True).tolist():
+                    if float(overlap[index]) < 0.5:
+                        break
+                    if (image, index) not in taken:
+                        taken.add((image, index))
+                        hit = True
+                        break
+            hits.append(hit)
+        correct, precision, recall = 0, [], []
+        for rank, hit in enumerate(hits, 1):
+            correct += hit
+            precision.append(correct / rank)
+            recall.append(correct / total)
+        area, reached, ceiling = 0.0, 0.0, 0.0
+        # All-point interpolation: precision at a recall is the best from there on.
+        best_after = []
+        for value in reversed(precision):
+            ceiling = max(ceiling, value)
+            best_after.append(ceiling)
+        for value, at in zip(reversed(best_after), recall):
+            area += (at - reached) * value
+            reached = at
+        return area
+
+    def results(self):
+        scores = [self._average_precision(label) for label in self.truth]
+        return {"map50": sum(scores) / len(scores) if scores else 0.0}
+
+
+def objective(classes):
+    # An untrained grid's loss is far above 1, so 1 marks a model that knows little.
+    return GridLoss(), 1.0, MeanAveragePrecision
+
+'''
+
+_OBJECTIVE_START = "class Accuracy:"
+_OBJECTIVE_END = "    return nn.CrossEntropyLoss(), math.log(max(len(classes), 2)), Accuracy\n"
+_image_objective = TRAIN_IMAGE[
+    TRAIN_IMAGE.index(_OBJECTIVE_START) : TRAIN_IMAGE.index(_OBJECTIVE_END) + len(_OBJECTIVE_END)
+]
+
+
+def _vision_trainer(dataset_class: str, parts: str) -> str:
+    return _derive(
+        TRAIN_IMAGE,
+        [
+            (_image_dataset, _VISION_READING.lstrip("\n")),
+            (_image_objective, parts.lstrip("\n")),
+            (
+                '    dataset = ImageFolderDataset("images", classes, shape)\n'
+                "    if len(dataset) == 0:\n"
+                '        raise SystemExit("no images found under the extracted dataset")\n',
+                f'    dataset = {dataset_class}("vision", shape)\n'
+                "    if len(dataset) < 2:\n"
+                '        raise SystemExit("training needs at least two labelled images")\n',
+            ),
+        ],
+    )
+
+
+TRAIN_SEGMENTATION = _vision_trainer("SegmentationDataset", _SEGMENTATION_PARTS)
+TRAIN_DETECTION = _vision_trainer("DetectionDataset", _DETECTION_PARTS)
+
+
+# Text to text (encoder-decoder), derived from TRAIN_TEXT: the same loop, health
+# checks, checkpoints and splits; a different dataset, loss and validation pass.
+#
+# Contract with the executor: ./data.csv, config.json's `source_column`,
+# `target_column`, `seq_len` (the model's input) and `tgt_len` (its output
+# length). Writes ./outputs/vocab.json with both vocabularies and both lengths.
+
+_SEQ2SEQ_DATA = r'''    tgt_len = int(CONFIG["tgt_len"])
+    src_len = int(CONFIG["seq_len"]) - tgt_len
+    sys.path.insert(0, os.getcwd())
+    module_name, class_name = CONFIG["entrypoint"].split(":")
+    module = __import__(module_name.removesuffix(".py"))
+    model = getattr(module, class_name)()
+    source_words, target_words = vocabulary_limits(model, src_len, tgt_len)
+
+    frame = pd.read_csv("data.csv", dtype=str, keep_default_na=False)
+    source_column, target_column = CONFIG["source_column"], CONFIG["target_column"]
+    for column in (source_column, target_column):
+        if column not in frame.columns:
+            raise SystemExit(f"column {column!r} not found in dataset")
+    sources = [tokenize(value) for value in frame[source_column]]
+    targets = [tokenize(value) for value in frame[target_column]]
+    # Rows are split by their place in the file, as profiling counts them, and
+    # empty ones are dropped afterwards.
+    splits = CONFIG.get("splits")
+    by = (splits or {}).get("label_column")
+    labels = frame[by if by in frame.columns else target_column].tolist()
+    train_idx, val_idx = _split_indices(len(frame), seed, val_fraction, splits, labels)
+    train_idx = [i for i in train_idx if sources[i] and targets[i]]
+    val_idx = [i for i in val_idx if sources[i] and targets[i]]
+    if not train_idx or not val_idx:
+        raise SystemExit("no rows with both a source and a target text to train and validate on")
+
+    if os.path.exists("resume_vocab.json"):
+        state = json.load(open("resume_vocab.json", encoding="utf-8"))
+        src_vocab, tgt_vocab = state["src_vocab"], state["tgt_vocab"]
+    else:  # from the training rows only: validation words stay unknown
+        src_vocab = build_vocab([sources[i] for i in train_idx], source_words)
+        tgt_vocab = build_vocab([targets[i] for i in train_idx], target_words)
+
+    cut = sum(len(sources[i]) > src_len or len(targets[i]) > tgt_len
+              for i in train_idx + val_idx)
+    if cut:
+        print(f"{cut} rows are longer than the model takes and were cut short "
+              f"(source {src_len}, target {tgt_len} words)", flush=True)
+
+    def tensors(indices):
+        x, y, whole = [], [], []
+        for i in indices:
+            answer = encode_ids(targets[i], tgt_vocab) + [EOS]
+            x.append(pad(encode_ids(sources[i], src_vocab), src_len)
+                     + pad([BOS] + answer[:-1], tgt_len))
+            y.append(pad(answer, tgt_len))
+            # A cut or unknown answer can never be matched exactly.
+            whole.append(len(answer) - 1 <= tgt_len and UNK not in answer)
+        return torch.tensor(x), torch.tensor(y), torch.tensor(whole)
+
+    train_loader = DataLoader(TensorDataset(*tensors(train_idx)[:2]),
+                              batch_size=batch_size, shuffle=True)
+    val_loader = DataLoader(TensorDataset(*tensors(val_idx)), batch_size=batch_size)
+'''
+
+_SEQ2SEQ_VOCAB = r'''
+def build_vocab(rows, max_size):
+    counts = {}
+    for tokens in rows:
+        for tok in tokens:
+            counts[tok] = counts.get(tok, 0) + 1
+    vocab = {tok: i for i, tok in enumerate(SPECIALS)}
+    for tok, _count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        if len(vocab) >= max_size:
+            break
+        vocab.setdefault(tok, len(vocab))
+    return vocab
+
+
+def vocabulary_limits(model, src_len, tgt_len):
+    """How many words each side's embedding holds, found by running a row whose
+    source ids are all 0 and target ids all 1."""
+    seen = {0: [], 1: []}
+
+    def note(module, args):
+        for side in seen:
+            if bool((args[0] == side).any()):
+                seen[side].append(module.num_embeddings)
+
+    hooks = [m.register_forward_pre_hook(note) for m in model.modules()
+             if isinstance(m, nn.Embedding)]
+    probe = torch.cat([torch.zeros(1, src_len, dtype=torch.long),
+                       torch.ones(1, tgt_len, dtype=torch.long)], dim=1)
+    model.eval()
+    with torch.no_grad():
+        out = model(probe)
+    for hook in hooks:
+        hook.remove()
+    if not seen[0] or not seen[1]:
+        raise SystemExit("a text-to-text model needs an Embedding for its source and target ids")
+    limits = min(seen[0]), min(seen[1] + [out.shape[-1]])
+    if min(limits) <= len(SPECIALS):
+        raise SystemExit(f"the vocabulary must hold more than {len(SPECIALS)} words")
+    return limits
+
+'''
+
+_SEQ2SEQ_VALIDATION = r'''        model.eval()
+        vtotal, vcount, right, words, exact = 0.0, 0, 0, 0, 0
+        with torch.no_grad():
+            for xb, yb, whole in val_loader:
+                xb, yb = xb.to(device), yb.to(device)
+                out = model(xb)
+                vtotal += float(criterion(out, yb)) * len(xb)
+                vcount += len(xb)
+                spoken = yb != PAD
+                words += int(spoken.sum())
+                right += int(((out.argmax(dim=-1) == yb) & spoken & (yb != UNK)).sum())
+                # Never teacher-forced: the model reads only its own words.
+                answers = greedy_decode(model, xb[:, :-tgt_len], tgt_len, len(tgt_vocab))
+                exact += sum(ok and until_eos(a) == until_eos(b) for ok, a, b in
+                             zip(whole.tolist(), answers.tolist(), yb.tolist()))
+        val_loss = vtotal / max(vcount, 1)
+        if not math.isfinite(val_loss):
+            flush_metrics()
+            raise SystemExit(
+                f"training diverged: validation loss is nan/inf at epoch {epoch} "
+                "(look for missing or infinite values in the validation rows)"
+            )
+        emit(epoch, "val", "loss", val_loss)
+        # The headline is per word: whole answers stay at zero for many epochs,
+        # which would keep the first checkpoint as "best" and stop early.
+        score = right / max(words, 1)
+        emit(epoch, "val", "token_accuracy", score)
+        emit(epoch, "val", "exact_match", exact / max(vcount, 1))
+        emit(epoch, "sys", "epoch_seconds", time.time() - started)
+
+        if best_unknown:
+            pass  # see resume_progress
+        elif best is None or score > best["score"]:
+            best = {"score": score, "name": "val_token_accuracy", "value": float(score),
+                    "step": epoch}
+'''
+
+
+def _span(base: str, start: str, end: str) -> str:
+    """The part of `base` from `start` up to and including `end`."""
+    first = base.index(start)
+    return base[first : base.index(end, first) + len(end)]
+
+
+TRAIN_SEQ2SEQ = _derive(
+    TRAIN_TEXT,
+    [
+        (
+            _span(TRAIN_TEXT, "def tokenize(text):", "    return ids\n"),
+            SEQ2SEQ_SOURCE.lstrip("\n") + "\n" + _SEQ2SEQ_VOCAB.lstrip("\n").rstrip() + "\n",
+        ),
+        ("import numpy as np\n", "import numpy as np\nimport pandas as pd\n"),
+        ("PAD, UNK = 0, 1\n", ""),
+        ('    vocab_size = int(CONFIG["vocab_size"])\n', ""),
+        ('    seq_len = int(CONFIG["seq_len"])\n', ""),
+        (
+            _span(TRAIN_TEXT, "    sys.path.insert(0, os.getcwd())\n",
+                  "    model = getattr(module, class_name)()\n"),
+            "",
+        ),
+        (
+            _span(TRAIN_TEXT, "    records = []\n",
+                  "    val_loader = DataLoader(TensorDataset(x[val_idx], y[val_idx]), "
+                  "batch_size=batch_size)\n"),
+            _SEQ2SEQ_DATA,
+        ),
+        (
+            "    criterion = nn.CrossEntropyLoss()\n",
+            "    def criterion(out, y):\n"
+            "        return nn.functional.cross_entropy(\n"
+            "            out.flatten(0, 1), y.flatten(), ignore_index=PAD)\n\n",
+        ),
+        ("math.log(max(len(classes), 2))", "math.log(len(tgt_vocab))"),
+        (
+            '    atomic_json({"vocab": vocab, "classes": classes, "seq_len": seq_len}, '
+            '"outputs/vocab.json")\n',
+            '    atomic_json({"src_vocab": src_vocab, "tgt_vocab": tgt_vocab, "src_len": src_len,\n'
+            '                 "tgt_len": tgt_len}, "outputs/vocab.json")\n',
+        ),
+        (
+            _span(TRAIN_TEXT, "        model.eval()\n",
+                  '            best = {"score": score, "name": "val_accuracy", '
+                  'value": float(val_accuracy),\n'.replace('value"', '"value"')
+                  + '                    "step": epoch}\n'),
+            _SEQ2SEQ_VALIDATION,
+        ),
+        ('val_accuracy={val_accuracy:.4f}"', 'val_token_accuracy={score:.4f}"'),
     ],
 )

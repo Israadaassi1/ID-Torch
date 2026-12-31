@@ -107,6 +107,11 @@ describe("bestEpoch", () => {
     expect(bestEpoch(m, "val/accuracy")?.epoch).toBe(2);
   });
 
+  it("finds the series behind a best_metric name such as val_miou", () => {
+    const dense = series({ "val/miou": [[1, 0.2], [2, 0.7]], "val/loss": [[1, 1], [2, 0.5]] });
+    expect(bestEpoch(dense, "val_miou")).toMatchObject({ series: "val/miou", value: 0.7 });
+  });
+
   it("treats losses and errors as lower-is-better", () => {
     expect(bestEpoch(m, "val/loss")).toMatchObject({ epoch: 2, value: 0.3, latest: 0.35 });
     expect(bestEpoch(series({ "val/mse": [[1, 5], [2, 2], [3, 3]] }), "mse")).toMatchObject({ epoch: 2, value: 2 });

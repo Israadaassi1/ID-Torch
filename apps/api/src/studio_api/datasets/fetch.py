@@ -33,9 +33,19 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from studio_api import quotas
-from studio_api.datasets.ingest import IngestError
+from studio_api.datasets.ingest import (
+    IngestError,
+    discard_cancelled,
+    job_exists,
+    stop_transfer,
+)
 from studio_api.datasets.service import ALLOWED_EXTENSIONS, MAX_DATASET_BYTES
-from studio_api.jobs.runtime import JobCancelled, JobContext, job_handler
+from studio_api.jobs.runtime import (
+    CancelCheckFailed,
+    JobCancelled,
+    JobContext,
+    job_handler,
+)
 from studio_api.jobs.service import enqueue_job
 from studio_api.models import Dataset, DatasetVersion, VersionStatus
 from studio_api.safe_http import BlockedURLError, public_client
@@ -115,6 +125,7 @@ def _filename_from_url(url: str, content_type: str | None) -> str:
 
 
 async def _finish_fetch(
+    ctx: JobContext,
     sessions: async_sessionmaker[AsyncSession],
     version_id: uuid.UUID,
     project_id: uuid.UUID,
@@ -131,20 +142,66 @@ async def _finish_fetch(
         except Exception as exc:  # noqa: BLE001 — surfaced on the version, not raised bare
             raise IngestError(str(exc)) from exc
 
-    await storage.upload_file("datasets", object_key, str(local_path))
+    wrote = threading.Event()
 
+    def upload(stop: threading.Event) -> None:
+        wrote.set()
+        storage.s3().upload_file(
+            str(local_path), "datasets", object_key, Callback=stop_transfer(stop)
+        )
+
+    try:
+        await ctx.run_in_thread(upload)
+        async with sessions() as session:
+            await ctx.check_cancelled_in(session)
+            version = await session.get(DatasetVersion, version_id)
+            assert version is not None
+            version.storage_prefix = "/".join(object_key.split("/")[:-1])
+            version.size_bytes = size
+            session.add(version)
+            await session.commit()
+    except JobCancelled:
+        if wrote.is_set():
+            await discard_cancelled(
+                sessions, version_id, "datasets", [object_key],
+                lambda found: found.size_bytes is not None,
+            )
+        raise
+    # From here a cancel is too late: the file is recorded, so ingest runs.
+    await _queue_ingest(sessions, version_id, project_id, object_key)
+
+
+async def _queue_ingest(
+    sessions: async_sessionmaker[AsyncSession],
+    version_id: uuid.UUID,
+    project_id: uuid.UUID,
+    object_key: str,
+) -> None:
     async with sessions() as session:
-        version = await session.get(DatasetVersion, version_id)
-        assert version is not None
-        version.storage_prefix = "/".join(object_key.split("/")[:-1])
-        version.size_bytes = size
-        session.add(version)
-        await session.commit()
         await enqueue_job(
             session, "analysis.dataset_ingest",
             {"dataset_version_id": str(version_id), "object_key": object_key},
             project_id=project_id,
         )
+
+
+async def _already_stored(
+    ctx: JobContext, sessions: async_sessionmaker[AsyncSession], version_id: uuid.UUID
+) -> bool:
+    """True if an earlier delivery of this job stored the file, so there is
+    nothing to fetch. It may have died before queuing ingest."""
+    async with sessions() as session:
+        version = await session.get(DatasetVersion, version_id)
+    if version is None or version.size_bytes is None:
+        return False
+    if version.status == VersionStatus.uploading and not await job_exists(
+        sessions, "analysis.dataset_ingest", version_id
+    ):
+        assert ctx.project_id is not None
+        await ctx.check_cancelled()
+        [object_key] = await storage.list_keys("datasets", f"{version.storage_prefix}/")
+        await _queue_ingest(sessions, version_id, ctx.project_id, object_key)
+    return True
 
 
 @job_handler("analysis.dataset_fetch_url")
@@ -153,6 +210,8 @@ async def fetch_from_url(ctx: JobContext) -> None:
     url = str(ctx.args["source_ref"])
     engine, sessions = _sessions()
     try:
+        if await _already_stored(ctx, sessions, version_id):
+            return
         async with sessions() as session:
             version = await session.get(DatasetVersion, version_id)
             assert version is not None
@@ -165,7 +224,9 @@ async def fetch_from_url(ctx: JobContext) -> None:
                 local_path = await _download(url, Path(tmp), ctx.is_cancelled)
                 await ctx.report_progress(0.5)
                 object_key = f"{project_id}/{dataset_id}/v{ver_num}/{local_path.name}"
-                await _finish_fetch(sessions, version_id, project_id, local_path, object_key)
+                await _finish_fetch(
+                    ctx, sessions, version_id, project_id, local_path, object_key
+                )
         except (httpx.HTTPError, httpx.InvalidURL, IngestError, OSError) as exc:
             message = f"Could not fetch {url}: {_fetch_failure(exc)}"
             await _mark_failed(sessions, version_id, message)
@@ -293,7 +354,9 @@ def _resolve_torchvision_class(name: str) -> type:
     return getattr(tv_datasets, name)  # type: ignore[no-any-return]
 
 
-def write_image_dataset_as_zip(dataset: Any, classes: list[str], zip_path: Path) -> int:
+def write_image_dataset_as_zip(
+    dataset: Any, classes: list[str], zip_path: Path, stop: threading.Event | None = None
+) -> int:
     """Writes an (image, label)-yielding dataset — a real torchvision
     dataset, or in tests a synthetic one (`torchvision.datasets.FakeData`,
     which needs no network and no real download) — as a folder-per-class
@@ -302,6 +365,8 @@ def write_image_dataset_as_zip(dataset: Any, classes: list[str], zip_path: Path)
     count = 0
     with zipfile.ZipFile(zip_path, "w") as zf:
         for idx, (image, label) in enumerate(dataset):
+            if stop is not None and stop.is_set():
+                raise JobCancelled()
             class_name = (
                 classes[label]
                 if isinstance(label, int) and 0 <= label < len(classes)
@@ -314,12 +379,12 @@ def write_image_dataset_as_zip(dataset: Any, classes: list[str], zip_path: Path)
     return count
 
 
-def _download_and_zip_torchvision(name: str, workspace: Path) -> Path:
+def _download_and_zip_torchvision(name: str, workspace: Path, stop: threading.Event) -> Path:
     cls = _resolve_torchvision_class(name)
     dataset = cls(root=str(workspace), train=True, download=True)
     classes = [str(c) for c in getattr(dataset, "classes", None) or range(1000)]
     zip_path = workspace / "data.zip"
-    write_image_dataset_as_zip(dataset, classes, zip_path)
+    write_image_dataset_as_zip(dataset, classes, zip_path, stop)
     return zip_path
 
 
@@ -329,6 +394,8 @@ async def fetch_from_torchvision(ctx: JobContext) -> None:
     name = str(ctx.args["source_ref"])
     engine, sessions = _sessions()
     try:
+        if await _already_stored(ctx, sessions, version_id):
+            return
         async with sessions() as session:
             version = await session.get(DatasetVersion, version_id)
             assert version is not None
@@ -340,10 +407,18 @@ async def fetch_from_torchvision(ctx: JobContext) -> None:
 
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                zip_path = await asyncio.to_thread(_download_and_zip_torchvision, name, Path(tmp))
+                # torchvision's own download cannot be interrupted; a cancel
+                # takes effect when it returns.
+                zip_path = await ctx.run_in_thread(
+                    lambda stop: _download_and_zip_torchvision(name, Path(tmp), stop)
+                )
                 await ctx.report_progress(0.6)
                 object_key = f"{project_id}/{dataset_id}/v{ver_num}/data.zip"
-                await _finish_fetch(sessions, version_id, project_id, zip_path, object_key)
+                await _finish_fetch(
+                    ctx, sessions, version_id, project_id, zip_path, object_key
+                )
+        except (JobCancelled, CancelCheckFailed):
+            raise
         except IngestError as exc:
             await _mark_failed(sessions, version_id, str(exc))
         except Exception as exc:  # noqa: BLE001 — a torchvision/network failure, not our bug

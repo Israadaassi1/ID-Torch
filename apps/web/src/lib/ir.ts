@@ -23,7 +23,7 @@ export type ModelIr = {
 export type ParamKind = "int" | "float" | "bool" | "size";
 export type ParamDef = { name: string; kind: ParamKind; required: boolean };
 export type LayerDef = { type: string; group: LayerGroup; params: ParamDef[] };
-export type LayerGroup = "Linear" | "Convolution" | "Normalization" | "Activation" | "Pooling" | "Sequence";
+export type LayerGroup = "Linear" | "Convolution" | "Normalization" | "Activation" | "Pooling" | "Sequence" | "Merge";
 
 const req = (name: string, kind: ParamKind): ParamDef => ({ name, kind, required: true });
 const opt = (name: string, kind: ParamKind): ParamDef => ({ name, kind, required: false });
@@ -31,6 +31,8 @@ const opt = (name: string, kind: ParamKind): ParamDef => ({ name, kind, required
 export const LAYERS: LayerDef[] = [
   { type: "Linear", group: "Linear", params: [req("in_features", "int"), req("out_features", "int"), opt("bias", "bool")] },
   { type: "Flatten", group: "Linear", params: [opt("start_dim", "int")] },
+  // `x[:, start:start+length]`; `dim` counts from the first non-batch axis.
+  { type: "Slice", group: "Linear", params: [req("dim", "int"), req("start", "int"), req("length", "int")] },
   { type: "Dropout", group: "Linear", params: [opt("p", "float")] },
   { type: "Embedding", group: "Linear", params: [req("num_embeddings", "int"), req("embedding_dim", "int")] },
   {
@@ -105,7 +107,34 @@ export const LAYERS: LayerDef[] = [
     group: "Sequence",
     params: [req("d_model", "int"), req("nhead", "int"), opt("dim_feedforward", "int"), opt("dropout", "float")],
   },
+  // Two inputs in fixed roles, see INPUT_ROLES.
+  {
+    type: "TransformerDecoderLayer",
+    group: "Sequence",
+    params: [req("d_model", "int"), req("nhead", "int"), opt("dim_feedforward", "int"), opt("dropout", "float")],
+  },
+  // Merge layers read 2+ branches; `dim` counts from the first non-batch axis.
+  { type: "Add", group: "Merge", params: [] },
+  { type: "Concat", group: "Merge", params: [req("dim", "int")] },
 ];
+
+export const MERGE_LAYER_TYPES = new Set(["Add", "Concat"]);
+
+/** Editor-only name for the model's raw input. The IR writes "reads the model
+ *  input" as `inputs: []`, which a half-built graph could not tell apart from
+ *  "not connected yet". Not a legal node id, so it cannot collide. */
+export const INPUT = "@input";
+
+/** Layers whose inputs are not interchangeable: `inputs[i]` plays role i.
+ *  Mirrors studio_ir.schema.INPUT_ROLES. */
+export const INPUT_ROLES: Record<string, readonly string[]> = {
+  TransformerDecoderLayer: ["target", "memory"],
+};
+export const rolesOf = (type: string): readonly string[] | undefined =>
+  Object.hasOwn(INPUT_ROLES, type) ? INPUT_ROLES[type] : undefined;
+/** An unfilled role slot. A role node always lists every slot, so that
+ *  disconnecting one input does not move the other into its place. */
+export const OPEN = "";
 
 export const LAYER_GROUPS: LayerGroup[] = [
   "Linear",
@@ -114,6 +143,7 @@ export const LAYER_GROUPS: LayerGroup[] = [
   "Activation",
   "Pooling",
   "Sequence",
+  "Merge",
 ];
 
 export function layerDef(type: string): LayerDef | undefined {
@@ -193,15 +223,17 @@ function inferNode(node: IrNode, shape: number[]): { shape: number[]; params: nu
 
   switch (t) {
     case "Linear": {
-      if (shape.length !== 1) {
+      // (F,), or a sequence (seq_len, F): the last dimension is mapped.
+      const perPosition = shape.length === 2 && shape[1] === p.in_features;
+      if (shape.length !== 1 && !perPosition) {
         throw new ShapeError(`${id}: Linear expects a flat input (F,), got ${fmt(shape)}. Add a Flatten layer first.`);
       }
-      if (shape[0] !== p.in_features) {
+      if (shape[shape.length - 1] !== p.in_features) {
         throw new ShapeError(`${id}: Linear in_features=${p.in_features} but the incoming feature size is ${shape[0]}.`);
       }
       const inF = num(p.in_features, 0);
       const outF = num(p.out_features, 0);
-      return { shape: [outF], params: inF * outF + (flag("bias", true) ? outF : 0) };
+      return { shape: [...shape.slice(0, -1), outF], params: inF * outF + (flag("bias", true) ? outF : 0) };
     }
     case "Conv1d": {
       if (shape.length !== 2) throw new ShapeError(`${id}: Conv1d expects (C, L), got ${fmt(shape)}.`);
@@ -308,6 +340,23 @@ function inferNode(node: IrNode, shape: number[]): { shape: number[]; params: nu
       const [sh, sw] = pair(p.scale_factor);
       return { shape: [c, h * sh, w * sw], params: 0 };
     }
+    case "Slice": {
+      const [dim, start, length] = [num(p.dim, -1), num(p.start, -1), num(p.length, 0)];
+      if (dim < 0 || dim > 3 || start < 0 || length < 1) {
+        throw new ShapeError(
+          `${id}: Slice needs whole numbers: dim from 0 to 3, start 0 or more, length 1 or more.`,
+        );
+      }
+      if (dim >= shape.length) {
+        throw new ShapeError(`${id}: Slice dim=${dim} is out of range for the incoming shape ${fmt(shape)}.`);
+      }
+      if (start + length > shape[dim]) {
+        throw new ShapeError(
+          `${id}: Slice takes positions ${start} to ${start + length} of dim ${dim}, but the incoming shape is ${fmt(shape)}.`,
+        );
+      }
+      return { shape: shape.map((size, i) => (i === dim ? length : size)), params: 0 };
+    }
     case "Flatten": {
       if (num(p.start_dim, 1) !== 1) throw new ShapeError(`${id}: only start_dim=1 is supported in v1.`);
       return { shape: [shape.reduce((a, b) => a * b, 1)], params: 0 };
@@ -370,55 +419,130 @@ function inferNode(node: IrNode, shape: number[]): { shape: number[]; params: nu
   }
 }
 
-/** Walk the chain, stopping at the first node whose shapes don't line up.
- *
- *  An opaque Custom node is not such a stop: its output shape is unknown,
- *  which is a different thing from invalid, and reporting it as a shape
- *  error would tell the user their model is broken when it runs perfectly
- *  well. Inference cannot resume afterwards either — the next node's input
- *  is genuinely unknowable — so unknown-ness propagates to the end. */
-export function inferShapes(ir: ModelIr): ShapeResult {
-  let shape: number[] | null = [...ir.input_shape];
-  const nodes: NodeShape[] = [];
-  let total = 0;
-  for (const node of ir.nodes) {
-    if (node.type === CUSTOM_LAYER_TYPE || shape === null) {
-      shape = null;
-      nodes.push({ id: node.id, type: node.type, output_shape: null, param_count: null });
-      continue;
+/** Each connected role is checked even while the other is open, so a bad
+ *  connection is reported when it is made. null until all are known. */
+function inferDecoder(node: IrNode, shapes: (number[] | null)[]): { shape: number[]; params: number } | null {
+  const { id, type, params: p } = node;
+  const d = num(p.d_model, 0);
+  INPUT_ROLES[type].forEach((role, i) => {
+    const shape = shapes[i];
+    if (!shape) return;
+    if (shape.length !== 2) {
+      throw new ShapeError(`${id}: ${type} ${role} expects (seq_len, d_model), got [${shape.join(", ")}].`);
     }
-    try {
-      const out = inferNode(node, shape);
-      shape = out.shape;
-      total += out.params;
-      nodes.push({ id: node.id, type: node.type, output_shape: shape, param_count: out.params });
-    } catch (e) {
-      if (!(e instanceof ShapeError)) throw e;
-      return {
-        nodes,
-        error: { nodeId: node.id, message: e.message },
-        total_params: total,
-        output_shape: shape,
-        complete: false,
-      };
+    if (shape[1] !== p.d_model) {
+      throw new ShapeError(`${id}: ${type} d_model=${p.d_model} but the ${role} feature size is ${shape[1]}.`);
+    }
+  });
+  const [target, memory] = shapes;
+  if (!target || !memory) return null;
+  if (!num(p.nhead, 0) || d % num(p.nhead, 0) !== 0) {
+    throw new ShapeError(`${id}: d_model=${d} must be divisible by nhead=${p.nhead}.`);
+  }
+  const ff = num(p.dim_feedforward, 2048);
+  const attention = 2 * (4 * d * d + 4 * d); // self + cross
+  return { shape: target, params: attention + (d * ff + ff + (ff * d + d)) + 3 * (2 * d) };
+}
+
+function inferMerge(node: IrNode, shapes: number[][]): number[] {
+  const all = `[${shapes.map((s) => `[${s.join(", ")}]`).join(", ")}]`;
+  const [first] = shapes;
+  if (node.type === "Add") {
+    if (shapes.some((s) => s.join() !== first.join())) {
+      throw new ShapeError(`${node.id}: Add needs identical shapes on every branch, got ${all}.`);
+    }
+    return first;
+  }
+  const dim = num(node.params.dim, -1);
+  const rank = first.length;
+  if (!(dim >= 0 && dim < rank)) {
+    throw new ShapeError(`${node.id}: Concat dim=${node.params.dim} is out of range for rank-${rank} shapes ${all}.`);
+  }
+  for (const s of shapes.slice(1)) {
+    if (s.length !== rank) {
+      throw new ShapeError(`${node.id}: Concat needs the same rank on every branch, got ${all}.`);
+    }
+    if (s.some((size, i) => i !== dim && size !== first[i])) {
+      throw new ShapeError(`${node.id}: Concat branches must match on every axis except dim=${dim}, got ${all}.`);
     }
   }
+  return first.map((size, i) => (i === dim ? shapes.reduce((sum, s) => sum + s[i], 0) : size));
+}
+
+/** Every node's shape, following `inputs` (ids or INPUT; none means not
+ *  connected). A node that fails, and whatever reads from it, is unknown; the
+ *  other branches are still inferred. */
+export function walkShapes(
+  inputShape: number[],
+  irNodes: IrNode[],
+): { nodes: NodeShape[]; errors: Map<string, string> } {
+  const known = new Map<string, number[] | null>([[INPUT, [...inputShape]]]);
+  const errors = new Map<string, string>();
+  const nodes = irNodes.map((node): NodeShape => {
+    const incoming = node.inputs.map((i) => known.get(i) ?? null);
+    const merge = MERGE_LAYER_TYPES.has(node.type);
+    let shape: number[] | null = null;
+    let params: number | null = null;
+    const ready = incoming.length >= (merge ? 2 : 1) && incoming.every((s) => s !== null);
+    // An opaque Custom node is not an error: its output is simply unknowable.
+    if (rolesOf(node.type)) {
+      try {
+        const result = inferDecoder(node, incoming);
+        if (result) ({ shape, params } = result);
+      } catch (e) {
+        if (!(e instanceof ShapeError)) throw e;
+        errors.set(node.id, e.message);
+      }
+    } else if (node.type !== CUSTOM_LAYER_TYPE && ready) {
+      try {
+        if (merge) {
+          shape = inferMerge(node, incoming as number[][]);
+          params = 0;
+        } else {
+          ({ shape, params } = inferNode(node, incoming[0]!));
+        }
+      } catch (e) {
+        if (!(e instanceof ShapeError)) throw e;
+        errors.set(node.id, e.message);
+      }
+    }
+    known.set(node.id, shape);
+    return { id: node.id, type: node.type, output_shape: shape, param_count: params };
+  });
+  return { nodes, errors };
+}
+
+/** Spell out "reads the model input" (`inputs: []` in the IR) as INPUT. */
+export function explicitInputs(nodes: IrNode[]): IrNode[] {
+  return nodes.map((n) => {
+    const roles = rolesOf(n.type);
+    if (roles) return { ...n, inputs: roles.map((_, i) => n.inputs[i] ?? OPEN) };
+    return {
+      ...n,
+      inputs: n.inputs.length === 0 && !MERGE_LAYER_TYPES.has(n.type) ? [INPUT] : [...n.inputs],
+    };
+  });
+}
+
+/** The server's view of a whole IR: stops at the first node, in declaration
+ *  order, whose shapes don't line up. */
+export function inferShapes(ir: ModelIr): ShapeResult {
+  const walk = walkShapes(ir.input_shape, explicitInputs(ir.nodes));
+  const failed = walk.nodes.findIndex((n) => walk.errors.has(n.id));
+  const nodes = failed < 0 ? walk.nodes : walk.nodes.slice(0, failed);
+  const last = nodes[nodes.length - 1];
+  const output = failed < 0 ? (nodes.find((n) => n.id === ir.output) ?? last) : last;
+  const id = walk.nodes[failed]?.id;
   return {
     nodes,
-    error: null,
-    total_params: total,
-    output_shape: shape,
-    complete: nodes.every((n) => n.output_shape !== null),
+    error: failed < 0 ? null : { nodeId: id, message: walk.errors.get(id)! },
+    total_params: nodes.reduce((sum, n) => sum + (n.param_count ?? 0), 0),
+    output_shape: output ? output.output_shape : [...ir.input_shape],
+    complete: failed < 0 && nodes.every((n) => n.output_shape !== null),
   };
 }
 
-// ── Graph edits (v1 graphs are a sequential chain) ─────────────────────────
-
-/** Re-derive `inputs` and `output` so the chain is always valid structurally. */
-export function relink(ir: ModelIr): ModelIr {
-  const nodes = ir.nodes.map((n, i) => ({ ...n, inputs: i === 0 ? [] : [ir.nodes[i - 1].id] }));
-  return { ...ir, nodes, output: nodes.length ? nodes[nodes.length - 1].id : "" };
-}
+// ── Graph edits (topology lives in ir-graph.ts) ────────────────────────────
 
 /** A lowercase-identifier id unique within the graph: conv2d → conv2d_1, conv2d_2… */
 export function nextNodeId(type: string, existing: string[]): string {
@@ -435,7 +559,8 @@ export function defaultParams(type: string, incoming: number[]): Params {
   const first = incoming[0] ?? 1;
   switch (type) {
     case "Linear":
-      return { in_features: incoming.length === 1 ? first : 1, out_features: 64 };
+      // A flat input or a sequence (seq_len, F): the last dimension.
+      return { in_features: incoming.length <= 2 ? last : 1, out_features: 64 };
     case "Conv1d":
       return { in_channels: incoming.length === 2 ? first : 1, out_channels: 32, kernel_size: 3, padding: 1 };
     case "Conv2d":
@@ -471,37 +596,15 @@ export function defaultParams(type: string, incoming: number[]): Params {
       return { embed_dim: last, num_heads: 1 };
     case "TransformerEncoderLayer":
       return { d_model: last, nhead: 1, dim_feedforward: 256 };
+    case "Concat":
+      return { dim: 0 };
+    case "Slice":
+      return { dim: 0, start: 0, length: first }; // everything, to be narrowed
+    case "TransformerDecoderLayer":
+      return { d_model: last, nhead: 1, dim_feedforward: 256 };
     default:
       return {};
   }
-}
-
-/** Insert a layer after `afterId` (or at the end), with params seeded from the
- * shape flowing into that position. */
-export function insertLayer(ir: ModelIr, type: string, afterId: string | null): { ir: ModelIr; id: string } {
-  const at = afterId === null ? ir.nodes.length : ir.nodes.findIndex((n) => n.id === afterId) + 1;
-  const before = { ...ir, nodes: ir.nodes.slice(0, at) };
-  const shapes = inferShapes(before);
-  const incoming = shapes.error
-    ? ir.input_shape
-    : (shapes.nodes[shapes.nodes.length - 1]?.output_shape ?? ir.input_shape);
-  const id = nextNodeId(type, ir.nodes.map((n) => n.id));
-  const node: IrNode = { id, type, params: defaultParams(type, incoming), inputs: [] };
-  const nodes = [...ir.nodes.slice(0, at), node, ...ir.nodes.slice(at)];
-  return { ir: relink({ ...ir, nodes }), id };
-}
-
-export function removeLayer(ir: ModelIr, id: string): ModelIr {
-  return relink({ ...ir, nodes: ir.nodes.filter((n) => n.id !== id) });
-}
-
-export function moveLayer(ir: ModelIr, id: string, delta: -1 | 1): ModelIr {
-  const i = ir.nodes.findIndex((n) => n.id === id);
-  const j = i + delta;
-  if (i < 0 || j < 0 || j >= ir.nodes.length) return ir;
-  const nodes = [...ir.nodes];
-  [nodes[i], nodes[j]] = [nodes[j], nodes[i]];
-  return relink({ ...ir, nodes });
 }
 
 export function setParam(ir: ModelIr, id: string, name: string, value: ParamValue | undefined): ModelIr {
@@ -515,11 +618,6 @@ export function setParam(ir: ModelIr, id: string, name: string, value: ParamValu
       return { ...n, params };
     }),
   };
-}
-
-/** Rename a node id; the chain is relinked so `inputs`/`output` follow. */
-export function renameLayer(ir: ModelIr, id: string, next: string): ModelIr {
-  return relink({ ...ir, nodes: ir.nodes.map((n) => (n.id === id ? { ...n, id: next } : n)) });
 }
 
 const PYTHON_KEYWORDS = new Set([

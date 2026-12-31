@@ -35,6 +35,7 @@ celery_app.conf.update(
     imports=(
         "studio_api.jobs.tasks",
         "studio_api.jobs.scheduler",
+        "studio_api.agent.scheduler",
         "studio_api.datasets",
         "studio_api.training",
         "studio_api.deploy",
@@ -71,6 +72,10 @@ celery_app.conf.update(
         "reap-stale-jobs": {
             "task": "studio.reap_stale_jobs",
             "schedule": crontab(minute="*/10"),
+        },
+        "recover-stale-plans": {
+            "task": "studio.recover_stale_plans",
+            "schedule": crontab(),  # every minute
         },
         "db-backup-daily": {
             "task": "studio.daily_db_backup",

@@ -1,7 +1,7 @@
 """IR → PyTorch code (FR-5.4). Deterministic output: rendering the same IR
 always yields byte-identical code, and parse(render(ir)) == ir — except for
-composite Sequential/Residual/Concat graphs (R4.6), which render but don't
-yet round-trip; see _forward_lines_dag's docstring. An IR carrying an
+composite Residual/Concat graphs (R4.6, those with Add or Concat), which
+render but don't yet round-trip; see _forward_lines_dag's docstring. An IR carrying an
 opaque `Custom` node is refused outright rather than rendered: see
 render_model_code. The round-trip therefore stays exact in the direction it
 is claimed — code the IR fully describes — instead of becoming approximate
@@ -11,7 +11,9 @@ from typing import Any
 
 from studio_ir.schema import (
     FORCE_BATCH_FIRST,
+    INPUT_ROLES,
     MERGE_LAYER_TYPES,
+    SLICE_LAYER_TYPE,
     IrValidationError,
     ModelIR,
 )
@@ -42,6 +44,7 @@ PARAM_ORDER: dict[str, list[str]] = {
     "GRU": ["input_size", "hidden_size", "num_layers", "bidirectional"],
     "MultiheadAttention": ["embed_dim", "num_heads", "dropout"],
     "TransformerEncoderLayer": ["d_model", "nhead", "dim_feedforward", "dropout"],
+    "TransformerDecoderLayer": ["d_model", "nhead", "dim_feedforward", "dropout"],
 }
 
 def _render_value(value: Any) -> str:
@@ -83,6 +86,9 @@ def _is_pure_sequential(ir: ModelIR) -> bool:
     existing generated model and round-trip test is unaffected)."""
     previous: str | None = None
     for node in ir.nodes:
+        # A slice has no module to carry its id, so its variable does.
+        if node.type == SLICE_LAYER_TYPE:
+            return False
         if node.inputs != ([] if previous is None else [previous]):
             return False
         previous = node.id
@@ -98,8 +104,8 @@ def _forward_lines_dag(node: Any, input_var: str | list[str]) -> list[str]:
     its own `v_<id>`, read from `input_var` (one name, or — for Add/Concat —
     the list of every branch's name) instead of a single reused `x`.
 
-    This pattern isn't recognized by parse.py's round-trip extractor yet
-    (which only matches the single-`x` sequential pattern) — like LSTM/GRU/
+    parse.py reads this pattern back only for graphs with a Slice or a
+    TransformerDecoderLayer and no Add/Concat. The others — like LSTM/GRU/
     MultiheadAttention's own forward bodies, a composite-block model renders
     correctly but re-parses as opaque/custom code (returns None), the same
     documented, safe fallback this module already uses for those layers."""
@@ -112,7 +118,31 @@ def _forward_lines_dag(node: Any, input_var: str | list[str]) -> list[str]:
         assert isinstance(input_var, list)
         dim = int(p["dim"]) + 1  # +1: codegen always runs with a batch dim.
         return [f"        {out} = torch.cat([{', '.join(input_var)}], dim={dim})"]
+    if t in INPUT_ROLES:
+        assert isinstance(input_var, list)
+        target, memory = input_var
+        # Always causal. Sized from the tensor so it follows the target length,
+        # also in a traced or exported model.
+        return [
+            f"        {out} = self.{node.id}(",
+            f"            {target},",
+            f"            {memory},",
+            "            tgt_mask=torch.triu(",
+            "                torch.full(",
+            f"                    ({target}.size(1), {target}.size(1)),",
+            '                    float("-inf"),',
+            f"                    device={target}.device,",
+            f"                    dtype={target}.dtype,",
+            "                ),",
+            "                diagonal=1,",
+            "            ),",
+            "        )",
+        ]
     assert isinstance(input_var, str)
+    if t == SLICE_LAYER_TYPE:
+        dim, start = int(p["dim"]), int(p["start"])
+        index = ", ".join([":"] * (dim + 1) + [f"{start}:{start + int(p['length'])}"])
+        return [f"        {out} = {input_var}[{index}]"]
     if t in ("LSTM", "GRU"):
         bidirectional = bool(p.get("bidirectional", False))
         pick = "torch.cat([h_n[-2], h_n[-1]], dim=-1)" if bidirectional else "h_n[-1]"
@@ -150,8 +180,8 @@ def render_model_code(ir: ModelIR) -> str:
         "        super().__init__()",
     ]
     for node in ir.nodes:
-        if node.type in MERGE_LAYER_TYPES:
-            continue  # Add/Concat are plain tensor ops, not nn.Modules.
+        if node.type in MERGE_LAYER_TYPES or node.type == SLICE_LAYER_TYPE:
+            continue  # plain tensor ops, not nn.Modules
         args = _render_args(node.type, node.params)
         lines.append(f"        self.{node.id} = nn.{node.type}({args})")
     lines += ["", "    def forward(self, x: torch.Tensor) -> torch.Tensor:"]
@@ -164,7 +194,7 @@ def render_model_code(ir: ModelIR) -> str:
             input_var: str | list[str]
             if not node.inputs:
                 input_var = "x"
-            elif node.type in MERGE_LAYER_TYPES:
+            elif node.type in MERGE_LAYER_TYPES or node.type in INPUT_ROLES:
                 input_var = [_var(i) for i in node.inputs]
             else:
                 input_var = _var(node.inputs[0])

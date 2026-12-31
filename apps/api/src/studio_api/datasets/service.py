@@ -361,8 +361,12 @@ async def create_splits(
     await session.flush()
 
     # The underlying data is identical — carry the analysis forward.
+    # Re-read even if this session already holds the row: the report may have
+    # landed while `_next_version_number` waited for the dataset lock.
     source_analysis = await session.scalar(
-        select(DatasetAnalysis).where(DatasetAnalysis.dataset_version_id == version.id)
+        select(DatasetAnalysis)
+        .where(DatasetAnalysis.dataset_version_id == version.id)
+        .execution_options(populate_existing=True)
     )
     if source_analysis is not None:
         session.add(

@@ -171,3 +171,41 @@ describe("formatting", () => {
     expect(formatBytes(3.2 * 1024 ** 3)).toBe("3.2 GB");
   });
 });
+
+describe("estimateCost with branches", () => {
+  it("costs each layer from what it reads, not from the line above", () => {
+    const ir = irFromJson(fixtures.valid.concat_channels.ir)!;
+    const cost = estimateCost(ir, inferShapes(ir));
+    // Both convs read the 3-channel input; `b` would cost far more if it were fed `a`.
+    expect(cost.perNode.map((n) => n.flops)).toEqual([
+      2 * 4 * 3 * 9 * 64 + 4 * 64,
+      2 * 6 * 3 * 9 * 64 + 6 * 64,
+      0,
+      2 * 2 * 10 * 9 * 64 + 2 * 64,
+    ]);
+  });
+
+  it("still costs the branches declared after a layer of unknown shape", () => {
+    const ir = irFromJson(fixtures.valid.concat_channels.ir)!;
+    const walk = inferShapes(ir);
+    const nodes = walk.nodes.map((n) => (n.id === "a" ? { ...n, output_shape: null } : n));
+    expect(estimateCost(ir, { ...walk, nodes }).perNode.map((n) => n.id)).toContain("b");
+  });
+
+  it("counts an Add as one sum per extra branch", () => {
+    const ir = irFromJson(fixtures.valid.residual_add.ir)!;
+    const add = estimateCost(ir, inferShapes(ir)).perNode.find((n) => n.id === "add")!;
+    expect(add.flops).toBe(8 * 8 * 8);
+  });
+});
+
+describe("parity with studio_ir.cost", () => {
+  for (const name of ["encoder_decoder", "slice_last_dim"] as const) {
+    it(`matches build_cost_report for ${name}`, () => {
+      const { ir, flops } = fixtures.valid[name];
+      const model = irFromJson(ir)!;
+      const perNode = estimateCost(model, inferShapes(model)).perNode;
+      expect(Object.fromEntries(perNode.map((n) => [n.id, n.flops]))).toEqual(flops);
+    });
+  }
+});

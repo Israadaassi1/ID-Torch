@@ -4,20 +4,17 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion } from "motion/react";
 import { useParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
 
+import { ChartsSection, type ChartManifest } from "@/components/dataset-charts";
+import { DatasetReport } from "@/components/dataset-report";
 import { Discussion } from "@/components/discussion";
-import { LineChart, SERIES_COLORS } from "@/components/line-chart";
 import { datasetVersionMessage, LiveRegion } from "@/components/live-region";
 import { SplitsCard } from "@/components/splits-card";
 import { stratifyAvailability } from "@/lib/splits";
-import { useSvgPngExport } from "@/lib/use-chart-export";
 import { SummaryFacts } from "@/components/summary-facts";
 import { Badge, Button, Card, ErrorText, Input, type Tone } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
-import { API_URL, useAuth } from "@/lib/auth-store";
 import { columnStats, formatStat, type ColumnStats } from "@/lib/dataset-summary";
-import { describeWaveform, waveformPath, type WaveformClip } from "@/lib/waveform";
 import { DATASET_FILE_ACCEPT, uploadDatasetFile, uploadDatasetFolder } from "@/lib/upload";
 import { studioSocket } from "@/lib/ws";
 
@@ -287,7 +284,11 @@ function DatasetDetail({
       )}
 
       {active ? (
-        <VersionDetail version={active} onSelectVersion={onSelectVersion} />
+        <VersionDetail
+          datasetName={dataset.name}
+          version={active}
+          onSelectVersion={onSelectVersion}
+        />
       ) : (
         <Card className="p-8 text-center text-sm text-fg-secondary">
           No versions yet — upload a file to create v1.
@@ -387,9 +388,11 @@ function UploadButton({ datasetId }: { datasetId: string }) {
 }
 
 function VersionDetail({
+  datasetName,
   version,
   onSelectVersion,
 }: {
+  datasetName: string;
   onSelectVersion: (id: string) => void;
   version: {
     id: string;
@@ -493,458 +496,15 @@ function VersionDetail({
       )}
 
       {analysis.data?.report_md && (
-        <Card className="p-5">
-          <h3 className="mb-3 text-sm font-medium text-primary">AI analysis</h3>
-          <div className="markdown-body max-w-none overflow-x-auto break-words">
-            <ReactMarkdown>{analysis.data.report_md}</ReactMarkdown>
-          </div>
-        </Card>
+        <DatasetReport
+          key={version.id}
+          versionId={version.id}
+          title={`${datasetName}: dataset report`}
+          markdown={analysis.data.report_md}
+          manifest={(analysis.data.viz_manifest as ChartManifest | null) ?? null}
+          findings={analysis.data.findings}
+        />
       )}
-    </div>
-  );
-}
-
-type ChartManifest = { charts: { key: string; type: string; title: string }[] };
-
-type ChartPayload = {
-  key: string;
-  type: string;
-  title: string;
-  labels?: string[];
-  values?: number[];
-  bin_edges?: number[];
-  counts?: number[];
-  matrix?: number[][];
-  classes?: { label: string; samples: { name: string; thumbnail_png: string }[] }[];
-  x_label?: string;
-  timestamps?: string[];
-  series?: { label: string; values: (number | null)[] }[];
-  points_total?: number;
-  columns?: string[];
-  explained_variance?: number[];
-  points?: { x: number; y: number; label: string | null }[];
-  rows_total?: number;
-  rows_used?: number;
-  clips?: WaveformClip[];
-  undrawable?: number;
-};
-
-function ChartsSection({
-  versionId,
-  manifest,
-}: {
-  versionId: string;
-  manifest: ChartManifest;
-}) {
-  const charts = useQuery({
-    queryKey: ["charts", versionId],
-    queryFn: async () => {
-      const token = await useAuth.getState().ensureFreshToken();
-      const loaded = await Promise.all(
-        manifest.charts.map(async (c) => {
-          // The API 307-redirects to a presigned storage URL; fetch follows.
-          const res = await fetch(
-            `${API_URL}/api/v1/dataset-versions/${versionId}/viz/${c.key}`,
-            { headers: token ? { authorization: `Bearer ${token}` } : {} },
-          );
-          if (!res.ok) return null;
-          return (await res.json()) as ChartPayload;
-        }),
-      );
-      return loaded.filter((c): c is ChartPayload => c !== null);
-    },
-  });
-
-  if (!charts.data?.length) return null;
-
-  return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      {charts.data.map((chart) => (
-        <Card
-          key={chart.key}
-          className={`p-4 ${
-            ["heatmap", "gallery", "timeseries", "projection", "waveform"].includes(chart.type)
-              ? "lg:col-span-2"
-              : ""
-          }`}
-        >
-          <h3 className="mb-3 text-sm font-medium text-fg-secondary">{chart.title}</h3>
-          {chart.type === "bar" && chart.labels && chart.values && (
-            <BarList labels={chart.labels} values={chart.values} />
-          )}
-          {chart.type === "histogram" && chart.counts && chart.bin_edges && (
-            <Histogram counts={chart.counts} edges={chart.bin_edges} />
-          )}
-          {chart.type === "heatmap" && chart.labels && chart.matrix && (
-            <Heatmap labels={chart.labels} matrix={chart.matrix} />
-          )}
-          {chart.type === "gallery" && chart.classes && (
-            <ImageGallery classes={chart.classes} />
-          )}
-          {chart.type === "waveform" && chart.clips && (
-            <Waveforms clips={chart.clips} undrawable={chart.undrawable ?? 0} />
-          )}
-          {chart.type === "timeseries" && chart.timestamps && chart.series && (
-            <TimeSeries
-              timestamps={chart.timestamps}
-              series={chart.series}
-              xLabel={chart.x_label ?? "time"}
-              title={chart.title}
-              pointsTotal={chart.points_total}
-            />
-          )}
-          {chart.type === "projection" && chart.points && (
-            <FeatureProjection
-              points={chart.points}
-              explainedVariance={chart.explained_variance ?? []}
-              columns={chart.columns ?? []}
-              rowsTotal={chart.rows_total}
-              rowsUsed={chart.rows_used}
-            />
-          )}
-        </Card>
-      ))}
-    </div>
-  );
-}
-
-function BarList({ labels, values }: { labels: string[]; values: number[] }) {
-  const max = Math.max(...values, 1);
-  return (
-    <ul className="flex flex-col gap-2">
-      {labels.map((label, i) => (
-        <li key={label} className="flex items-center gap-3 text-sm">
-          <span className="w-24 truncate font-mono text-xs text-fg">{label}</span>
-          <div className="h-2 flex-1 overflow-hidden rounded-full bg-white/8">
-            <div
-              className="h-full rounded-full bg-accent/70"
-              style={{ width: `${(values[i] / max) * 100}%` }}
-            />
-          </div>
-          <span className="w-12 text-right text-xs text-fg-muted">{values[i]}</span>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-function Histogram({ counts, edges }: { counts: number[]; edges: number[] }) {
-  const max = Math.max(...counts, 1);
-  const fmt = (n: number) =>
-    Math.abs(n) >= 1000 ? n.toExponential(1) : Number(n.toFixed(2)).toString();
-  return (
-    <div>
-      <div className="flex h-24 items-end gap-0.5">
-        {counts.map((count, i) => (
-          <div
-            key={i}
-            title={`${fmt(edges[i])}–${fmt(edges[i + 1])}: ${count}`}
-            className="flex-1 rounded-t bg-primary/60"
-            style={{ height: `${(count / max) * 100}%` }}
-          />
-        ))}
-      </div>
-      <div className="mt-1 flex justify-between text-[10px] text-fg-muted">
-        <span>{fmt(edges[0])}</span>
-        <span>{fmt(edges[edges.length - 1])}</span>
-      </div>
-    </div>
-  );
-}
-
-/** R4.5: a pairwise correlation matrix. Color is a redundant cue, not the
- * only one — every cell also shows its numeric value, so this stays
- * readable without relying on color at all (NFR-5). Positive correlation
- * tints toward primary, negative toward danger; strength sets opacity. */
-/** A dataset numeric column plotted against its own time axis. Reuses the
- *  shared LineChart (and with it the PNG export, spoken summary and
- *  data-table fallback) by mapping timestamps to epoch milliseconds for
- *  positioning, passing a date formatter so the accessible fallback reads as
- *  dates rather than epoch integers. */
-function TimeSeries({
-  timestamps,
-  series,
-  xLabel,
-  title,
-  pointsTotal,
-}: {
-  timestamps: string[];
-  series: { label: string; values: (number | null)[] }[];
-  xLabel: string;
-  title: string;
-  pointsTotal?: number;
-}) {
-  const xs = timestamps.map((t) => new Date(t).getTime());
-  const chartSeries = series.map((s) => ({
-    label: s.label,
-    // A null is a gap, not a zero: drop the point rather than invent one.
-    points: s.values
-      .map((v, i) => [xs[i], v] as [number, number | null])
-      .filter((pt): pt is [number, number] => pt[1] !== null && Number.isFinite(pt[0])),
-  }));
-  const formatStamp = (x: number) => new Date(x).toISOString().slice(0, 16).replace("T", " ");
-  return (
-    <div>
-      <div className="overflow-x-auto">
-        <LineChart series={chartSeries} title={title} xLabel={xLabel} xFormat={formatStamp} />
-      </div>
-      {pointsTotal !== undefined && pointsTotal > timestamps.length && (
-        <p className="mt-1 text-xs text-fg-muted">
-          Showing {timestamps.length} of {pointsTotal} rows, evenly sampled across the full
-          time span.
-        </p>
-      )}
-    </div>
-  );
-}
-
-/** 2-D PCA of the dataset own feature space. Deliberately distinct from the
- *  Explain page embedding projection, which projects a trained model
- *  activations: the title says which one this is, and the explained-variance
- *  figures say how much of the data the picture accounts for. */
-function FeatureProjection({
-  points,
-  explainedVariance,
-  columns,
-  rowsTotal,
-  rowsUsed,
-}: {
-  points: { x: number; y: number; label: string | null }[];
-  explainedVariance: number[];
-  columns: string[];
-  rowsTotal?: number;
-  rowsUsed?: number;
-}) {
-  const labels = [...new Set(points.map((pt) => pt.label).filter((l): l is string => l !== null))];
-  const xs = points.map((pt) => pt.x);
-  const ys = points.map((pt) => pt.y);
-  const xMin = Math.min(...xs);
-  const xMax = Math.max(...xs);
-  const yMin = Math.min(...ys);
-  const yMax = Math.max(...ys);
-  const xSpan = xMax - xMin || 1;
-  const ySpan = yMax - yMin || 1;
-  const width = 560;
-  const height = 280;
-  const pad = 12;
-  const toX = (x: number) => pad + ((x - xMin) / xSpan) * (width - 2 * pad);
-  const toY = (y: number) => height - pad - ((y - yMin) / ySpan) * (height - 2 * pad);
-  const variance = explainedVariance.map((v) => `${(v * 100).toFixed(1)}%`);
-  // R4.5's last remaining piece: the scatter is SVG like the line charts, so
-  // it exports through the same helper. The image gallery is the one chart
-  // type this cannot apply to, being raster already.
-  const { svgRef, exportError, exportPng } = useSvgPngExport(
-    "feature projection",
-    width,
-    height,
-  );
-
-  return (
-    <div>
-      <svg
-        ref={svgRef}
-        viewBox={`0 0 ${width} ${height}`}
-        className="w-full"
-        role="img"
-        aria-label={`PCA projection of ${columns.length} numeric columns, ${points.length} points`}
-      >
-        {points.map((pt, i) => {
-          const index = pt.label === null ? -1 : labels.indexOf(pt.label);
-          const fill =
-            index < 0 ? "var(--color-fg-muted)" : SERIES_COLORS[index % SERIES_COLORS.length];
-          // Shape varies with the class as well as colour, so the classes stay
-          // distinguishable without relying on colour alone (NFR-5).
-          const shape = index < 0 ? 0 : index % 3;
-          const cx = toX(pt.x);
-          const cy = toY(pt.y);
-          if (shape === 1) {
-            return (
-              <rect key={i} x={cx - 2.5} y={cy - 2.5} width={5} height={5} fill={fill} opacity={0.75} />
-            );
-          }
-          if (shape === 2) {
-            return (
-              <polygon
-                key={i}
-                points={`${cx},${cy - 3} ${cx + 3},${cy + 3} ${cx - 3},${cy + 3}`}
-                fill={fill}
-                opacity={0.75}
-              />
-            );
-          }
-          return <circle key={i} cx={cx} cy={cy} r={2.5} fill={fill} opacity={0.75} />;
-        })}
-      </svg>
-      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-fg-secondary">
-        {labels.map((label, i) => (
-          <span key={label} className="flex items-center gap-1.5">
-            <span
-              className="inline-block size-2"
-              style={{
-                background: SERIES_COLORS[i % SERIES_COLORS.length],
-                borderRadius: i % 3 === 0 ? "9999px" : undefined,
-                clipPath: i % 3 === 2 ? "polygon(50% 0, 100% 100%, 0 100%)" : undefined,
-              }}
-            />
-            {label} <span className="text-fg-muted">({SHAPE_NAMES[i % 3]})</span>
-          </span>
-        ))}
-        <button
-          type="button"
-          onClick={() => void exportPng()}
-          className="ml-auto text-[10px] text-fg-muted hover:text-fg-secondary"
-        >
-          Download PNG
-        </button>
-      </div>
-      <ErrorText>{exportError}</ErrorText>
-      {variance.length === 2 && (
-        <p className="mt-1 text-xs text-fg-muted">
-          Component 1 explains {variance[0]} of the variance, component 2 {variance[1]}, from{" "}
-          {columns.length} numeric column{columns.length === 1 ? "" : "s"}
-          {rowsUsed !== undefined && rowsTotal !== undefined && rowsUsed < rowsTotal
-            ? `, over the ${rowsUsed} of ${rowsTotal} rows with no missing values`
-            : ""}
-          .
-        </p>
-      )}
-    </div>
-  );
-}
-
-const SHAPE_NAMES = ["circle", "square", "triangle"];
-
-function ImageGallery({
-  classes,
-}: {
-  classes: { label: string; samples: { name: string; thumbnail_png: string }[] }[];
-}) {
-  return (
-    <div className="flex flex-col gap-4">
-      {classes.map((entry) => (
-        <div key={entry.label} className="flex flex-col gap-2">
-          <h4 className="font-mono text-xs text-fg-muted">
-            {entry.label}{" "}
-            <span className="text-fg-muted/70">
-              ({entry.samples.length} shown)
-            </span>
-          </h4>
-          <ul className="flex flex-wrap gap-2">
-            {entry.samples.map((sample) => (
-              <li key={sample.name}>
-                {/* Thumbnails are inlined data: URIs from the stored chart,
-                    so next/image would have nothing to optimize. */}
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={sample.thumbnail_png}
-                  alt={`Sample from class ${entry.label}: ${sample.name}`}
-                  title={sample.name}
-                  className="size-16 rounded border border-white/10 object-contain bg-white/5"
-                />
-              </li>
-            ))}
-          </ul>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-const WAVE_W = 240;
-const WAVE_H = 48;
-
-/** Sampled clips' envelopes grouped by class (R4.5) — the audio counterpart
- * of ImageGallery. Each picture's description is both the SVG's accessible
- * name and visible caption text, so nothing is conveyed by shape alone. */
-function Waveforms({ clips, undrawable }: { clips: WaveformClip[]; undrawable: number }) {
-  const byClass = new Map<string, WaveformClip[]>();
-  for (const clip of clips) byClass.set(clip.label, [...(byClass.get(clip.label) ?? []), clip]);
-  return (
-    <div className="flex flex-col gap-4">
-      {[...byClass.entries()].map(([label, group]) => (
-        <div key={label} className="flex flex-col gap-2">
-          <h4 className="font-mono text-xs text-fg-muted">
-            {label} <span className="text-fg-muted/70">({group.length} shown)</span>
-          </h4>
-          <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {group.map((clip) => {
-              const description = describeWaveform(clip);
-              return (
-                <li key={clip.name} className="flex flex-col gap-1">
-                  <svg
-                    viewBox={`0 0 ${WAVE_W} ${WAVE_H}`}
-                    preserveAspectRatio="none"
-                    role="img"
-                    aria-label={`Waveform of ${clip.name}: ${description}`}
-                    className="h-12 w-full rounded border border-white/10 bg-white/5 text-accent"
-                  >
-                    <line x1={0} x2={WAVE_W} y1={WAVE_H / 2} y2={WAVE_H / 2} className="stroke-white/15" strokeWidth={1} />
-                    <path
-                      d={waveformPath(clip.peaks, WAVE_W, WAVE_H)}
-                      stroke="currentColor"
-                      strokeWidth={Math.max(1, (WAVE_W / Math.max(clip.peaks.length, 1)) * 0.7)}
-                      fill="none"
-                    />
-                  </svg>
-                  <span className="truncate font-mono text-[11px] text-fg-muted" title={clip.name}>
-                    {clip.name}
-                  </span>
-                  <span className="text-xs text-fg-secondary">{description}</span>
-                </li>
-              );
-            })}
-          </ul>
-        </div>
-      ))}
-      {undrawable > 0 && (
-        <p className="text-xs text-fg-muted">
-          {undrawable} sampled {undrawable === 1 ? "clip isn't" : "clips aren't"} drawn — waveforms are
-          shown for PCM WAV only; other formats still contribute the statistics above.
-        </p>
-      )}
-    </div>
-  );
-}
-
-function Heatmap({ labels, matrix }: { labels: string[]; matrix: number[][] }) {
-  const cellColor = (value: number) => {
-    const intensity = Math.min(1, Math.abs(value));
-    const tone = value >= 0 ? "var(--color-primary)" : "var(--color-danger)";
-    return { backgroundColor: tone, opacity: 0.15 + intensity * 0.6 };
-  };
-  return (
-    <div className="overflow-x-auto">
-      <table className="border-collapse text-xs">
-        <thead>
-          <tr>
-            <th className="p-1" />
-            {labels.map((label) => (
-              <th key={label} className="p-1 font-mono text-[10px] text-fg-muted" title={label}>
-                {label.length > 6 ? `${label.slice(0, 5)}…` : label}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {matrix.map((row, i) => (
-            <tr key={labels[i]}>
-              <th className="pr-2 text-right font-mono text-[10px] text-fg-muted" title={labels[i]}>
-                {labels[i].length > 8 ? `${labels[i].slice(0, 7)}…` : labels[i]}
-              </th>
-              {row.map((value, j) => (
-                <td
-                  key={labels[j]}
-                  title={`${labels[i]} × ${labels[j]}: ${value.toFixed(2)}`}
-                  className="size-10 border border-white/5 text-center font-mono text-[10px] text-fg"
-                  style={cellColor(value)}
-                >
-                  {value.toFixed(2)}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
     </div>
   );
 }

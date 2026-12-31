@@ -3,6 +3,7 @@ Postgres (and MinIO for the storage-quota case), same as every integration
 test in this suite."""
 
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -12,7 +13,8 @@ from helpers import make_project, make_user
 from studio_api import quotas
 from studio_api.agent import llm_client
 from studio_api.agent.llm_client import LlmUsage
-from studio_api.models import AiUsage, Project
+from studio_api.agent.tools import get_tool
+from studio_api.models import AiUsage, Job, JobStatus, Project
 from test_datasets import create_dataset, upload_and_complete
 from test_experiments import _model_and_dataset
 
@@ -292,3 +294,50 @@ async def test_settings_patch_rejects_a_non_positive_quota(client: httpx.AsyncCl
             headers=user["headers"],
         )
         assert r.status_code == 422
+
+
+@pytest.mark.parametrize("status", [JobStatus.cancelled, JobStatus.failed, JobStatus.running])
+async def test_sweep_time_uses_up_the_training_quota(
+    client: httpx.AsyncClient, db_session: Any, status: JobStatus
+) -> None:
+    async with client:
+        user = await make_user(client, "quota-sweep")
+        pid = await make_project(client, user)
+        await _set_quota(client, pid, user["headers"], quota_training_minutes_per_day=5)
+        await quotas.check_training_quota(db_session, uuid.UUID(pid))
+
+        midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        start = max(datetime.now(UTC) - timedelta(minutes=6), midnight)
+        db_session.add(
+            Job(
+                project_id=uuid.UUID(pid), kind="training.hpo_study", queue="training",
+                status=status, started_at=start,
+                finished_at=None if status == JobStatus.running else datetime.now(UTC),
+            )
+        )
+        await db_session.commit()
+
+        used = await quotas.usage_summary(db_session, uuid.UUID(pid))
+        assert used["training_minutes_per_day"]["used"] == pytest.approx(6, abs=1)
+
+        # The built-in network has no model to check, but is still refused.
+        dsv = await upload_and_complete(
+            client, user["headers"],
+            (await create_dataset(client, user["headers"], pid, "q"))["id"],
+            "q.csv", b"f1,label\n1,a\n2,b\n",
+        )
+        r = await client.post(
+            f"/api/v1/projects/{pid}/hpo-studies",
+            json={"name": "s", "dataset_version_id": dsv.json()["id"]},
+            headers=user["headers"],
+        )
+        assert r.status_code == 429, r.text
+        assert r.json()["error"]["code"] == "quota.training_exceeded"
+
+        tool = get_tool("create_hpo_study")
+        assert tool is not None
+        result = await tool.handler(
+            db_session, uuid.UUID(pid), uuid.UUID(user["id"]),
+            {"name": "s", "dataset_version_id": dsv.json()["id"]},
+        )
+        assert result.get("error") is True and "quota" in result["summary"], result

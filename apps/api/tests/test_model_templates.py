@@ -197,10 +197,8 @@ WEB_MODELS_PAGE = (
     Path(__file__).parents[2] / "web" / "src" / "app" / "(app)" / "p" / "[projectId]"
     / "models" / "page.tsx"
 )
-# A template with no trainer would let a user build a model the Train page
-# cannot train (its dataset filter would even pick the wrong modality), so
-# the web picker leaves it out on purpose. The agent may still build it.
-NOT_IN_WEB_PICKER = {"segmentation_fcn": "no segmentation trainer or mask dataset format yet"}
+# Name a template here, with the reason, to keep it out of the web picker.
+NOT_IN_WEB_PICKER: dict[str, str] = {}
 
 
 def test_agent_tool_offers_exactly_the_registered_templates() -> None:

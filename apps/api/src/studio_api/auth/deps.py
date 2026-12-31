@@ -14,7 +14,8 @@ from studio_api.models import User
 from studio_api.projects.scope import limit_to_project
 
 # A project key is not a login: these act on the account, hand out access that
-# would outlive the key, or can't be undone.
+# would outlive the key, or can't be undone. Approving the assistant's plan is
+# the human check on its actions, so it needs a person too.
 # Named by handler: route paths carry their prefix in some FastAPI versions only.
 _SIGNED_IN_ONLY = {
     "studio_api.projects.router.create_project",
@@ -28,6 +29,7 @@ _SIGNED_IN_ONLY = {
     "studio_api.projects.router.delete_project",
     "studio_api.deploy.router.create_key",
     "studio_api.deploy.router.revoke_key",
+    "studio_api.agent.router.approve_plan",
 }
 
 

@@ -6,25 +6,31 @@ report lands on the analysis, usage is recorded, and the platform degrades
 gracefully without a key.
 """
 
+import asyncio
 import uuid
 from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from helpers import make_project, make_user
 from studio_api.agent import llm_client
 from studio_api.agent.llm_client import LlmUsage
+from studio_api.datasets import report, service
 from studio_api.datasets.report import (
     DatasetReport,
     PreprocessingRecommendation,
     render_report_md,
+    store_report,
 )
-from studio_api.models import AiUsage, Job
+from studio_api.db import get_engine
+from studio_api.jobs.service import enqueue_job
+from studio_api.models import AiUsage, DatasetAnalysis, DatasetVersion, Job
 from test_datasets import create_dataset, upload_and_complete
 
+USAGE = LlmUsage("m", 1, 1, 0, 0)
 CSV = b"price,quantity,label\n1.0,2,a\n2.0,3,b\n3.0,4,a\n"
 
 FIXTURE_REPORT = DatasetReport(
@@ -140,3 +146,197 @@ async def test_without_key_no_report_job_runs(
         ).all()
     )
     assert report_jobs == []
+
+
+# --- Splits made before the report is ready ---------------------------------
+
+
+async def _version_without_report(
+    client: httpx.AsyncClient, csv: bytes = CSV
+) -> tuple[dict[str, Any], str, str]:
+    """(user, project id, version id) for an ingested version with no report yet."""
+    user = await make_user(client, "early")
+    pid = await make_project(client, user)
+    dataset = await create_dataset(client, user["headers"], pid, "early")
+    r = await upload_and_complete(client, user["headers"], dataset["id"], "data.csv", csv)
+    assert r.status_code == 200, r.text
+    return user, pid, r.json()["id"]
+
+
+async def _split(
+    client: httpx.AsyncClient, user: dict[str, Any], version_id: str, **extra: Any
+) -> str:
+    r = await client.post(
+        f"/api/v1/dataset-versions/{version_id}/splits",
+        json={
+            "train": {"fraction": 0.6},
+            "val": {"fraction": 0.2},
+            "test": {"fraction": 0.2},
+            **extra,
+        },
+        headers=user["headers"],
+    )
+    assert r.status_code == 201, r.text
+    return str(r.json()["id"])
+
+
+async def _report_of(client: httpx.AsyncClient, user: dict[str, Any], version_id: str) -> Any:
+    r = await client.get(
+        f"/api/v1/dataset-versions/{version_id}/analysis", headers=user["headers"]
+    )
+    assert r.status_code == 200, r.text
+    return r.json()["report_md"]
+
+
+async def _run_report_job(db_session: AsyncSession, pid: str, version_id: str) -> None:
+    await enqueue_job(
+        db_session,
+        "analysis.dataset_report",
+        {"dataset_version_id": version_id},
+        project_id=uuid.UUID(pid),
+    )
+
+
+async def test_report_finishing_after_splits_reaches_them_with_one_ai_call(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with client:
+        user, pid, root = await _version_without_report(client)
+        first = await _split(client, user, root)
+        second = await _split(client, user, first)  # a split of a split
+        kept = await _split(client, user, root)
+        await db_session.execute(
+            update(DatasetAnalysis)
+            .where(DatasetAnalysis.dataset_version_id == uuid.UUID(kept))
+            .values(report_md="already here")
+        )
+        await db_session.commit()
+
+        calls = 0
+
+        async def fake_generate(*args: Any, **kwargs: Any) -> tuple[Any, LlmUsage]:
+            nonlocal calls
+            calls += 1
+            return FIXTURE_REPORT, LlmUsage("m", 1, 1, 0, 0)
+
+        monkeypatch.setattr(llm_client, "generate_structured", fake_generate)
+        await _run_report_job(db_session, pid, root)
+        await _run_report_job(db_session, pid, root)  # a redelivered job
+        after = await _split(client, user, first)
+
+        expected = render_report_md(FIXTURE_REPORT)
+        for version_id in (root, first, second, after):
+            assert await _report_of(client, user, version_id) == expected
+        assert await _report_of(client, user, kept) == "already here"
+        assert calls == 1
+
+
+async def test_split_in_flight_while_the_report_lands_still_gets_it(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The split has read "no report" but not committed when the job writes."""
+    async with client:
+        user, pid, root = await _version_without_report(client)
+        sessions = async_sessionmaker(get_engine(), expire_on_commit=False)
+        reached, release = asyncio.Event(), asyncio.Event()
+        async with sessions() as splitting, sessions() as reporting:
+            real_commit = splitting.commit
+
+            async def held_commit() -> None:
+                reached.set()
+                await release.wait()
+                await real_commit()
+
+            monkeypatch.setattr(splitting, "commit", held_commit)
+            version = await splitting.get(DatasetVersion, uuid.UUID(root))
+            assert version is not None
+            split = asyncio.create_task(
+                service.create_splits(
+                    splitting,
+                    version,
+                    project_id=uuid.UUID(pid),
+                    actor_id=uuid.UUID(user["id"]),
+                    fractions={"train": 0.6, "val": 0.2, "test": 0.2},
+                    seed=1,
+                )
+            )
+            await reached.wait()
+            writing = store_report(reporting, uuid.UUID(root), "the report", USAGE, None)
+            job = asyncio.create_task(writing)
+            await asyncio.wait({job}, timeout=1)
+            release.set()
+            new_version = await split
+            await job
+
+        assert await _report_of(client, user, str(new_version.id)) == "the report"
+
+
+async def test_a_second_delivery_cannot_replace_the_report(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """Two overlapping deliveries both pass the early return."""
+    async with client:
+        user, _pid, root = await _version_without_report(client)
+        split = await _split(client, user, root)
+        await store_report(db_session, uuid.UUID(root), "first", USAGE, None)
+        await store_report(db_session, uuid.UUID(root), "second", USAGE, None)
+        assert await _report_of(client, user, root) == "first"
+        assert await _report_of(client, user, split) == "first"
+
+
+async def test_report_committing_during_a_stratified_split_is_copied(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stratify check loads the analysis before the report commits."""
+    real_label = service._stratification_label
+    held: list[DatasetAnalysis | None] = []  # keeps the row in the identity map
+
+    async def label_then_report(session: AsyncSession, version: DatasetVersion) -> str:
+        held.append(
+            await session.scalar(
+                select(DatasetAnalysis).where(DatasetAnalysis.dataset_version_id == version.id)
+            )
+        )
+        label = await real_label(session, version)
+        async with async_sessionmaker(get_engine())() as other:
+            await store_report(other, version.id, "the report", USAGE, None)
+        return label
+
+    async with client:
+        user, _pid, root = await _version_without_report(client)
+        monkeypatch.setattr(service, "_stratification_label", label_then_report)
+        split = await _split(client, user, root, strategy="stratified")
+        assert await _report_of(client, user, split) == "the report"
+
+
+async def test_crash_after_the_report_commits_loses_neither_usage_nor_event(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with client:
+        user, pid, root = await _version_without_report(client)
+
+        async def fake_generate(*args: Any, **kwargs: Any) -> tuple[Any, LlmUsage]:
+            return FIXTURE_REPORT, USAGE
+
+        monkeypatch.setattr(llm_client, "generate_structured", fake_generate)
+        real_store = report.store_report
+
+        async def store_then_crash(*args: Any) -> None:
+            await real_store(*args)
+            raise RuntimeError("worker died")
+
+        monkeypatch.setattr(report, "store_report", store_then_crash)
+        await _run_report_job(db_session, pid, root)
+        monkeypatch.setattr(report, "store_report", real_store)
+
+        events: list[str] = []
+
+        async def record_status(_s: Any, _c: Any, _v: Any, status: str) -> None:
+            events.append(status)
+
+        monkeypatch.setattr(report, "_emit_status", record_status)
+        await _run_report_job(db_session, pid, root)  # the redelivery
+
+        assert events == ["report_ready"]
+        rows = await db_session.scalars(select(AiUsage).where(AiUsage.project_id == uuid.UUID(pid)))
+        assert [r.purpose for r in rows] == ["dataset_report"]

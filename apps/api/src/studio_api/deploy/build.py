@@ -33,7 +33,7 @@ from studio_api.models import (
 )
 from studio_api.settings import get_settings
 from studio_api.storage import service as storage
-from studio_api.training.executor import _embedding_vocab_size
+from studio_api.training.executor import _smallest_vocab_size
 
 
 def _sessions() -> tuple[Any, async_sessionmaker[AsyncSession]]:
@@ -88,10 +88,11 @@ async def _build(
         checkpoint_key = registry_version.checkpoint_key
         project_id = deployment.project_id
         # Text models take integer token ids, not floats — a random float
-        # example would fail nn.Embedding during tracing/export.
+        # example would fail nn.Embedding during tracing/export. Ids valid for
+        # every table: an encoder-decoder's two vocabularies differ in size.
         ir_nodes = (model_version.ir or {}).get("nodes", [])
         is_token_input = any(n.get("type") == "Embedding" for n in ir_nodes)
-        vocab_size = _embedding_vocab_size(model_version.ir or {}) if is_token_input else None
+        vocab_size = _smallest_vocab_size(model_version.ir or {}) if is_token_input else None
 
     if not checkpoint_key:
         await _fail_build(sessions, ctx, build_id, "registry version has no checkpoint")
@@ -203,10 +204,12 @@ async def _run_export(workspace: Path) -> tuple[dict[str, Any] | None, str]:
     timeout = get_settings().export_timeout_seconds
     try:
         proc = await asyncio.to_thread(
-            sandbox_runner.run, launch, timeout=timeout, encoding="utf-8"
+            sandbox_runner.run, launch, timeout=timeout, encoding="utf-8", whole_stdout=True
         )
     except subprocess.TimeoutExpired:
         return None, f"export timed out after {timeout}s"
+    except sandbox_runner.OutputTooLarge as exc:
+        return None, f"export {exc}"
     if proc.returncode != 0:
         return None, proc.stderr
     for line in reversed(proc.stdout.splitlines()):

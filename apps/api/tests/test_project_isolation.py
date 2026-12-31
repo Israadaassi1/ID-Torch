@@ -349,7 +349,7 @@ async def test_comment_ids_must_belong_to_the_project(
         r = await post(victim, target_id=theirs)
         assert r.status_code == 201, r.text
         foreign_parent = r.json()["id"]
-        r = await post(attacker, target_id=attacker.dataset_version_id, target_type="code_file")
+        r = await post(attacker, target_id=attacker.model_version_id, target_type="code_file")
         assert r.status_code == 201, r.text
         other_target_parent = r.json()["id"]
         before = await _rows(db_session, Comment)
@@ -358,6 +358,8 @@ async def test_comment_ids_must_belong_to_the_project(
             for target in (theirs, str(uuid.uuid4())):
                 r = await post(attacker, target_type=kind, target_id=target)
                 assert r.status_code == 404, r.text
+        r = await post(attacker, target_type="code_file", target_id=victim.model_version_id)
+        assert r.status_code == 404, r.text
 
         answers = []
         for parent in (foreign_parent, other_target_parent, str(uuid.uuid4())):

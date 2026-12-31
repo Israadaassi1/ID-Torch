@@ -557,10 +557,60 @@ def _sample_shape(
     return [len(rows), width], values
 
 
+def _depth(value: Any) -> int:
+    depth = 0
+    while isinstance(value, list) and depth < 5:
+        depth += 1
+        value = value[0] if value else None
+    return depth
+
+
+def _nested_sample_shape(
+    inputs: Any, input_shape: list[int] | None
+) -> tuple[list[int], list[float]]:
+    """`_sample_shape` for inputs nested deeper than rows, as images are: the
+    shape, batch included, and the values."""
+    details = {"expected_shape": input_shape, "dtype": "float32"}
+    sizes: list[int] = []
+    probe = inputs
+    while isinstance(probe, list) and len(sizes) < 5:
+        sizes.append(len(probe))
+        probe = probe[0] if probe else None
+    try:
+        if input_shape is None or len(sizes) not in (len(input_shape), len(input_shape) + 1):
+            raise ValueError("wrong depth")
+        level: list[Any] = [inputs]
+        for size in sizes:
+            if not all(isinstance(item, list) and len(item) == size for item in level):
+                raise ValueError("ragged")
+            level = [value for item in level for value in item]
+        if not level or not all(
+            isinstance(v, int | float) and abs(v) < _FLOAT32_OVERFLOW for v in level
+        ):
+            raise ValueError("not finite numbers")
+    except (ValueError, TypeError) as exc:
+        raise ApiError(
+            "validation.failed",
+            f"Expected one sample of shape {input_shape}, or a batch of them, holding "
+            "finite numbers.",
+            422,
+            details,
+        ) from exc
+    batch = [] if len(sizes) > len(input_shape) else [1]
+    return [*batch, *sizes], level
+
+
 def _check_inputs(
     request: dict[str, Any], input_shape: list[int] | None
 ) -> tuple[list[int], list[float]]:
-    shape, values = _sample_shape(request["inputs"], request["dtype"], input_shape)
+    inputs = request["inputs"]
+    if inputs and isinstance(inputs[0], list) and inputs[0] and isinstance(inputs[0][0], list):
+        shape, values = _nested_sample_shape(inputs, input_shape)
+        # The model process only adds a batch dimension to a flat sample.
+        if input_shape is not None and _depth(inputs) == len(input_shape):
+            request["inputs"] = [inputs]
+    else:
+        shape, values = _sample_shape(inputs, request["dtype"], input_shape)
     # A number takes at most some 25 bytes: only a huge batch needs measuring.
     if len(values) * 25 > MAX_REQUEST_BYTES and len(json.dumps(request)) > MAX_REQUEST_BYTES:
         raise ApiError("validation.failed", "Inputs are too large.", 422)
@@ -611,6 +661,9 @@ def _result(reply: dict[str, Any]) -> dict[str, Any]:
         raise ModelFailed("the reply has the wrong fields")
     shape = _shape(reply["output"])
     argmax = reply["argmax"]
+    # One answer per pixel or cell (serve_script.py): the output alone.
+    if len(shape) >= 4 and argmax is None and reply["probabilities"] is None:
+        return {key: reply[key] for key in ("output", "argmax", "probabilities")}
     consistent = _shape(reply["probabilities"]) == shape
     # An empty tensor's lists don't show its whole shape.
     if 0 not in shape:
@@ -626,7 +679,7 @@ def _result(reply: dict[str, Any]) -> dict[str, Any]:
 async def predict(
     build_id: uuid.UUID,
     torchscript_key: str,
-    inputs: list[list[float]] | list[float],
+    inputs: list[Any],
     dtype: str = "float32",
     input_shape: list[int] | None = None,
 ) -> dict[str, Any]:
@@ -664,6 +717,14 @@ async def predict(
                 )
             if dtype == "long":
                 await asyncio.to_thread(_check_token_ids, values, vocab_size)
+                # With several vocabularies an id can pass the check above (the
+                # largest) and still be beyond its own table.
+                if "index out of range in self" in str(reply.get("error")):
+                    raise ApiError(
+                        "validation.failed",
+                        "A token id is beyond the vocabulary it is looked up in.",
+                        422,
+                    )
         # Good input: the failure is the model's, not the caller's.
         raise ModelFailed(str(reply.get("error"))[-2000:])
     return await asyncio.to_thread(_result, reply)

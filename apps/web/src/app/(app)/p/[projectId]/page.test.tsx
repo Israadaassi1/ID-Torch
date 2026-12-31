@@ -56,4 +56,22 @@ describe("project overview", () => {
     });
     await waitFor(() => cards.forEach((c) => expect(count(c)).toBe(2)));
   });
+
+  it("fetches nothing for a training run's once-a-second progress", async () => {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ProjectPage />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(count("activity")).toBeGreaterThan(0));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
+    fetched.length = 0;
+
+    await act(async () => {
+      handlers.forEach((h) => h({ event: "run.progress", data: {} }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(fetched).toEqual([]);
+  });
 });

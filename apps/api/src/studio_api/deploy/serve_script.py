@@ -82,6 +82,10 @@ while True:
         # The leading sizes count too, as an empty tensor still has its lists.
         elif max(output.numel(), math.prod(output.shape[:-1])) > reply_limit // 8:
             reply = {"too_large": True}
+        elif output.dim() >= 4:
+            # A mask or a detection grid: an argmax along the last axis would
+            # run across the picture and mean nothing.
+            reply = {"output": output.tolist(), "argmax": None, "probabilities": None}
         else:
             probs = torch.softmax(output, dim=-1) if output.dim() >= 2 else output
             reply = {

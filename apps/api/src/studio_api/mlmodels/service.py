@@ -125,6 +125,12 @@ def _default_template(task: ModelTask) -> str:
         return "tabular_mlp"
     if task == ModelTask.text_classification:
         return "text_classification_transformer"
+    if task == ModelTask.seq2seq:
+        return "seq2seq_transformer"
+    if task == ModelTask.segmentation:
+        return "segmentation_fcn"
+    if task == ModelTask.object_detection:
+        return "object_detection_grid"
     return "image_classification_cnn"
 
 
@@ -319,6 +325,10 @@ async def generate_project_version(
             "validation.failed", "Model version has no model.py to build a project around.", 422
         )
 
+    if model.task == ModelTask.seq2seq:  # the generated trainer would score classes
+        raise ApiError(
+            "validation.failed", "Project generation is not available for seq2seq models yet.", 422
+        )
     await quotas.check_ai_quota(session, project_id)
     generated, usage = await generate_project(
         model_name=model.name,

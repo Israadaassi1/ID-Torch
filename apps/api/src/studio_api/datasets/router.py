@@ -133,10 +133,12 @@ async def get_version(
     return VersionResponse.model_validate(version)
 
 
-@router.get("/dataset-versions/{version_id}/viz/{chart_key}")
+@router.get("/dataset-versions/{version_id}/viz/{chart_key:path}")
 async def get_chart(
     version_id: uuid.UUID,
-    chart_key: Annotated[str, Path(pattern=r"^[a-zA-Z0-9_\-]{1,80}$")],
+    # Histogram keys carry the column's own name ("km/h" included); only keys in
+    # this version's manifest are served.
+    chart_key: Annotated[str, Path(max_length=300)],
     user: CurrentUser,
     session: Session,
 ) -> RedirectResponse:

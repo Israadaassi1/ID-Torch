@@ -26,8 +26,17 @@ from studio_api import sandbox_runner
 from studio_api.errors import ApiError
 from studio_api.explain.predict_script import PREDICT_SCRIPT
 from studio_api.mlmodels.service import load_snapshot
-from studio_api.models import Dataset, DatasetVersion, Modality, ModelVersion, RegistryVersion
+from studio_api.models import (
+    Dataset,
+    DatasetVersion,
+    MlModel,
+    Modality,
+    ModelTask,
+    ModelVersion,
+    RegistryVersion,
+)
 from studio_api.storage import service as storage
+from studio_api.training.trainers import refuse_per_region
 
 TIMEOUT_SECONDS = 30
 MAX_STDERR_CHARS = 2000
@@ -78,6 +87,15 @@ async def predict_sample(
         if dataset_version is not None
         else None
     )
+    # Before anything is downloaded: the inspector reads one set of class scores.
+    schema_info = dataset_version.schema_info if dataset_version else None
+    refuse_per_region(schema_info, "The prediction inspector")
+    model = await session.get(MlModel, model_version.ml_model_id)
+    is_seq2seq = model is not None and model.task == ModelTask.seq2seq
+    if is_seq2seq and payload.get("explain_method"):
+        raise ApiError(
+            "validation.failed", "Explanation is not available for seq2seq models yet.", 422
+        )
     is_image = dataset is not None and dataset.modality == Modality.image
     is_text = dataset is not None and dataset.modality == Modality.text
     is_audio = dataset is not None and dataset.modality == Modality.audio
@@ -92,6 +110,19 @@ async def predict_sample(
         await storage.download_to(
             "runs", registry_version.checkpoint_key, str(workspace / "checkpoint.pt")
         )
+
+        if is_seq2seq:
+            text = payload.get("text")
+            if not text:
+                raise ApiError("validation.failed", "text is required for seq2seq models.", 422)
+            vocab_key = registry_version.checkpoint_key.rsplit("/", 1)[0] + "/vocab.json"
+            await storage.download_to("runs", vocab_key, str(workspace / "vocab.json"))
+            inputs: dict[str, Any] = {
+                "mode": "seq2seq",
+                "entrypoint": model_version.entrypoint,
+                "text": str(text),
+            }
+            return await asyncio.to_thread(_run_predict_script, workspace, inputs)
 
         if is_image:
             image_base64 = payload.get("image_base64")

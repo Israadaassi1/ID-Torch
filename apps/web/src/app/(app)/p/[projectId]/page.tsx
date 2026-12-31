@@ -66,6 +66,8 @@ export default function ProjectPage() {
   useEffect(() => {
     const unsubscribe = studioSocket.subscribe(`project:${projectId}`, (envelope) => {
       setLive(true);
+      // Once a second while a run trains, and nothing here changes with it.
+      if (envelope.event === "run.progress") return;
       void queryClient.invalidateQueries({ queryKey: ["activity", projectId] });
       // The summary cards: what background jobs change.
       const { event } = envelope;

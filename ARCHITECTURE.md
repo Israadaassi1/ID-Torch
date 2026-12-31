@@ -45,14 +45,14 @@ flowchart LR
 
 1. **Upload.** The API opens a multipart upload and returns presigned URLs. The browser sends the parts to MinIO. Each upload gets its own directory in the bucket. On completion the API checks the storage quota, creates a dataset version (numbered under a row lock) and enqueues `analysis.dataset_ingest` (`datasets/service.py`). URL and torchvision sources are fetched by a worker and then take the same path (`datasets/fetch.py`). URL downloads only connect to public addresses, checked on every redirect (`safe_http.py`).
 2. **Profile and split.** Ingest detects the modality, computes statistics and writes chart data (`datasets/ingest.py`, `datasets/profilers.py`). A leakage check and, with an AI key, a written report are separate jobs. Splits create a new dataset version (`datasets/splits.py`).
-3. **Build a model.** A model version holds an IR (when the code can be parsed) and a code snapshot in MinIO. It comes from a template, the layer-list builder, the code editor or AI generation (`mlmodels/`). Layers the parser does not know become `Custom` nodes.
-4. **Train.** `POST /projects/{id}/runs` enqueues `training.run`. The worker writes code, trainer, config and data into a temporary workspace and starts the trainer in the sandbox (`training/executor.py`). It tails `metrics.jsonl` and the output into Postgres and publishes them. Output lines are cut at 4000 bytes, and metric points are upserted. A non-finite loss ends the run as diverged. Checkpoints go to MinIO, resume state before `last.pt`.
-5. **Tune.** `training.hpo_study` runs Optuna (`hpo/runner.py`). A study with a model version trains that model with the real trainer (`hpo/model_trial.py`). Without one it trains a built-in network in the worker. Maximize optimizes `val_accuracy`; minimize optimizes `val_loss`. Trials run one at a time. The Tune page shows them as they finish, cancels through the job, and promotes the best settings to a run.
+3. **Build a model.** A model version holds an IR (when the code can be parsed) and a code snapshot in MinIO. It comes from a template, the builder (a list or a canvas), the code editor or AI generation (`mlmodels/`). Layers the parser does not know become `Custom` nodes.
+4. **Train.** `POST /projects/{id}/runs` enqueues `training.run`. The worker writes code, trainer, config and data into a temporary workspace and starts the trainer in the sandbox (`training/executor.py`). The data's modality picks the trainer; segmentation and detection datasets have their own, a seq2seq model trains on an ordinary table with a source and a target text column, and a model and dataset that do not fit are refused before a run is created (`training/trainers.py`). It tails `metrics.jsonl` and the output into Postgres and publishes them. Progress within an epoch is published about once a second as `run.progress` and never stored. Output lines are cut at 4000 bytes, and metric points are upserted. A non-finite loss ends the run as diverged. Checkpoints go to MinIO, resume state before `last.pt`.
+5. **Tune.** `training.hpo_study` runs Optuna (`hpo/runner.py`). A study with a model version trains that model with the real trainer (`hpo/model_trial.py`). Without one it trains a built-in network in the worker. A trial over its time or memory limit is pruned (`hpo/budget.py`). Maximize optimizes `val_accuracy` (`val_miou` for segmentation, `val_map50` for detection, `val_token_accuracy` for seq2seq); minimize optimizes `val_loss`. Trials run one at a time. The Tune page shows them as they finish, cancels through the job, and promotes the best settings to a run.
 6. **Explain.** `analysis.explain` runs the explanation script in the sandbox (`explain/`). The prediction inspector runs synchronously from the API.
 7. **Register.** A successful run becomes an immutable registry version. Stages can require approval (`registry/`).
 8. **Deploy.** `build.deployment` exports TorchScript and ONNX in the sandbox, checks parity, and writes a self-host zip and a TorchServe archive (`deploy/build.py`, `deploy/bundle.py`). During a redeploy the status is `deploying` and the old build keeps serving until the new one is activated. A failed build leaves the old one serving. If a newer build was already activated, the older one is discarded. A stopped endpoint stays off while it rebuilds. Rollback supersedes a build in flight, and a superseded or reaped build cannot activate.
 9. **Predict.** `POST /api/v1/endpoints/{slug}/predict` with `X-Endpoint-Key`. The model runs in a sandbox process of its own, never in the API. The API starts one per build at the first request, talks to it in JSON lines over stdin and stdout, and checks every reply (`deploy/inference.py`, `deploy/serve_script.py`). Each API process keeps at most 4, and stops one after 10 idle minutes. A model that crashes, hangs or answers wrongly loses its process; the next request starts a new one.
-10. **Monitor.** Predictions are logged to Postgres, sampled per deployment. Beat enqueues drift (PSI, Kolmogorov-Smirnov) and serving-alert checks every hour (`monitor/`), during a redeploy too.
+10. **Monitor.** Predictions are logged to Postgres, sampled per deployment. Beat enqueues drift (PSI, Kolmogorov-Smirnov) and serving-alert checks every hour (`monitor/`), during a redeploy too. An alert is stored and sent first; its AI explanation is added afterwards.
 
 ## Jobs and queues
 
@@ -73,15 +73,15 @@ The compose stack runs one worker on all three queues. The queue's GPU label in 
 - A queued job that no worker picks up is sent again. A redelivery right after a worker crash is dropped while the heartbeat looks fresh; the reaper fails that job. A job is given up after 24 hours only if its queue shows no activity.
 - When a job dies or is cancelled, the run, study, build, explanation or dataset version it drove is closed out (`jobs/abandoned.py`).
 
-Scheduled tasks (`beat_schedule`): drift checks hourly, project purge 03:00, database backup 03:30, reaper every 10 minutes.
+Scheduled tasks (`beat_schedule`): interrupted assistant plans every minute, drift checks hourly, project purge 03:00, database backup 03:30, reaper every 10 minutes.
 
 ## AI assistant
 
-The loop runs inside the HTTP request (`agent/orchestrator.py`). Changing tool calls become a plan to approve. Each tool call gets its own database session. The stop, pause and resume tools call the run routes (`agent/tools.py`).
+The loop runs inside the HTTP request (`agent/orchestrator.py`). Changing tool calls become a plan to approve. Each tool call gets its own database session. A running plan updates `plans.updated_at` every 15 s; Beat, or opening the conversation, closes a plan that has been silent for 5 minutes. The stop, pause and resume tools call the run routes (`agent/tools.py`).
 
 ## Realtime
 
-The client gets a one-time ticket (60 s) from `GET /api/v1/ws/ticket`, opens `/api/v1/ws`, and subscribes to `project:{id}` or `conv:{id}`. Membership is checked at subscribe time (`realtime/router.py`). API and workers publish to Redis (`events/service.py`). Events are best-effort: the client refetches over REST. The overview, Runs, Tune and Deploy pages refetch when events arrive.
+The client gets a one-time ticket (60 s) from `GET /api/v1/ws/ticket`, opens `/api/v1/ws`, and subscribes to `project:{id}` or `conv:{id}`. Membership and the API key are checked at subscribe time and again every 20 s or less (`realtime/router.py`). API and workers publish to Redis (`events/service.py`). Events are best-effort: the client refetches over REST. The overview, Runs, Tune and Deploy pages refetch when events arrive.
 
 ## Sandbox
 
@@ -98,7 +98,7 @@ In all modes, files that come back are opened without following links and are si
 - Users sign in with a short-lived JWT and a rotating refresh token. A token rotated at most 10 s ago is accepted again; logout ends the whole token family (`auth/service.py`). GitHub OAuth is optional (`auth/`).
 - Refresh and logout are rate-limited per token and per IP; other `/auth` routes per IP (`ratelimit/middleware.py`). 429 and 500 answers carry CORS headers (`main.py`). Outside `STUDIO_ENV=dev` the app refuses to start with the public development JWT secret (`settings.py`).
 - Project roles are viewer, editor, admin and owner. `require_project_role` returns 404 to non-members and 403 to a role that is too low (`projects/deps.py`).
-- A project API key (`psa_` prefix, sent as `Authorization: Bearer`) acts as its owner, limited to one project. A query hook hides every other membership row from that request (`projects/scope.py`). Account and credential actions refuse keys (`auth/deps.py`).
+- A project API key (`psa_` prefix, sent as `Authorization: Bearer`) acts as its owner, limited to one project. A query hook hides every other membership row from that request (`projects/scope.py`). Account and credential actions, and approving an assistant plan, refuse keys (`auth/deps.py`), and a key cannot turn on `auto_approve_agent` or turn off `require_prod_approval` (`projects/router.py`), or move a model to production while that is on (`registry/router.py`, `agent/tools.py`).
 - Deployment endpoint keys are separate. They are sent as `X-Endpoint-Key` and only call `predict`.
 
 ## Decisions and trade-offs

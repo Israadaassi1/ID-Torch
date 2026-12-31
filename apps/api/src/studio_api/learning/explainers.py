@@ -394,7 +394,8 @@ _CURATED: dict[str, dict[str, Any]] = {
     },
     "TransformerDecoderLayer": {
         "purpose": "One decoder block: masked self-attention over the target "
-        "sequence, cross-attention to the encoder's output, then a feed-forward network.",
+        "sequence, cross-attention to the encoder's output (the memory), then a "
+        "feed-forward network. It takes two inputs, Target and Memory.",
         "operation": "x = x + MaskedSelfAttention(x); x = x + CrossAttention(x, "
         "memory); x = x + FeedForward(x), each followed by LayerNorm.",
         "operation_latex": None,
@@ -405,10 +406,51 @@ _CURATED: dict[str, dict[str, Any]] = {
             "An encoder-decoder RNN (cheaper, less accurate on long sequences)",
         ],
         "best_practices": [
-            "The self-attention mask must be causal (no attending to future tokens) "
-            "for autoregressive decoding.",
-            "Stack several via TransformerDecoder.",
+            "Generated code always applies a causal mask (no attending to future "
+            "target tokens) and is batch-first.",
+            "Target and Memory need the same d_model; their lengths may differ.",
+            "To stack, feed one decoder layer into the next one's Target, all reading "
+            "the same Memory.",
         ],
+    },
+    "Add": {
+        "purpose": "Adds two or more branches element by element, as at the end of a "
+        "residual (skip) connection.",
+        "operation": "y = x1 + x2 + ...",
+        "operation_latex": r"y = \sum_i x_i",
+        "computational_cost": "One addition per element per extra branch; no parameters.",
+        "alternatives": ["Concat (keeps the branches side by side)"],
+        "best_practices": [
+            "Every branch must have exactly the same shape.",
+            "Project the shortcut (a 1x1 convolution or a Linear) when sizes differ.",
+        ],
+        "docs_url": "https://pytorch.org/docs/stable/generated/torch.add.html",
+    },
+    "Concat": {
+        "purpose": "Joins two or more branches end to end along one dimension.",
+        "operation": "y = torch.cat([x1, x2, ...], dim)",
+        "operation_latex": r"y = [x_1, x_2, \ldots]",
+        "computational_cost": "A memory copy; no arithmetic and no parameters.",
+        "alternatives": ["Add (keeps the size, mixes the branches)"],
+        "best_practices": [
+            "Branches must match on every dimension except the one joined.",
+            "The builder's dim does not count the batch dimension: 0 is the channel "
+            "dimension of an image.",
+        ],
+        "docs_url": "https://pytorch.org/docs/stable/generated/torch.cat.html",
+    },
+    "Slice": {
+        "purpose": "Keeps one contiguous range of one dimension, for example to split "
+        "one token sequence into its source and target parts.",
+        "operation": "y = x[:, start:start + length]",
+        "operation_latex": None,
+        "computational_cost": "Free; a view with no parameters.",
+        "alternatives": ["A second model input (not supported by the builder)"],
+        "best_practices": [
+            "dim does not count the batch dimension.",
+            "The range must fit inside the incoming size.",
+        ],
+        "docs_url": "https://pytorch.org/docs/stable/generated/torch.narrow.html",
     },
 }
 
@@ -429,11 +471,9 @@ def _serialize(row: Any, layer_type: str) -> dict[str, Any]:
 async def get_explainer(session: AsyncSession, layer_type: str) -> dict[str, Any]:
     if layer_type in _CURATED:
         data = dict(_CURATED[layer_type])
-        data.update(
-            layer_type=layer_type,
-            docs_url=DOCS_BASE.format(name=layer_type),
-            source="curated",
-        )
+        # The tensor ops have no torch.nn page, so they name their own.
+        data.setdefault("docs_url", DOCS_BASE.format(name=layer_type))
+        data.update(layer_type=layer_type, source="curated")
         return data
     return await _ai_explainer(session, layer_type)
 

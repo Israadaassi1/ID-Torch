@@ -102,6 +102,7 @@ async def authenticate_api_key(
     )
     if user is None:
         return None
+    session.info["api_key_id"] = key.id  # a websocket ticket must be revocable
     key.last_used_at = _now()
     session.add(key)
     await session.commit()

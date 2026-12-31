@@ -14,6 +14,7 @@ from studio_api.db import get_session
 from studio_api.errors import ApiError
 from studio_api.jobs import service as jobs_service
 from studio_api.models import (
+    DatasetVersion,
     Explanation,
     ExplanationStatus,
     ProjectMember,
@@ -22,6 +23,7 @@ from studio_api.models import (
     Role,
 )
 from studio_api.models.project import ROLE_ORDER
+from studio_api.training.trainers import refuse_per_region, refuse_seq2seq
 
 router = APIRouter(tags=["explainability"])
 
@@ -77,7 +79,10 @@ class PredictSampleResponse(BaseModel):
     # FR-11.5: only set for an image model when explain_method was given.
     original_png: str | None = None
     heatmap_png: str | None = None
-    # FR-11.3/11.5: only set for a text model when explain_method="attention".
+    # Seq2seq: the text the model wrote (also in predicted_class).
+    output_text: str | None = None
+    # FR-11.3/11.5: only set for a text model when explain_method="attention",
+    # and `tokens` for a seq2seq model's answer.
     tokens: list[str] | None = None
     attention: list[float] | None = None
     layers: list[AttentionLayerResult] | None = None
@@ -125,6 +130,10 @@ async def create_explanation(
 ) -> ExplanationResponse:
     version, project_id = await _version_project(session, version_id, user.id, Role.editor)
     method = (body or ExplainRequest()).method
+    if version.dataset_version_id is not None:
+        trained_on = await session.get(DatasetVersion, version.dataset_version_id)
+        refuse_per_region(trained_on.schema_info if trained_on else None, "Explanation")
+    await refuse_seq2seq(session, version.model_version_id, "Explanation")
     explanation = Explanation(registry_version_id=version.id, method=method)
     session.add(explanation)
     await session.commit()

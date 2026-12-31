@@ -54,13 +54,14 @@ make test              # API tests in a container instead
 **Jobs**
 
 - A job kind is `queue.name`; the queue is `training`, `analysis` or `build`. Register with `@job_handler` and add new modules to `imports` in `jobs/celery_app.py`.
+- A dataset layout with its own trainer is one entry in `LAYOUT_TRAINERS` (`training/trainers.py`). Every route that starts training calls `check_fit` first.
 - A job kind that drives a row with a status needs an entry in `_OWNERS` in `jobs/abandoned.py`.
-- Handlers can run twice. Make them idempotent. Long handlers check `ctx.is_cancelled()`.
+- Handlers can run twice. Make them idempotent. Long handlers check `ctx.is_cancelled()`, and run blocking work with `ctx.run_in_thread` so that a cancel can stop it.
 
 **Schema and contract**
 
 - Keep one Alembic head. Migrations go in `apps/api/migrations/versions/`.
-- `TRAIN_AUDIO` is derived from `TRAIN_IMAGE` by string replacement (`training/train_script.py`, `_derive`). After editing `TRAIN_IMAGE`, keep each replaced anchor present exactly once; otherwise the import raises.
+- `TRAIN_AUDIO`, `TRAIN_SEGMENTATION` and `TRAIN_DETECTION` are derived from `TRAIN_IMAGE` by string replacement (`training/train_script.py`, `_derive`), and `TRAIN_SEQ2SEQ` from `TRAIN_TEXT`. After editing a base trainer, keep each replaced anchor present exactly once; otherwise the import raises.
 - After changing a route or response model, update the OpenAPI files:
 
 ```sh

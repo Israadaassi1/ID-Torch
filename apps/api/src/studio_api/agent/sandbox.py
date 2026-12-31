@@ -39,6 +39,15 @@ class SandboxRunResult(BaseModel):
     timed_out: bool
 
 
+def _clip(text: str) -> str:
+    """The start of the output, or, when `run` has already cut off its start,
+    the line saying so and the end of it."""
+    if not text.startswith(sandbox_runner.OUTPUT_CUT):
+        return text[:MAX_OUTPUT_CHARS]
+    marker, _, rest = text.partition("\n")
+    return f"{marker}\n{rest[-(MAX_OUTPUT_CHARS - len(marker) - 1):]}"
+
+
 def _run(code: str, inputs: dict[str, Any]) -> SandboxRunResult:
     with sandbox_runner.workspace() as workspace:
         (workspace / "inputs.json").write_text(json.dumps(inputs, default=str), encoding="utf-8")
@@ -51,14 +60,14 @@ def _run(code: str, inputs: dict[str, Any]) -> SandboxRunResult:
         except subprocess.TimeoutExpired as exc:
             return SandboxRunResult(
                 ok=False,
-                stdout=str(exc.stdout or "")[:MAX_OUTPUT_CHARS],
-                stderr=str(exc.stderr or "")[:MAX_OUTPUT_CHARS],
+                stdout=_clip(str(exc.stdout or "")),
+                stderr=_clip(str(exc.stderr or "")),
                 timed_out=True,
             )
         return SandboxRunResult(
             ok=proc.returncode == 0,
-            stdout=proc.stdout[:MAX_OUTPUT_CHARS],
-            stderr=proc.stderr[:MAX_OUTPUT_CHARS],
+            stdout=_clip(proc.stdout),
+            stderr=_clip(proc.stderr),
             timed_out=False,
         )
 

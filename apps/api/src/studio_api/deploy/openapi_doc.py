@@ -27,11 +27,16 @@ def build_endpoint_openapi(
     item_type = _item_type(dtype)
     predict_path = f"/api/v1/endpoints/{slug}/predict"
 
-    sample_schema = {
+    sample_schema: dict[str, Any] = {
         "type": "array",
         "items": {"type": item_type},
         "description": f"One flattened sample, shape {input_shape}.",
     }
+    if len(input_shape) > 2:  # an image: nested, not flattened
+        nested: dict[str, Any] = {"type": item_type}
+        for _ in input_shape:
+            nested = {"type": "array", "items": nested}
+        sample_schema = {**nested, "description": f"One sample, shape {input_shape}."}
 
     return {
         "openapi": "3.0.3",
