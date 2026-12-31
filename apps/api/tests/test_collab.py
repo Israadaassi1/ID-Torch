@@ -10,12 +10,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from helpers import add_member, make_project, make_user
 from studio_api.agent import llm_client
 from studio_api.agent.llm_client import LlmUsage
-from studio_api.models import MlModel, ModelVersion, Run
+from studio_api.models import Comment, CommentTarget, MlModel, ModelVersion, Run
 
 USAGE = LlmUsage(
     model="claude-opus-4-8", input_tokens=80, output_tokens=30,
     cache_read_tokens=0, cache_write_tokens=0,
 )
+
+
+async def _code_version(session: AsyncSession, pid: str) -> str:
+    model = MlModel(project_id=uuid.UUID(pid), name="m")
+    session.add(model)
+    await session.flush()
+    version = ModelVersion(ml_model_id=model.id, version=1, code_snapshot_key="x/y.json")
+    session.add(version)
+    await session.commit()
+    return str(version.id)
 
 
 async def _run_row(session: AsyncSession, pid: str) -> str:
@@ -190,3 +200,53 @@ async def test_summarize_thread_degrades_without_key(
             headers=owner["headers"],
         )
         assert r.status_code == 503
+
+
+async def test_a_code_file_target_must_be_a_model_version_of_the_project(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    async with client:
+        owner = await make_user(client, "owner")
+        other = await make_user(client, "other")
+        pid = await make_project(client, owner)
+        theirs = await make_project(client, other)
+        own_version = await _code_version(db_session, pid)
+        foreign = await _code_version(db_session, theirs)
+
+        async def post(target_id: str) -> httpx.Response:
+            return await client.post(
+                f"/api/v1/projects/{pid}/comments",
+                json={"target_type": "code_file", "target_id": target_id, "body_md": "x"},
+                headers=owner["headers"],
+            )
+
+        assert (await post(own_version)).status_code == 201
+        refused, missing = await post(foreign), await post(str(uuid.uuid4()))
+        assert refused.status_code == missing.status_code == 404
+        for key in ("code", "message"):
+            assert refused.json()["error"][key] == missing.json()["error"][key]
+
+
+async def test_an_old_code_file_comment_on_an_unknown_target_still_reads_and_resolves(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    async with client:
+        owner = await make_user(client, "owner")
+        pid = await make_project(client, owner)
+        target = uuid.uuid4()
+        old = Comment(
+            project_id=uuid.UUID(pid),
+            target_type=CommentTarget.code_file,
+            target_id=target,
+            body_md="from before the check",
+        )
+        db_session.add(old)
+        await db_session.commit()
+        r = await client.get(
+            f"/api/v1/projects/{pid}/comments",
+            params={"target_type": "code_file", "target_id": str(target)},
+            headers=owner["headers"],
+        )
+        assert [c["body_md"] for c in r.json()] == ["from before the check"]
+        r = await client.post(f"/api/v1/comments/{old.id}/resolve", headers=owner["headers"])
+        assert r.status_code == 200

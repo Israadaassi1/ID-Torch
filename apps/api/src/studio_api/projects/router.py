@@ -8,6 +8,7 @@ from studio_api import quotas
 from studio_api.apikeys import service as apikeys_service
 from studio_api.auth.deps import CurrentUser
 from studio_api.db import get_session
+from studio_api.errors import ApiError
 from studio_api.models import Project, Role
 from studio_api.projects import service
 from studio_api.projects.deps import ProjectCtx, require_project_role
@@ -29,6 +30,7 @@ from studio_api.projects.schemas import (
     UsageSummaryResponse,
     settings_updates,
 )
+from studio_api.projects.scope import key_project
 
 router = APIRouter(tags=["projects"])
 
@@ -87,9 +89,18 @@ async def delete_project(body: DeleteProjectRequest, ctx: OwnerCtx) -> None:
 async def update_project_settings(
     body: UpdateProjectSettingsRequest, ctx: AdminCtx
 ) -> ProjectResponse:
-    project = await service.update_project_settings(
-        ctx.session, ctx.project, settings_updates(body), ctx.user_id
+    updates = settings_updates(body)
+    # A leaked key must not remove an approval step for everyone in the project.
+    drops_approval = (
+        updates.get("auto_approve_agent") is True or updates.get("require_prod_approval") is False
     )
+    if drops_approval and key_project(ctx.session) is not None:
+        raise ApiError(
+            "rbac.forbidden",
+            "Removing an approval step requires signing in, not an API key.",
+            403,
+        )
+    project = await service.update_project_settings(ctx.session, ctx.project, updates, ctx.user_id)
     return _project_response(project, ctx.role)
 
 

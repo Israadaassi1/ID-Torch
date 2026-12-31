@@ -91,6 +91,8 @@ async def _run(session: AsyncSession, job: _Abandoned) -> Announce | None:
 
 
 async def _study(session: AsyncSession, job: _Abandoned) -> Announce | None:
+    # As in _run: a retry reuses the row, "queued" before its job exists.
+    unchanged = [] if job.idle_since is None else [HpoStudy.updated_at < job.idle_since]
     # What to say depends on whether the sweep had started.
     for status, summary in (
         (StudyStatus.queued, "Sweep cancelled before it started."),
@@ -99,7 +101,12 @@ async def _study(session: AsyncSession, job: _Abandoned) -> Announce | None:
         row = (
             await session.execute(
                 update(HpoStudy)
-                .where(HpoStudy.id == job.row_id, HpoStudy.status == status, job.unclaimed)
+                .where(
+                    HpoStudy.id == job.row_id,
+                    HpoStudy.status == status,
+                    job.unclaimed,
+                    *unchanged,
+                )
                 .values(
                     status=StudyStatus.failed,
                     summary_md=summary if job.cancelled else f"Study failed: {job.reason}",

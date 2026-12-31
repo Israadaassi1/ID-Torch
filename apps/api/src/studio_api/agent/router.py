@@ -176,6 +176,7 @@ async def list_messages(
     conversation_id: uuid.UUID, user: CurrentUser, session: Session
 ) -> list[MessageResponse]:
     await _resolve_conversation(session, conversation_id, user.id, Role.viewer)
+    await orchestrator.recover_stale_plans(session.bind, conversation_id)
     rows = await session.scalars(
         select(Message)
         .where(Message.conversation_id == conversation_id)
@@ -192,6 +193,7 @@ async def send_message(
     session: Session,
 ) -> TurnResponse:
     conversation = await _resolve_conversation(session, conversation_id, user.id, Role.editor)
+    await orchestrator.recover_stale_plans(session.bind, conversation_id)
     outcome = await orchestrator.run_user_turn(session, conversation, user.id, body.content)
     return await _turn_response(session, outcome)
 
@@ -214,6 +216,7 @@ async def list_conversation_plans(
     with the tab and never showed it to anyone else.
     """
     await _resolve_conversation(session, conversation_id, user.id, Role.viewer)
+    await orchestrator.recover_stale_plans(session.bind, conversation_id)
     query = select(Plan).where(Plan.conversation_id == conversation_id)
     if plan_status is not None:
         query = query.where(Plan.status == plan_status)
@@ -224,6 +227,8 @@ async def list_conversation_plans(
 @router.get("/plans/{plan_id}")
 async def get_plan(plan_id: uuid.UUID, user: CurrentUser, session: Session) -> PlanResponse:
     plan = await _resolve_plan(session, plan_id, user.id, Role.viewer)
+    if await orchestrator.recover_stale_plans(session.bind, plan.conversation_id):
+        await session.refresh(plan)
     return await _plan_response(session, plan)
 
 

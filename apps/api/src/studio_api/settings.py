@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import field_validator, model_validator
+from pydantic import NonNegativeInt, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -98,10 +98,14 @@ class Settings(BaseSettings):
     # Wall-clock cap for a deployment build's export subprocess, which imports
     # the user's model. Below the 30-minute staleness window, as above.
     export_timeout_seconds: int = 600
+    # Wall-clock cap for one training run; 0 = none. Counts the trainer process of
+    # the current launch only: not time paused (a resume starts over), and in
+    # broker mode not the wait for a sandbox slot. Sweep trials are not covered.
+    training_max_seconds: NonNegativeInt = 0
 
     # Rate limiting (docs/05-api-spec.md §1)
     rate_limit_enabled: bool = True
-    rate_limit_api_per_minute: int = 100
+    rate_limit_api_per_minute: int = 300
     rate_limit_auth_per_minute: int = 10
     # Per IP, for token refresh and logout together; each token is also held to
     # rate_limit_auth_per_minute.

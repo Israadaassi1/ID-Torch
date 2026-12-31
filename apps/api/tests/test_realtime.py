@@ -5,11 +5,14 @@ real Redis: an envelope published on a project channel must arrive on a
 subscribed socket — the exact path the browser will use.
 """
 
+import asyncio
 import json
+import time
 import uuid
 from typing import Any
 
 import httpx
+import pytest
 import redis as redis_sync
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -17,6 +20,7 @@ from starlette.websockets import WebSocketDisconnect
 from helpers import add_member, make_project, make_user
 from studio_api.jobs import service as job_service
 from studio_api.main import create_app
+from studio_api.realtime import router as realtime
 from studio_api.settings import get_settings
 
 # --- Activity feed (async, httpx) -----------------------------------------
@@ -73,7 +77,7 @@ def _sync_user(tc: TestClient, label: str) -> dict[str, Any]:
     r = tc.post(
         "/api/v1/auth/login", json={"email": email, "password": "s3cret-passw0rd!"}
     )
-    return {"headers": {"authorization": f"Bearer {r.json()['access_token']}"}}
+    return {"email": email, "headers": {"authorization": f"Bearer {r.json()['access_token']}"}}
 
 
 def test_websocket_subscribe_authz_and_delivery() -> None:
@@ -204,3 +208,130 @@ def test_websocket_ticket_from_an_api_key_keeps_its_project_limit() -> None:
             ack = ws.receive_json()
         assert ack["channels"] == [channels[0], channels[2]]
         assert ack["denied"] == [channels[1], channels[3]]
+
+
+# --- Access that ends while the socket is open --------------------------------
+
+
+def _quick_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(realtime, "RECHECK_SECONDS", 0.2)
+
+
+def _listeners(channel: str) -> int:
+    client = redis_sync.Redis.from_url(get_settings().redis_url)
+    try:
+        return int(client.publish(channel, "{}"))
+    finally:
+        client.close()
+
+
+def _frames_until_pong(ws: Any) -> list[dict[str, Any]]:
+    """Everything already sent, after the checks have had time to run."""
+    time.sleep(1.0)
+    ws.send_json({"op": "ping"})
+    frames = []
+    while (frame := ws.receive_json()) != {"op": "pong"}:
+        frames.append(frame)
+    return frames
+
+
+def _project_with_member(tc: TestClient) -> tuple[dict[str, Any], dict[str, Any], str, str]:
+    owner, member = _sync_user(tc, "owner"), _sync_user(tc, "member")
+    pid = tc.post("/api/v1/projects", json={"name": "A"}, headers=owner["headers"]).json()["id"]
+    member["id"] = tc.get("/api/v1/me", headers=member["headers"]).json()["id"]
+    r = tc.post(
+        f"/api/v1/projects/{pid}/members",
+        json={"email": member["email"], "role": "editor"},
+        headers=owner["headers"],
+    )
+    r = tc.post(f"/api/v1/invitations/{r.json()['token']}/accept", headers=member["headers"])
+    assert r.status_code == 200, r.text
+    conv = tc.post(f"/api/v1/projects/{pid}/conversations", headers=owner["headers"]).json()["id"]
+    return owner, member, pid, conv
+
+
+def _ticket(tc: TestClient, headers: dict[str, str]) -> str:
+    return str(tc.get("/api/v1/ws/ticket", headers=headers).json()["ticket"])
+
+
+@pytest.mark.parametrize("how", ["removed", "project deleted"])
+def test_an_open_socket_loses_the_channels_it_may_no_longer_hear(
+    monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    _quick_checks(monkeypatch)
+    with TestClient(create_app()) as tc:
+        owner, member, pid, conv = _project_with_member(tc)
+        mine = tc.post(
+            "/api/v1/projects", json={"name": "Mine"}, headers=member["headers"]
+        ).json()["id"]
+        lost = [f"project:{pid}", f"conv:{conv}"]
+        kept = f"project:{mine}"
+        with tc.websocket_connect(f"/api/v1/ws?ticket={_ticket(tc, member['headers'])}") as ws:
+            ws.send_json({"op": "subscribe", "channels": [*lost, kept]})
+            assert ws.receive_json()["denied"] == []
+            assert _frames_until_pong(ws) == []  # checked, and nothing taken away
+
+            if how == "removed":
+                r = tc.delete(
+                    f"/api/v1/projects/{pid}/members/{member['id']}", headers=owner["headers"]
+                )
+            else:
+                r = tc.request(
+                    "DELETE",
+                    f"/api/v1/projects/{pid}",
+                    json={"confirm_name": "A"},
+                    headers=owner["headers"],
+                )
+            assert r.status_code == 204, r.text
+            assert _frames_until_pong(ws) == [{"op": "unsubscribed", "channels": lost}]
+
+            assert [_listeners(channel) for channel in [*lost, kept]] == [0, 0, 1]
+            ws.send_json({"op": "subscribe", "channels": lost})
+            while (ack := ws.receive_json()).get("op") != "subscribed":
+                pass  # what _listeners published to the kept channel
+            assert ack["denied"] == lost
+
+
+def test_revoking_an_api_key_closes_its_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    _quick_checks(monkeypatch)
+    with TestClient(create_app()) as tc:
+        user = _sync_user(tc, "keyed")
+        headers = user["headers"]
+        pid = tc.post("/api/v1/projects", json={"name": "A"}, headers=headers).json()["id"]
+        url = f"/api/v1/projects/{pid}/api-keys"
+        key = tc.post(url, json={"name": "ws"}, headers=headers).json()
+        ticket = _ticket(tc, {"authorization": f"Bearer {key['key']}"})
+        with tc.websocket_connect(f"/api/v1/ws?ticket={ticket}") as ws:
+            ws.send_json({"op": "subscribe", "channels": [f"project:{pid}"]})
+            ws.receive_json()
+            assert _frames_until_pong(ws) == []
+
+            assert tc.post(f"{url}/{key['id']}/revoke", headers=headers).status_code == 200
+            with pytest.raises(WebSocketDisconnect) as closed:
+                _frames_until_pong(ws)
+            assert closed.value.code == 4401
+
+
+@pytest.mark.parametrize("how", ["fails", "hangs"])
+def test_a_socket_that_cannot_be_rechecked_is_closed(
+    monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    _quick_checks(monkeypatch)
+    monkeypatch.setattr(realtime, "RECHECK_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(realtime, "MAX_UNCHECKED_SECONDS", 0.5)
+    with TestClient(create_app()) as tc:
+        user = _sync_user(tc, "outage")
+        with tc.websocket_connect(f"/api/v1/ws?ticket={_ticket(tc, user['headers'])}") as ws:
+            ws.send_json({"op": "ping"})
+            ws.receive_json()
+
+            async def down(*_: Any) -> None:
+                if how == "hangs":
+                    await asyncio.sleep(3600)
+                raise OSError("database unreachable")
+
+            monkeypatch.setattr(realtime, "_access", down)
+            with pytest.raises(WebSocketDisconnect) as closed:
+                _frames_until_pong(ws)
+                _frames_until_pong(ws)
+            assert closed.value.code == 1011

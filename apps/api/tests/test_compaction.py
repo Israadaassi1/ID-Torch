@@ -1,5 +1,7 @@
 """Conversation compaction pure functions (FR-2.8). No DB, no LLM."""
 
+from typing import Any
+
 from studio_api.agent.compaction import render_transcript, select_cutoff_index
 from studio_api.models import Message, MessageRole
 
@@ -29,6 +31,53 @@ class TestSelectCutoffIndex:
 
     def test_none_for_an_empty_conversation(self) -> None:
         assert select_cutoff_index([], keep_recent=10) is None
+
+
+def _turns(*kinds: str) -> tuple[list[str], list[list[dict[str, Any]]]]:
+    """"u" typed text, "c1" the assistant calling 1, "r1" its result."""
+    roles, contents = [], []
+    for kind in kinds:
+        if kind[0] == "c":
+            roles.append("assistant")
+            contents.append([{"type": "tool_use", "id": kind[1:], "name": "t", "input": {}}])
+        elif kind[0] == "r":
+            roles.append("user")
+            contents.append([{"type": "tool_result", "tool_use_id": kind[1:], "content": ""}])
+        else:
+            roles.append("user" if kind == "u" else "assistant")
+            contents.append([{"type": "text", "text": kind}])
+    return roles, contents
+
+
+class TestCutoffKeepsToolPairs:
+    def test_never_cuts_between_a_call_and_its_result(self) -> None:
+        roles, contents = _turns("u", "c1", "r1", "c2", "r2", "c3", "r3", "a")
+        for keep in range(1, len(roles)):
+            cutoff = select_cutoff_index(roles, keep, contents)
+            if cutoff is None:
+                continue
+            kept = contents[cutoff + 1 :]
+            called = {b["id"] for c in kept for b in c if b["type"] == "tool_use"}
+            answered = {b["tool_use_id"] for c in kept for b in c if b["type"] == "tool_result"}
+            assert answered <= called, keep
+
+    def test_moves_back_to_the_call_inside_a_long_tool_loop(self) -> None:
+        roles, contents = _turns("u", "c1", "r1", "c2", "r2", "c3", "r3")
+        # The naive window starts at r2; its call comes with it.
+        assert select_cutoff_index(roles, 3, contents) == 2
+
+    def test_a_result_stored_after_a_typed_message_brings_its_call_along(self) -> None:
+        roles, contents = _turns("u", "a", "u", "c1", "u", "a", "r1")
+        assert select_cutoff_index(roles, 3, contents) == 2
+
+    def test_a_call_still_waiting_for_its_result_is_not_summarized(self) -> None:
+        roles, contents = _turns("u", "a", "u", "c1", "u", "a", "u", "a")
+        assert select_cutoff_index(roles, 2, contents) == 5
+        assert select_cutoff_index(roles, 2, contents, open_calls={"1"}) == 2
+
+    def test_a_call_that_will_never_be_answered_does_not_block(self) -> None:
+        roles, contents = _turns("u", "c1", "u", "a", "u", "a")
+        assert select_cutoff_index(roles, 2, contents) == 3
 
 
 class TestRenderTranscript:

@@ -23,6 +23,7 @@ from studio_api.models import (
 )
 from studio_api.models.project import ROLE_ORDER
 from studio_api.projects.deps import ProjectCtx, require_project_role
+from studio_api.projects.scope import key_project
 from studio_api.registry import service
 from studio_api.storage import service as storage
 
@@ -173,6 +174,13 @@ async def set_stage(
         raise ApiError(
             "rbac.forbidden",
             "Promoting to production requires an admin in this project.",
+            403,
+        )
+    # An admin's key holds the admin's role, but the approval is a person's to give.
+    if body.stage == Stage.production and require_admin and key_project(session) is not None:
+        raise ApiError(
+            "rbac.forbidden",
+            "Promoting to production requires signing in, not an API key.",
             403,
         )
     updated = await service.set_stage(session, version, model, body.stage, user.id)

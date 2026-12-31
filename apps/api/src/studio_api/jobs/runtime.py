@@ -19,6 +19,7 @@ event loop and a NullPool engine, so nothing is shared across loops.
 
 import asyncio
 import contextlib
+import gc
 import logging
 import threading
 import traceback
@@ -26,7 +27,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeVar
 
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import (
@@ -48,9 +49,18 @@ JobHandler = Callable[["JobContext"], Awaitable[None]]
 
 _registry: dict[str, JobHandler] = {}
 
+CANCEL_POLL_SECONDS = 2.0
+CANCEL_CHECK_ATTEMPTS = 5  # failed queries in a row before giving up
+_Result = TypeVar("_Result")
+
 
 class JobCancelled(Exception):
     """Raised by handlers when they observe a cancellation request."""
+
+
+class CancelCheckFailed(RuntimeError):
+    """The job's status could not be read. Not an `OSError`, which a lost
+    connection raises and handlers take for their own I/O failing."""
 
 
 def job_handler(kind: str) -> Callable[[JobHandler], JobHandler]:
@@ -97,9 +107,74 @@ class JobContext:
 
     async def is_cancelled(self) -> bool:
         async with self._sessions() as session:
-            status = await session.scalar(select(Job.status).where(Job.id == self.job_id))
+            return await self._is_cancelled_in(session)
+
+    async def _is_cancelled_in(self, session: AsyncSession, lock: bool = False) -> bool:
+        query = select(Job.status).where(Job.id == self.job_id)
+        try:
+            status = await session.scalar(query.with_for_update() if lock else query)
+        except Exception as exc:
+            raise CancelCheckFailed("could not check whether the job was cancelled") from exc
         # failed: the reaper gave up on this handler and closed out its row.
         return status in (JobStatus.cancelled, JobStatus.failed)
+
+    async def check_cancelled(self) -> None:
+        for attempt in range(1, CANCEL_CHECK_ATTEMPTS + 1):
+            try:
+                cancelled = await self.is_cancelled()
+                break
+            except Exception:
+                if attempt == CANCEL_CHECK_ATTEMPTS:
+                    raise
+                logger.warning("cancel check failed", exc_info=True)
+                await asyncio.sleep(CANCEL_POLL_SECONDS)
+        if cancelled:
+            raise JobCancelled()
+
+    async def check_cancelled_in(self, session: AsyncSession) -> None:
+        """The last check, inside the transaction that records the result: the
+        job row stays locked until the commit, so a cancel either lands before
+        this and is seen, or waits and the finished result wins."""
+        if await self._is_cancelled_in(session, lock=True):
+            raise JobCancelled()
+
+    async def run_in_thread(self, work: Callable[[threading.Event], _Result]) -> _Result:
+        """Run blocking `work` in a thread, setting its event if the job is
+        cancelled meanwhile. Never returns or raises before the thread is done,
+        so its files can be removed. Raises `JobCancelled` if the job was
+        cancelled before, during or after."""
+        await self.check_cancelled()
+        stop = threading.Event()
+        task = asyncio.create_task(asyncio.to_thread(work, stop))
+        try:
+            failures = 0
+            while not (await asyncio.wait({task}, timeout=CANCEL_POLL_SECONDS))[0]:
+                try:
+                    cancelled = await self.is_cancelled()
+                except Exception:
+                    failures += 1
+                    if failures == CANCEL_CHECK_ATTEMPTS:
+                        raise
+                    logger.warning("cancel check failed", exc_info=True)
+                    continue
+                failures = 0
+                if cancelled:
+                    stop.set()
+                    break
+        except BaseException:
+            stop.set()
+            raise
+        finally:
+            await asyncio.wait({task})
+        if stop.is_set():
+            task.exception()  # whatever stopping made the work raise
+            # An aborted boto3 upload keeps its file open through a reference
+            # cycle, and Windows cannot remove an open file.
+            del task
+            gc.collect()
+            raise JobCancelled()
+        await self.check_cancelled()
+        return task.result()
 
 
 def _now() -> datetime:

@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import studio_api
 from helpers import add_member, make_project, make_user
+from studio_api.agent import orchestrator
 from studio_api.apikeys import service as apikeys_service
 from studio_api.auth.deps import _SIGNED_IN_ONLY, get_current_user
 from studio_api.jobs.tasks import execute_job
@@ -52,6 +53,7 @@ from studio_api.models import (
     UploadSession,
     VersionStatus,
 )
+from studio_api.projects.scope import limit_to_project
 
 PREFIX = "/api/v1"
 NOWHERE = str(uuid.uuid4())
@@ -239,7 +241,6 @@ BY_ID: list[tuple[str, str, Any]] = [
     ("POST", "/conversations/{conv}/messages", {"content": "hi"}),
     ("GET", "/conversations/{conv}/plans", None),
     ("GET", "/plans/{plan}", None),
-    ("POST", "/plans/{plan}/approve", {}),
     ("POST", "/plans/{plan}/reject", None),
     ("PATCH", "/plans/{plan}/steps/{step}", {"tool_args": {}}),
     # collab, docs
@@ -292,6 +293,7 @@ BY_ID: list[tuple[str, str, Any]] = [
     ("GET", "/hpo-studies/{study}", None),
     ("GET", "/hpo-studies/{study}/trials", None),
     ("POST", "/hpo-studies/{study}/promote", {"model_version_id": NOWHERE}),
+    ("POST", "/hpo-studies/{study}/retry", None),
     # jobs
     ("GET", "/jobs/{job}", None),
     ("POST", "/jobs/{job}/cancel", None),
@@ -342,14 +344,14 @@ SESSION_ONLY: list[tuple[str, str, Any]] = [
     ("DELETE", "/projects/{project}", {"confirm_name": "A"}),
     ("POST", "/deployments/{dep}/keys", {"name": "k"}),
     ("POST", "/deployments/{dep}/keys/{ekey}/revoke", None),
+    ("POST", "/plans/{plan}/approve", {}),
 ]
 
 # Every other writing route, by handler. A new one fails
 # test_every_writing_route_is_classified until someone decides which list it joins:
 # here, or auth/deps.py's signed-in-only list if it mints a credential, invites
-# someone, grants lasting access or can't be undone.
+# someone, grants lasting access, approves the assistant's actions or can't be undone.
 KEY_ALLOWED = {
-    "agent.router.approve_plan",
     "agent.router.create_conversation",
     "agent.router.edit_step",
     "agent.router.reject_plan",
@@ -375,6 +377,7 @@ KEY_ALLOWED = {
     "explain.router.predict_sample_endpoint",
     "hpo.router.create_study",
     "hpo.router.promote_study",
+    "hpo.router.retry_study",
     "jobs.router.cancel_job",
     "mlmodels.router.create_model",
     "mlmodels.router.generate_project_route",
@@ -656,6 +659,8 @@ async def test_a_foreign_id_in_a_body_looks_like_a_made_up_one(
     assert answers[0] == answers[1]
     assert answers[0][0] == 404, answers[0]
 
+
+def test_signed_in_only_names_existing_handlers() -> None:
     """The list is by handler name: a renamed handler would silently drop out."""
     handlers = {
         f"{route.endpoint.__module__}.{route.endpoint.__name__}"
@@ -686,6 +691,99 @@ async def test_signed_in_owner_may_still_manage_members_and_delete(
         assert r.status_code == 204, r.text
         r = await client.request("DELETE", project, json={"confirm_name": "A"}, headers=headers)
         assert r.status_code == 204, r.text
+
+
+async def test_key_cannot_remove_an_approval_step(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    async with client:
+        world = await _world(client, db_session)
+        project = f"{PREFIX}/projects/{world.a['project']}"
+
+        async def change(body: dict[str, Any], headers: dict[str, str]) -> httpx.Response:
+            return await client.patch(f"{project}/settings", json=body, headers=headers)
+
+        # Refused as a whole: the other setting in the request is not saved either.
+        r = await change(
+            {"auto_approve_agent": True, "require_prod_approval": True}, world.key
+        )
+        assert r.status_code == 403, r.text
+        assert r.json()["error"]["code"] == "rbac.forbidden"
+        settings = (await client.get(project, headers=world.key)).json()["settings"]
+        assert settings["auto_approve_agent"] is False
+        assert settings["require_prod_approval"] is False
+
+        # A signed-in admin may turn it on; a key may turn it off and change the rest.
+        r = await change({"auto_approve_agent": True}, world.user["headers"])
+        assert r.status_code == 200, r.text
+        assert r.json()["settings"]["auto_approve_agent"] is True
+        r = await change(
+            {"auto_approve_agent": False, "require_prod_approval": True}, world.key
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["settings"]["auto_approve_agent"] is False
+        assert r.json()["settings"]["require_prod_approval"] is True
+
+        # Production approval is the other way round: a key may only turn it on.
+        r = await change(
+            {"require_prod_approval": False, "quota_storage_bytes": 5}, world.key
+        )
+        assert r.status_code == 403, r.text
+        assert r.json()["error"]["code"] == "rbac.forbidden"
+        settings = (await client.get(project, headers=world.key)).json()["settings"]
+        assert settings["require_prod_approval"] is True
+        assert settings["quota_storage_bytes"] is None
+        r = await change({"require_prod_approval": False}, world.user["headers"])
+        assert r.status_code == 200, r.text
+        assert r.json()["settings"]["require_prod_approval"] is False
+
+
+@pytest.mark.parametrize("approval", [True, False], ids=["approval-on", "approval-off"])
+async def test_key_promotes_to_production_only_without_approval(
+    client: httpx.AsyncClient, db_session: AsyncSession, approval: bool
+) -> None:
+    """The owner's key, on the route and through the assistant's tool."""
+    async with client:
+        world = await _world(client, db_session)
+        project = await db_session.get(Project, world.a["project"])
+        assert project is not None
+        project.settings = {"require_prod_approval": approval}
+        await db_session.commit()
+        version = f"{PREFIX}/registry-versions/{world.a['rv']}"
+
+        async def stage(name: str, headers: dict[str, str]) -> httpx.Response:
+            return await client.post(f"{version}/stage", json={"stage": name}, headers=headers)
+
+        async def current() -> str:
+            r = await client.get(version, headers=world.key)
+            return str(r.json()["stage"])
+
+        r = await stage("staging", world.key)
+        assert r.status_code == 200, r.text
+        r = await stage("production", world.key)
+        assert r.status_code == (403 if approval else 200), r.text
+        assert await current() == ("staging" if approval else "production")
+
+        r = await stage("staging", world.user["headers"])
+        assert r.status_code == 200, r.text
+        async with AsyncSession(db_session.bind, expire_on_commit=False) as key_session:
+            limit_to_project(key_session, world.a["project"])
+            result = await orchestrator._run_tool(
+                key_session,
+                world.a["project"],
+                uuid.UUID(world.user["id"]),
+                {
+                    "id": "use-1",
+                    "name": "set_stage",
+                    "input": {"registry_version_id": str(world.a["rv"]), "stage": "production"},
+                },
+                "test",
+            )
+        assert bool(result.get("is_error")) is approval, result
+        assert await current() == ("staging" if approval else "production")
+
+        r = await stage("production", world.user["headers"])
+        assert r.status_code == 200, r.text
 
 
 async def test_key_lists_only_its_project_and_may_read_me(
