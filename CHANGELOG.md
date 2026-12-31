@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The prediction inspector works for segmentation and detection models: it paints the mask or draws the boxes on your image. `predict-sample` returns `overlay_png` and `regions`, or `boxes`.
+- Following a link or using the command palette asks before unsaved model edits are lost, in the builder and in the code editor.
+- The assistant can set a sweep's time and memory limit per trial.
+- An infinite validation loss on clean data is diagnosed as divergence, with a lower learning rate as the fix. It was called a data problem.
+
 ## 2026-12-30
 
 ### Read before upgrading
