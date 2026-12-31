@@ -3,6 +3,9 @@
 
 export type Modality = "tabular" | "image" | "text" | "audio";
 
+/** `schema_info.kind` of data whose models answer per region: masks or boxes. */
+export const REGION_LAYOUTS = ["segmentation_masks", "detection_coco"];
+
 export type ExplainMethod =
   | "permutation_importance"
   | "shap"

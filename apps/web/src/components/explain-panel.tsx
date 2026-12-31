@@ -5,8 +5,10 @@ import { useRef, useState } from "react";
 
 import { Button, ErrorText, Input } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api/client";
+import type { components } from "@/lib/api/schema";
 import {
   METHOD_LABEL,
+  REGION_LAYOUTS,
   attentionOpacity,
   barPercent,
   methodsFor,
@@ -24,6 +26,8 @@ import {
   type Modality,
 } from "@/lib/explain";
 
+type InspectorKind = Modality | "seq2seq" | "regions";
+
 type Explanation = {
   id: string;
   method: string;
@@ -33,8 +37,9 @@ type Explanation = {
 };
 
 /** Dataset modality of a registry version: run → dataset version → dataset.
- * A seq2seq model's data is a table, so its task decides instead. */
-function useModality(runId: string | null): Modality | "seq2seq" | "unsupported" | null {
+ * A seq2seq model's data is a table, and one that answers per region has
+ * images like a classifier's, so there the task or the layout decides. */
+function useModality(runId: string | null): InspectorKind | "unsupported" | null {
   const run = useQuery({
     queryKey: ["run", runId],
     enabled: !!runId,
@@ -87,6 +92,7 @@ function useModality(runId: string | null): Modality | "seq2seq" | "unsupported"
   if (model.isLoading) return null;
   if (!datasetVersionId) return "tabular";
   if (!dataset.data) return null;
+  if (REGION_LAYOUTS.includes(String(version.data?.schema_info?.kind))) return "regions";
   return toModality(dataset.data.modality);
 }
 
@@ -146,6 +152,18 @@ export function ExplainPanel({
         <p className="text-xs text-fg-muted">
           No explanation methods for text-to-text models yet. The inspector below answers a
           text of your own.
+        </p>
+        <PredictionInspector versionId={versionId} modality={modality} />
+      </div>
+    );
+  }
+
+  if (modality === "regions") {
+    return (
+      <div className="mt-2 flex flex-col gap-3 border-t border-white/8 pt-2">
+        <p className="text-xs text-fg-muted">
+          No explanation methods for segmentation and detection models yet. The inspector below
+          shows what the model finds in an image of your own.
         </p>
         <PredictionInspector versionId={versionId} modality={modality} />
       </div>
@@ -540,12 +558,70 @@ function EmbeddingScatter({ points }: { points: EmbeddingPoint[] }) {
   );
 }
 
+type Prediction = components["schemas"]["PredictSampleResponse"];
+
+/** What a segmentation or detection model found: the picture as the model saw
+ * it, with the mask painted or the boxes drawn, and a list saying the same. */
+function RegionsView({ result }: { result: Prediction }) {
+  const found = result.boxes ?? result.regions ?? [];
+  const percent = (value: number) => `${(value * 100).toFixed(1)}%`;
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex max-w-md gap-2">
+        {result.overlay_png && (
+          <div className="flex-1">
+            <PngImage src={result.original_png} alt="Uploaded sample" />
+          </div>
+        )}
+        <div className="relative max-w-60 flex-1 self-start">
+          <PngImage
+            src={result.overlay_png ?? result.original_png}
+            alt={result.boxes ? "Uploaded sample with the boxes found" : "Predicted mask"}
+          />
+          {result.boxes?.map(({ box: [left, top, right, bottom], color }, i) => (
+            <div
+              key={i}
+              aria-hidden
+              data-testid="found-box"
+              className="absolute border-2"
+              style={{
+                left: `${left * 100}%`,
+                top: `${top * 100}%`,
+                width: `${(right - left) * 100}%`,
+                height: `${(bottom - top) * 100}%`,
+                borderColor: color,
+              }}
+            />
+          ))}
+        </div>
+      </div>
+      {result.boxes?.length === 0 && (
+        <p className="text-xs text-fg-muted">The model found nothing it is at least 25% sure of.</p>
+      )}
+      <ul className="flex flex-col gap-1">
+        {found.map((item, i) => (
+          <li key={i} className="flex items-center gap-2 text-xs text-fg-secondary">
+            <span
+              aria-hidden
+              className="size-2.5 shrink-0 rounded-sm border border-white/20"
+              style={item.color ? { backgroundColor: item.color } : undefined}
+            />
+            <strong className="text-fg">{item.label}</strong>
+            {"share" in item && `${percent(item.share)} of the image · `}
+            {percent(item.confidence)} confident
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function PredictionInspector({
   versionId,
   modality,
 }: {
   versionId: string;
-  modality: Modality | "seq2seq";
+  modality: InspectorKind;
 }) {
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -599,7 +675,7 @@ function PredictionInspector({
     reader.onload = () =>
       predict.mutate({
         image_base64: stripDataUriPrefix(String(reader.result)),
-        ...(explainMethod ? { explain_method: explainMethod } : {}),
+        ...(explainMethod && modality === "image" ? { explain_method: explainMethod } : {}),
       });
     reader.onerror = () => setError("Could not read that file.");
     reader.readAsDataURL(file);
@@ -642,12 +718,16 @@ function PredictionInspector({
               }}
             />
           </>
-        ) : modality === "image" ? (
+        ) : modality === "image" || modality === "regions" ? (
           <>
-            <Button variant="ghost" onClick={() => fileRef.current?.click()}>
+            <Button
+              variant="ghost"
+              onClick={() => fileRef.current?.click()}
+              disabled={predict.isPending}
+            >
               Choose image…
             </Button>
-            <select
+            {modality === "image" && <select
               value={explainMethod}
               onChange={(e) => setExplainMethod(e.target.value as typeof explainMethod)}
               aria-label="Explanation method"
@@ -657,7 +737,7 @@ function PredictionInspector({
               <option value="grad_cam_pp">Explain: Grad-CAM++</option>
               <option value="saliency">Explain: Saliency</option>
               <option value="">No explanation</option>
-            </select>
+            </select>}
             <input
               ref={fileRef}
               type="file"
@@ -698,7 +778,8 @@ function PredictionInspector({
         )}
       </div>
       <ErrorText>{error}</ErrorText>
-      {result && (
+      {result && (result.regions || result.boxes) && <RegionsView result={result} />}
+      {result && !result.regions && !result.boxes && (
         <div className="flex flex-col gap-1">
           <span className="text-xs text-fg-secondary">
             {result.output_text != null ? "Answer" : "Predicted"}{" "}

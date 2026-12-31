@@ -5,10 +5,16 @@ confirming the move off in-process `exec_module` didn't change behavior,
 and that a model error surfaces as a clean subprocess failure rather than
 corrupting the result file."""
 
+import base64
+import io
 import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
+
+import pytest
+from PIL import Image
 
 from studio_api.explain.predict_script import PREDICT_SCRIPT
 
@@ -418,3 +424,89 @@ def test_grad_cam_without_a_conv_layer_is_reported_as_a_validation_error(
     result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
     assert result.get("validation_error") is True
     assert "Conv2d" in result["error"]
+
+
+# Answers a fixed grid: one sure box, one weaker overlapping it, one unsure.
+GRID_MODEL = """
+import torch
+import torch.nn as nn
+
+
+class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.grid = nn.Parameter(torch.zeros(7, 2, 2))
+
+    def forward(self, x):
+        return self.grid[None].expand(len(x), -1, -1, -1)
+"""
+
+
+def _picture() -> str:
+    buffer = io.BytesIO()
+    Image.new("RGB", (40, 20), (10, 200, 30)).save(buffer, format="PNG")
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def _regions(tmp_path: Path, mode: str, grid: Any, image: str | None = None) -> dict[str, Any]:
+    (tmp_path / "model.py").write_text(GRID_MODEL, encoding="utf-8")
+    _write_checkpoint(tmp_path, {"grid": grid})
+    result = _run(
+        tmp_path,
+        {"mode": mode, "entrypoint": "model.py:Net", "classes": ["cat", "dog"],
+         "image_base64": image or _picture(), "input_shape": [3, 2, 2]},
+    )
+    assert result.returncode == 0, result.stderr
+    answer: dict[str, Any] = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    return answer
+
+
+def test_detection_returns_sure_boxes_once_with_their_class(tmp_path: Path) -> None:
+    import torch
+
+    grid = torch.zeros(7, 2, 2)
+    grid[0] = -10.0  # nothing in most cells
+    grid[0, 0, 0], grid[6, 0, 0] = 8.0, 8.0  # a dog, half the image in size
+    grid[1, 0, 0] = 9.0  # its centre at the right edge of the first cell
+    grid[0, 0, 1], grid[6, 0, 1] = 4.0, 8.0  # the same dog, seen by the next cell
+    grid[1, 0, 1] = -9.0
+    answer = _regions(tmp_path, "detection", grid)
+
+    assert [box["label"] for box in answer["boxes"]] == ["dog"]
+    assert answer["predicted_class"] == "dog"
+    left, top, right, bottom = answer["boxes"][0]["box"]
+    assert (left, top, right, bottom) == pytest.approx((0.25, 0.0, 0.75, 0.5), abs=0.01)
+    assert answer["boxes"][0]["confidence"] > 0.99
+
+    grid[0] = -10.0
+    nothing = _regions(tmp_path, "detection", grid)
+    assert nothing["boxes"] == [] and nothing["predicted_class"] is None
+
+
+def test_segmentation_paints_every_class_but_the_background(tmp_path: Path) -> None:
+    import torch
+
+    grid = torch.zeros(7, 2, 2)
+    grid[0] = 5.0
+    grid[1, 0, 0] = 20.0
+    answer = _regions(tmp_path, "segmentation", grid)
+
+    assert [(r["label"], r["share"]) for r in answer["regions"]] == [("cat", 0.75), ("dog", 0.25)]
+    assert answer["regions"][0]["color"] is None
+    painted, original = (
+        Image.open(io.BytesIO(base64.b64decode(answer[key].split(",")[1])))
+        for key in ("overlay_png", "original_png")
+    )
+    assert painted.getpixel((0, 0)) != original.getpixel((0, 0))
+    assert painted.getpixel((1, 1)) == original.getpixel((1, 1))
+
+
+def test_regions_say_what_is_wrong_with_the_input_or_the_answer(tmp_path: Path) -> None:
+    import torch
+
+    for grid, image, said in (
+        (torch.zeros(7, 2, 2), base64.b64encode(b"not an image").decode(), "not an image"),
+        (torch.full((7, 2, 2), float("nan")), None, "infinite or missing"),
+    ):
+        answer = _regions(tmp_path, "segmentation", grid, image)
+        assert answer["validation_error"] is True and said in answer["error"]

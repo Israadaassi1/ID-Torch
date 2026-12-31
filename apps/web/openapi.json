@@ -9093,6 +9093,45 @@
        }
       ],
       "title": "Layers"
+     },
+     "overlay_png": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Overlay Png"
+     },
+     "regions": {
+      "anyOf": [
+       {
+        "items": {
+         "$ref": "#/components/schemas/PredictedRegion"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Regions"
+     },
+     "boxes": {
+      "anyOf": [
+       {
+        "items": {
+         "$ref": "#/components/schemas/PredictedBox"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Boxes"
      }
     },
     "type": "object",
@@ -9102,6 +9141,73 @@
      "probabilities"
     ],
     "title": "PredictSampleResponse"
+   },
+   "PredictedBox": {
+    "properties": {
+     "label": {
+      "type": "string",
+      "title": "Label"
+     },
+     "color": {
+      "type": "string",
+      "title": "Color"
+     },
+     "confidence": {
+      "type": "number",
+      "title": "Confidence"
+     },
+     "box": {
+      "items": {
+       "type": "number"
+      },
+      "type": "array",
+      "title": "Box"
+     }
+    },
+    "type": "object",
+    "required": [
+     "label",
+     "color",
+     "confidence",
+     "box"
+    ],
+    "title": "PredictedBox"
+   },
+   "PredictedRegion": {
+    "properties": {
+     "label": {
+      "type": "string",
+      "title": "Label"
+     },
+     "color": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Color"
+     },
+     "share": {
+      "type": "number",
+      "title": "Share"
+     },
+     "confidence": {
+      "type": "number",
+      "title": "Confidence"
+     }
+    },
+    "type": "object",
+    "required": [
+     "label",
+     "color",
+     "share",
+     "confidence"
+    ],
+    "title": "PredictedRegion",
+    "description": "One class of a segmentation mask."
    },
    "ProjectResponse": {
     "properties": {

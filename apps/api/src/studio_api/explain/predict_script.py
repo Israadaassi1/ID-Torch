@@ -17,6 +17,7 @@ corrupt the structured result.
 
 from studio_api.training.audio_features import AUDIO_FEATURES_SOURCE
 from studio_api.training.seq2seq_text import SEQ2SEQ_SOURCE
+from studio_api.training.train_script import DETECTION_DECODE
 
 _PREDICT_BODY = '''
 import base64
@@ -345,6 +346,10 @@ def main():
             result = predict_text(entrypoint, INPUTS["text"], INPUTS.get("explain_method"))
         elif mode == "seq2seq":
             result = predict_seq2seq(entrypoint, INPUTS["text"])
+        elif mode in ("segmentation", "detection"):
+            result = predict_regions(
+                mode, entrypoint, INPUTS["image_base64"], INPUTS["input_shape"], INPUTS["classes"]
+            )
         elif mode == "audio":
             result = predict_audio(entrypoint, INPUTS["audio_base64"], INPUTS["recipe"])
         else:
@@ -445,11 +450,104 @@ def predict_seq2seq(entrypoint, text):
     }
 '''
 
+# Masks and boxes: the detection trainer's own decoding, as for audio.
+_PREDICT_REGIONS = r'''
+
+REGION_COLORS = [(124, 92, 255), (34, 211, 238), (52, 211, 153), (251, 191, 36),
+                 (248, 113, 113), (244, 114, 182), (163, 230, 53), (96, 165, 250)]
+MIN_BOX_SCORE = 0.25
+MAX_BOXES = 50
+
+
+def _hex(index):
+    return "#%02x%02x%02x" % REGION_COLORS[index % len(REGION_COLORS)]
+
+
+def _class_name(classes, index):
+    return classes[index] if index < len(classes) else str(index)
+
+
+def _mask_answer(out, picture, classes):
+    """Class 0 is the background, as in the dataset layout: listed, not painted."""
+    import numpy as np
+
+    scores, winner = out.softmax(dim=0).max(dim=0)
+    winner = winner.numpy()
+    base = np.asarray(picture, dtype="float32")
+    painted = base.copy()
+    regions = []
+    for index in np.unique(winner).tolist():
+        here = winner == index
+        if index > 0:
+            painted[here] = (
+                base[here] * 0.45
+                + np.array(REGION_COLORS[index % len(REGION_COLORS)], dtype="float32") * 0.55
+            )
+        regions.append({
+            "label": _class_name(classes, index),
+            "color": _hex(index) if index > 0 else None,
+            "share": round(float(here.mean()), 4),
+            "confidence": round(float(scores.numpy()[here].mean()), 4),
+        })
+    regions.sort(key=lambda region: -region["share"])
+    return {
+        "predicted_class": regions[0]["label"],
+        "confidence": round(float(scores.mean()), 4),
+        "regions": regions,
+        "overlay_png": _png_data_uri(painted.clip(0, 255).astype("uint8")),
+    }
+
+
+def _box_answer(out, classes):
+    boxes = []
+    for score, label, box in zip(*_decode(out)):
+        if float(score) < MIN_BOX_SCORE or len(boxes) == MAX_BOXES:
+            break  # surest first
+        index = int(label)
+        boxes.append({
+            "label": _class_name(classes, index),
+            "color": _hex(index),
+            "confidence": round(float(score), 4),
+            "box": [round(v, 4) for v in box.clamp(0, 1).tolist()],
+        })
+    return {
+        "predicted_class": boxes[0]["label"] if boxes else None,
+        "confidence": boxes[0]["confidence"] if boxes else 0.0,
+        "boxes": boxes,
+    }
+
+
+def predict_regions(kind, entrypoint, image_base64, input_shape, classes):
+    global torch  # _decode reads it as a module name
+    import numpy as np
+    import torch
+    from PIL import Image
+
+    channels, height, width = input_shape
+    try:
+        picture = Image.open(io.BytesIO(base64.b64decode(image_base64)))
+        picture = picture.convert("L" if channels == 1 else "RGB").resize((width, height))
+    except (OSError, ValueError) as exc:
+        raise ValueError("the file is not an image that can be read") from exc
+    array = np.asarray(picture, dtype="float32") / 255.0
+    array = array[None] if channels == 1 else array.transpose(2, 0, 1)
+    model = _load_model(entrypoint)
+    with torch.no_grad():
+        out = model(torch.from_numpy(array.copy()).unsqueeze(0))[0].detach().float()
+    if not torch.isfinite(out).all():
+        raise ValueError("the model answered with infinite or missing numbers")
+    picture = picture.convert("RGB")
+    answer = _mask_answer(out, picture, classes) if kind == "segmentation" \
+        else _box_answer(out, classes)
+    return {"probabilities": [], "original_png": _png_data_uri(np.asarray(picture)), **answer}
+'''
+
 _MAIN_ANCHOR = "\n\ndef main():"
 if _PREDICT_BODY.count(_MAIN_ANCHOR) != 1:
     raise RuntimeError("predict_script: expected exactly one main() to insert audio before")
 PREDICT_SCRIPT = _PREDICT_BODY.replace(
     _MAIN_ANCHOR,
-    AUDIO_FEATURES_SOURCE + _PREDICT_AUDIO + SEQ2SEQ_SOURCE + _PREDICT_SEQ2SEQ + _MAIN_ANCHOR,
+    AUDIO_FEATURES_SOURCE + _PREDICT_AUDIO + SEQ2SEQ_SOURCE + _PREDICT_SEQ2SEQ
+    + "\n\n" + DETECTION_DECODE + _PREDICT_REGIONS + _MAIN_ANCHOR,
     1,
 )

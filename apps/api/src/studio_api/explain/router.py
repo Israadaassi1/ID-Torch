@@ -71,12 +71,31 @@ class AttentionLayerResult(BaseModel):
     attention_mean: list[float]
 
 
+class PredictedRegion(BaseModel):
+    """One class of a segmentation mask."""
+
+    label: str
+    color: str | None  # as painted in overlay_png; None for the background
+    share: float  # of the image's pixels
+    confidence: float
+
+
+class PredictedBox(BaseModel):
+    label: str
+    color: str
+    confidence: float
+    box: list[float]  # left, top, right, bottom, as shares of the image
+
+
 class PredictSampleResponse(BaseModel):
+    # Segmentation: the class covering most of the image. Detection: that of the
+    # surest box, None without one.
     predicted_class: Any
     confidence: float
     probabilities: list[float]
     classes: list[str] | None = None
-    # FR-11.5: only set for an image model when explain_method was given.
+    # FR-11.5: only set for an image model when explain_method was given;
+    # original_png also for segmentation and detection, as the model saw it.
     original_png: str | None = None
     heatmap_png: str | None = None
     # Seq2seq: the text the model wrote (also in predicted_class).
@@ -86,6 +105,11 @@ class PredictSampleResponse(BaseModel):
     tokens: list[str] | None = None
     attention: list[float] | None = None
     layers: list[AttentionLayerResult] | None = None
+    # Segmentation: the mask painted over the image, and its classes.
+    overlay_png: str | None = None
+    regions: list[PredictedRegion] | None = None
+    # Detection: surest first; an empty list when nothing was found.
+    boxes: list[PredictedBox] | None = None
 
 
 class ExplanationResponse(BaseModel):

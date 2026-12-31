@@ -36,7 +36,7 @@ from studio_api.models import (
     RegistryVersion,
 )
 from studio_api.storage import service as storage
-from studio_api.training.trainers import refuse_per_region
+from studio_api.training.trainers import layout_trainer
 
 TIMEOUT_SECONDS = 30
 MAX_STDERR_CHARS = 2000
@@ -87,9 +87,13 @@ async def predict_sample(
         if dataset_version is not None
         else None
     )
-    # Before anything is downloaded: the inspector reads one set of class scores.
-    schema_info = dataset_version.schema_info if dataset_version else None
-    refuse_per_region(schema_info, "The prediction inspector")
+    trainer = layout_trainer(dataset_version.schema_info if dataset_version else None)
+    if trainer is not None and payload.get("explain_method"):
+        raise ApiError(
+            "validation.failed",
+            f"Explanation is not available for {trainer.task.value.replace('_', ' ')} models yet.",
+            422,
+        )
     model = await session.get(MlModel, model_version.ml_model_id)
     is_seq2seq = model is not None and model.task == ModelTask.seq2seq
     if is_seq2seq and payload.get("explain_method"):
@@ -136,8 +140,11 @@ async def predict_sample(
                 if dataset_version is not None
                 else None
             ) or []
+            mode = "image"
+            if trainer is not None:
+                mode = "segmentation" if trainer.task == ModelTask.segmentation else "detection"
             inputs = {
-                "mode": "image",
+                "mode": mode,
                 "entrypoint": model_version.entrypoint,
                 "image_base64": image_base64,
                 "input_shape": input_shape,
