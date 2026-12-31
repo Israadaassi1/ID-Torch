@@ -61,15 +61,15 @@ A model usually crosses five or six disconnected tools on its way to production:
 
 | Stage | Features |
 |---|---|
-| **Data** | Upload, URL and torchvision sources. CSV, JSONL, zip, image, audio and video ingest. Profiling, stratified splits, leakage check, AI-written report. |
-| **Model** | Templates for tabular, image, text and audio tasks. Code editor, layer builder, AI code edits and project generation. |
+| **Data** | Upload, URL and torchvision sources. CSV, JSONL, zip, image, audio and video ingest. Image masks and COCO boxes. Profiling, stratified splits, leakage check, AI-written report. |
+| **Model** | Templates for tabular, image, text, audio, segmentation, detection and text-to-text tasks. Code editor, drag-and-drop canvas or layer list, AI code edits and project generation. |
 | **Train** | Live metrics and logs. Pause, resume and stop. Early stopping, divergence detection, and a diagnosis with suggested fixes when a run fails. |
 | **Compare** | Overlaid learning curves, significance tests, search in plain English, one-click reproduce. |
-| **Tune** | Optuna sweeps that train your own model with the real trainer. Live trials, cancel, and promotion of the best settings to a run. |
+| **Tune** | Optuna sweeps that train your own model with the real trainer. Time and memory limits per trial, live trials, cancel, retry, and promotion of the best settings to a run. |
 | **Explain** | SHAP, permutation importance, Grad-CAM, Grad-CAM++, saliency, activation maps, attention, embedding maps, and a prediction inspector. |
 | **Register** | Immutable versions, stages, promotion requests, and optional admin approval for production. |
 | **Deploy** | TorchScript and ONNX export, hosted endpoint with keys and rate limits, self-host zip, TorchServe archive, rollback. |
-| **Monitor** | Prediction log, input drift (PSI and Kolmogorov-Smirnov), latency and error alerts. |
+| **Monitor** | Prediction log, input drift (PSI and Kolmogorov-Smirnov), missing and out-of-range values, latency and error alerts. |
 | **Around it** | Roles and invitations, API keys, quotas, audit log, comments, presence, generated documents, and a learning mode that explains each layer. |
 
 </details>
@@ -402,7 +402,7 @@ Building ID-Torch end to end meant working across machine learning, backend, fro
 - **Production deployment** is written and partly checked locally, but has never run on a real host.
 - **Training is CPU only** in the shipped image. Multi-GPU training is not built.
 - **Video** can be uploaded and ingested, but not trained on.
-- **The model builder** is a layer list, not a drag-and-drop canvas.
+- **Models train from scratch.** There are no pretrained weights to fine-tune.
 
 Next steps are in the [remaining roadmap](docs/11-remaining-roadmap.md).
 

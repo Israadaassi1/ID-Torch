@@ -9,7 +9,7 @@ Authored here so the P11.2 performance gate is reproducible. These run against a
   `brew install k6` / `choco install k6`).
 - A reachable API base URL with the standard stack (Postgres, Redis, MinIO) up.
 - `STUDIO_RATE_LIMIT_ENABLED=false` on that API for `api-crud.js`: all virtual users
-  share one token, and the default limit is 100 requests per minute.
+  share one token, and the default limit is 300 requests per minute.
 
 ## API CRUD latency (`k6/api-crud.js`)
 

@@ -17,7 +17,7 @@
 - Errors: `{ "error": { "code": "string", "message": "human readable", "details": {...} } }` with a matching HTTP status.
 - Pagination: cursor-based on the activity feed (`cursor`, `limit` → `items`, `next_cursor`); logs use `after_seq`.
 - Roles: `viewer`, `editor`, `admin`, `owner`. Non-members get 404.
-- Rate limits: 100 requests/min per user, 10/min per IP on sign-in, sign-up and OAuth; `/auth/refresh` and `/auth/logout`: 10/min per refresh token and 300/min per IP; `429` with `Retry-After`.
+- Rate limits: 300 requests/min per user, 10/min per IP on sign-in, sign-up and OAuth; `/auth/refresh` and `/auth/logout`: 10/min per refresh token and 300/min per IP; `429` with `Retry-After`.
 - `Idempotency-Key` is not implemented.
 
 ## 2. REST Endpoints
@@ -132,7 +132,7 @@ Server → client events use the envelope `{ "channel": "...", "event": "...", "
 
 | Channel        | Events |
 |----------------|--------|
-| `project:{id}` | domain events such as `dataset.version_status`, `model.version_created`, `run.created`, `run.status`, `run.metrics`, `run.log`, `job.progress`, `job.status_changed`, `hpo.trial_completed`, `deployment.status_changed`, `deployment.drift`, `comment.created` |
+| `project:{id}` | domain events such as `dataset.version_status`, `model.version_created`, `run.created`, `run.status`, `run.metrics`, `run.progress`, `run.log`, `job.progress`, `job.status_changed`, `hpo.trial_completed`, `deployment.status_changed`, `deployment.drift`, `comment.created` |
 | `conv:{id}`    | `message.start`, `message.delta`, `message.tool_use`, `message.done`, `plan.created`, `plan.step_update` |
 
 Events are best-effort; REST is the source of truth.

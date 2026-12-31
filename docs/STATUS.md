@@ -1,6 +1,6 @@
 # Status
 
-State of the code on 2026-12-28. Paths are relative to the repository root. `api/` means `apps/api/src/studio_api/`.
+State of the code on 2026-12-30. Paths are relative to the repository root. `api/` means `apps/api/src/studio_api/`.
 
 The requirement-by-requirement history is in [11-remaining-roadmap.md](11-remaining-roadmap.md). Where it and this page disagree, check the code.
 
@@ -9,16 +9,16 @@ The requirement-by-requirement history is in [11-remaining-roadmap.md](11-remain
 | Area | What works | Where |
 |---|---|---|
 | Accounts and projects | Email and password, GitHub sign-in, roles, invitations (emailed when SMTP is set), per-project API keys, quotas, audit log | `api/auth/`, `api/projects/`, `api/quotas.py`, `api/audit/` |
-| Datasets | Upload, URL and torchvision sources; CSV, JSONL, zip, image, audio and video ingest; profiling, splits, leakage check, AI report | `api/datasets/` |
-| Models | Templates, code and layer-list editing, AI code edit and project generation | `api/mlmodels/`, `packages/ir/` |
-| Training | Tabular, image, text and audio trainers; pause, resume, stop, logs, metrics, failure diagnosis | `api/training/` |
+| Datasets | Upload, URL and torchvision sources; CSV, JSONL, zip, image, audio and video ingest; image masks and COCO boxes; profiling, charts with PNG export, splits, leakage check, AI report with its charts | `api/datasets/` |
+| Models | Templates; code editor; layer list and drag-and-drop canvas, with branches; AI code edit and project generation | `api/mlmodels/`, `packages/ir/` |
+| Training | Tabular, image, text, audio, segmentation, detection and text-to-text trainers; pause, resume, stop, optional time limit, logs, metrics, live progress within an epoch, failure diagnosis | `api/training/` |
 | Experiments | Compare, natural-language search, reproduce, apply a suggested fix | `api/experiments/`, `api/runs/router.py` |
-| Hyperparameter search | Optuna sweeps on your own model with the real trainer, or on a built-in test network; search space, live trials, cancel and promote, from the API and the Tune page | `api/hpo/`, `apps/web/src/app/(app)/p/[projectId]/tune/` |
+| Hyperparameter search | Optuna sweeps on your own model with the real trainer, or on a built-in test network; search space, time and memory limits per trial, live trials, cancel, retry and promote, from the API and the Tune page | `api/hpo/`, `apps/web/src/app/(app)/p/[projectId]/tune/` |
 | Explainability | Explanation jobs and a prediction inspector | `api/explain/` |
 | Registry and deploy | Stages and promotion requests, TorchScript/ONNX export, self-host zip, TorchServe archive, endpoint keys, per-endpoint rate limit, rollback | `api/registry/`, `api/deploy/` |
-| Monitoring | Prediction log, drift checks, latency and error alerts | `api/monitor/` |
-| Docs, collaboration, learning mode | Generated documents, comments, presence, layer explainers | `api/docs/`, `api/collab/`, `api/realtime/`, `api/learning/` |
-| AI assistant | Tool loop with plan and approval, history compaction. Tested with stand-in model responses only; see [Not verified](#not-verified) | `api/agent/` |
+| Monitoring | Prediction log, drift checks, alerts on latency, errors, missing and out-of-range values, with an AI explanation when a key is set | `api/monitor/` |
+| Docs, collaboration, learning mode | Generated documents, marked when out of date; comments, presence, layer explainers | `api/docs/`, `api/collab/`, `api/realtime/`, `api/learning/` |
+| AI assistant | Tool loop with plan and approval, history compaction, recovery of interrupted plans. Tested with stand-in model responses only; see [Not verified](#not-verified) | `api/agent/` |
 
 Audio and video note: audio can be ingested and used for training. Video can only be ingested.
 
@@ -33,18 +33,16 @@ Audio and video note: audio can be ingested and used for training. Video can onl
 | The sandbox broker holds the Docker socket, so whoever takes it over is root on the host. It has no network, secrets or port, and accepts only a workspace name, a Python command and variables. | `api/sandbox_broker.py` |
 | All sandboxes share 16 slots, deployed models included (up to 4 per API process, 8 with the production stack's 2). Waiting for a slot counts against the caller's own time limit: at capacity a prediction or agent snippet can report a timeout though its code never started, and a run shows as running while it waits. | `api/sandbox_broker.py`, `api/deploy/inference.py` |
 | `container` and `broker` mode are CPU only: no GPU flags are passed. There is no disk quota for a workspace. gVisor, a native Linux host and Linux bind-mount ownership have not been exercised. | `api/sandbox_runner.py`, `api/sandbox_broker.py` |
-| Training runs and tuning trials have no wall-clock limit. | `api/training/executor.py`, `api/hpo/model_trial.py` |
+| Training runs have no wall-clock limit unless `STUDIO_TRAINING_MAX_SECONDS` is set. It does not cover sweeps: a trial has a limit only if its study sets one. | `api/training/executor.py`, `api/hpo/budget.py` |
 | A handler that hangs inside a live worker is not reaped: the heartbeat thread keeps the job fresh. | `api/jobs/runtime.py` (`_heartbeating`) |
 | In `container` mode a hard-killed worker can leave its container running: only the worker removes it. In `broker` mode the broker does. | `api/sandbox_runner.py` (`remove_container`) |
-| The output of generated-code checks, agent snippets, explanations and sample predictions is held in memory without a limit while the process runs. | `api/sandbox_runner.py` (`run`) |
 
 ### Security and access
 
 | Gap | Where |
 |---|---|
-| An open WebSocket stays connected and subscribed after its API key is revoked. | `api/realtime/router.py` |
-| Comment targets of type `code_file` are not checked against the project. | `api/collab/router.py` (`_check_references`) |
-| An API key of a project admin can change project settings, including `auto_approve_agent`. | `api/auth/deps.py` (`_SIGNED_IN_ONLY`) |
+| An open WebSocket keeps its access for up to a minute after its API key is revoked, its user removed from the project, or the project deleted. | `api/realtime/router.py` (`_watch_access`) |
+| An API key of a project admin can change the project's quotas. | `api/projects/router.py` (`update_project_settings`) |
 | A stolen refresh token used within the grace window (10 s after rotation) is accepted and not flagged at once. | `api/auth/service.py` (`_within_grace`) |
 | The grace window is measured with the API host's clock. | `api/auth/service.py` (`_now`) |
 
@@ -52,16 +50,16 @@ Audio and video note: audio can be ingested and used for training. Video can onl
 
 | Gap | Where |
 |---|---|
-| Trial time does not count towards the training-minutes quota; only runs do. The quota is checked when a study on your own model is created and when a study is promoted. A study on the built-in network is not checked at creation. | `api/quotas.py` (`check_training_quota`), `api/hpo/runner.py` |
+| In `broker` mode (production) a study's memory limit relies on the figure the trainer reports, which hostile model code can understate. The sandbox's own memory limit still applies. In `subprocess` mode memory is sampled twice a second, so a short spike can be missed. | `api/hpo/budget.py`, `api/sandbox_broker.py` |
+| A sweep that uses up the training-minutes quota is not stopped midway, as with runs. | `api/quotas.py` (`check_training_quota`) |
+| The assistant cannot set a study's time and memory limits. | `api/agent/tools.py` (`create_hpo_study_tool`) |
 | Trials run one after another. A trial on your own model starts a new process that imports PyTorch again, which adds seconds to each trial. | `api/hpo/runner.py` (`_optimize`), `api/hpo/model_trial.py` |
-| Tuning a text or audio model has no test. | `apps/api/tests/test_hpo_model.py` |
 | There is no cancelled status. A cancelled sweep is stored as completed (it has a best trial) or failed, with a summary starting "Sweep cancelled". | `api/hpo/runner.py` (`CANCELLED_PREFIX`) |
 
 ### Training output
 
 | Gap | Where |
 |---|---|
-| Ordinary newline-terminated output is stored without a total limit. | `api/training/executor.py` (`_store_logs`) |
 | In container mode, stopping a run while log inserts are stuck in the database removes the container only once they finish. | `api/sandbox_runner.py` (`stop`) |
 | While Redis is down, a run that prints heavily slows to roughly 100 log lines per second. No line is lost. | `api/training/executor.py` (`_append_log`) |
 | A learning rate so high that only the validation loss becomes infinite is diagnosed as a data problem. The advice mentions divergence last. | `api/training/debugger.py` |
@@ -74,25 +72,37 @@ Audio and video note: audio can be ingested and used for training. Video can onl
 | Gap | Where |
 |---|---|
 | Uploads made concurrently before the fix may already be mixed. Suspects: versions of one dataset that share `storage_prefix` but differ in size or row count. Splits share it with equal values. Nothing detects or repairs this. | `api/datasets/service.py` (`chart_object_key`) |
-| A split made before the AI report finishes never gets the report. | `api/datasets/service.py` (`create_splits`), `api/datasets/report.py` |
-| Dataset ingest, torchvision fetch and explanation jobs ignore cancellation while running. | `api/datasets/ingest.py`, `api/datasets/fetch.py`, `api/explain/worker.py` |
+| Splits that missed their AI report, and image galleries of datasets ingested before 2026-12-30, are not filled in afterwards. | `api/datasets/report.py`, `api/datasets/profilers.py` |
+| Segmentation and detection datasets have no class-balanced splits. | `api/datasets/layouts.py` |
+| Cancelling a dataset or explanation job waits for the current step when that is torchvision's own download, the profiling of one file, or an explanation's downloads. | `api/datasets/ingest.py`, `api/datasets/fetch.py`, `api/explain/worker.py` |
 
 ### Jobs, serving, tests
 
 | Gap | Where |
 |---|---|
 | A row is committed before its job exists, so a crash in between can strand it. | `api/datasets/service.py` (`complete_upload`), `api/hpo/runner.py` (`launch_study`) |
-| Stopping a run commits "stopped" before it cancels the job. If the API dies in between, the trainer runs on and a second stop is refused with 409. | `api/runs/router.py` (`stop_run`) |
-| If the process dies while a plan runs, the plan stays "executing". The conversation still works. | `api/agent/orchestrator.py` (`approve_plan`) |
-| Compaction can cut between a tool call and its result. The assistant then does not see that result; the plan record keeps it. | `api/agent/compaction.py` (`select_cutoff_index`), `api/agent/history.py` |
-| There is no retry route for a failed sweep. | `api/hpo/router.py` |
+| A plan whose process died is closed after 5 minutes of silence. Beat does this; without Beat it happens when someone opens the conversation. During a rolling deploy, a plan that a process of the old release has run for more than 5 minutes is closed too. | `api/agent/orchestrator.py` (`recover_stale_plans`), `api/agent/scheduler.py` |
 | A job redelivered right after a worker crash is dropped, because its heartbeat still looks fresh. The reaper fails it later: after 30 minutes without a heartbeat, checked every 10 minutes. | `api/jobs/runtime.py` (`is_stale_running`), `api/jobs/service.py` (`reap_stale_jobs`) |
 | Database restore has only been rehearsed on a small development database. | [10-devops-deployment.md](10-devops-deployment.md) section 7 |
 | The first prediction of an endpoint starts a sandbox and loads PyTorch: about 3 seconds on the production stack on a development machine, more on a busy one. The same happens after 10 idle minutes, after a crash, and when an API process serves more than 4 builds in turn. Requests for one model run one after another in each API process. With more busy builds than places, the builds take turns, and each turn costs a start. The 50 s limit covers the wait and the prediction, not the rest of the request: under a deliberate overload the slowest answer took 58 s, close to the 60 s after which nginx gives up. | `api/deploy/inference.py` |
 | The TorchServe handler differs from the hosted endpoint in two cases: it refuses numbers written as strings, and accepts 3-D input. | `api/deploy/bundle.py` (`HANDLER_PY`) |
 | Deployed endpoints take tensors for every input type. A deployed audio model expects log-mel features. | `api/deploy/router.py` (`PredictRequest`) |
 | Tests write into the same MinIO buckets as development data. | `apps/api/tests/conftest.py` |
-| Telemetry is per epoch, not per step. | `api/training/train_script.py` |
+| Progress within an epoch is sent about once a second and never stored: a page opened mid-epoch shows it from the next event. GPU use needs `pynvml` in the image and has not been tried on a GPU. | `api/training/train_script.py` |
+| The prediction log stores whole inputs. For an image endpoint each row is large; lower the endpoint's sampling rate. | `api/monitor/service.py` (`log_prediction`) |
+| The missing-value and out-of-range checks need a tabular training CSV. JSON `null` is refused by the endpoint and not logged, so it is not counted. A small training set gives a narrow range, so out-of-range alerts can be noisy. | `api/monitor/drift.py`, `api/monitor/serving_alerts.py` |
+
+### Models and builder
+
+| Gap | Where |
+|---|---|
+| Segmentation and detection train from scratch: no pretrained weights. The detector learns one box per grid cell. Their explanations and the prediction inspector are refused, and the web app does not draw masks or boxes. | `api/training/trainers.py`, `api/mlmodels/templates.py` |
+| Text-to-text models use whole words, no subwords, and greedy answers, no beam search. They need a CSV, not JSONL. Explanations and project generation are refused, and deployed endpoints take and return tensors. The template at its default length of 32 reached 86% exact match on a test task with 3 to 12 words; longer texts were not tried. | `api/training/trainers.py`, `api/training/seq2seq_text.py` |
+| Attention layers do not know word order. A hand-built text-to-text model needs a layer that mixes positions on its source side, as the template's `src_pos` does. | `api/mlmodels/templates.py` (`seq2seq_transformer`) |
+| The self-host zip and the TorchServe archive answer 500, not 422, to a token id beyond the smaller of two vocabularies. The template gives both the same size. | `api/deploy/bundle.py` |
+| A model with `Add` or `Concat`, or a branched one with LSTM, GRU or attention, becomes custom code when its code is edited as text: the parser reads only chains, and graphs with a `Slice` or decoder layer. | `packages/ir/src/studio_ir/parse.py` |
+| The builder checks shapes, not data types. Layer positions on the canvas are not saved. | `apps/web/src/lib/ir-graph.ts` |
+| Following a link inside the app, or changing `?model=` in the address, can drop unsaved builder edits without asking. Switching tab, version or model asks first. | `apps/web/src/app/(app)/p/[projectId]/models/page.tsx` |
 
 ### Not built
 
@@ -102,7 +112,7 @@ These were deferred in [11-remaining-roadmap.md](11-remaining-roadmap.md) sectio
 - TensorRT export.
 - A permanent container per endpoint with its own scaling and metrics. In production each served model does get its own sandbox container, started on demand.
 - Training on video.
-- A drag-and-drop model canvas. `Add` and `Concat` exist in `packages/ir` but the web builder does not offer them.
+- Pretrained backbones and fine-tuning.
 - Google sign-in. Only GitHub is implemented (`api/auth/oauth.py`).
 - Hugging Face dataset ids as a source (`api/datasets/fetch.py`).
 
@@ -125,8 +135,9 @@ The production tier is **single-host only**. The Ansible roles, nginx config and
 
 ### Not verified
 
+- The work of 2026-12-30 has not run in CI. On 2026-12-31 the API tests passed on Linux (Ubuntu under WSL, CPU PyTorch), and training, deployment and explanations ran in real Docker containers, both directly and through the sandbox broker with the settings of `compose.prod.yaml`. The whole `compose.prod.yaml` stack, with freshly built images behind the project's nginx config and a self-signed certificate, took a segmentation and a seq2seq model from upload to prediction in a browser. Not exercised: a real server, a GPU, and the canvas on a real touch device.
 - **The AI features have not been run against the real Anthropic API.** The assistant, AI dataset reports, failure diagnosis by the model, code editing and project generation are tested only with stand-in responses; no API key was available. The model ids in `api/agent/llm_client.py` (`DEFAULT_MODEL`, `CHEAP_MODEL`) are on Anthropic's model list as of December 2026, but no request has been sent with them. Verify by setting `STUDIO_ANTHROPIC_API_KEY`, sending the assistant a message that needs a plan, approving it, and requesting a dataset report.
-- The CI step "Container sandbox tests (real Docker)" has not run on GitHub: no remote branch contains it. Verify by pushing the branch and reading the workflow run.
+- CI has not passed on GitHub yet. On 2026-12-29 the main API tests and the web job passed, but the step "Container sandbox tests (real Docker)" failed with 10 passed and 1 failed. `test_a_served_model_cannot_reach_files_outside_its_workspace` needs PyTorch, and the step ran it in `python:3.12-slim`, which does not have it. The failure also skipped the OpenAPI contract check, the dependency scan and the browser test. The step now builds and uses the API's `runtime` image (`.github/workflows/ci.yaml`). All 11 tests pass with that image on a development machine; the changed step has not run on GitHub yet. Verify by pushing and reading the next workflow run.
 - The TorchServe archive has not been run in a real TorchServe. Its handler is tested with a stand-in context (`apps/api/tests/test_mar.py`). Verify by serving a built `.mar` and sending good and bad input.
 - `docker compose -f infra/compose.dev.yaml watch web` has not been checked on Linux. Verify by editing a file under `apps/web/src` while it runs.
 - Performance targets have not been measured. Verify with the k6 scripts in [load/](../load/README.md) against a deployed API.

@@ -1,5 +1,49 @@
 # Changelog
 
+## 2026-12-30
+
+### Read before upgrading
+
+- **Beat must be running** for interrupted assistant plans to be closed without someone opening the conversation.
+- **A segmentation or detection model needs a matching dataset.** Starting, reproducing or tuning with another one returns 422. Models with these tasks used to train as classifiers on image folders. The same holds for a seq2seq model and a table without source and target text columns.
+- **A zip with `images/` and `masks/` pairs, or a COCO `annotations.json`, is read as labelled data.** A wrong one is refused with the reason. Datasets already ingested keep their kind.
+- **`/predict` returns `argmax` and `probabilities` as `null` for outputs with one answer per pixel or cell.** They were taken along the wrong axis.
+- **Sweeps count towards the daily training-minutes quota.**
+- **Sandbox output is limited** to the last 1 MiB of each stream, and a run's stored log to 200,000 lines. Both say so when cut.
+
+### Added
+
+- Segmentation (mIoU) and object detection (mAP@0.5) training on your own images, from scratch, with a template each.
+- Text-to-text (seq2seq) training on a CSV with a source and a target text column, from scratch, with a template. It reports token accuracy and exact match of the model's own answers. The prediction inspector takes text and answers in text.
+- A canvas view in the model builder: drag layers and connections, residual and concat branches, undo and redo. Invalid connections are refused with the reason. The list view edits branches too.
+- `Slice` and `TransformerDecoderLayer` in the model graph and builder. `Linear` also applies to sequences.
+- Progress within an epoch on the run page: step, loss, samples per second, time left.
+- `STUDIO_TRAINING_MAX_SECONDS` limits how long one run may train. Off by default.
+- Time and memory limits per sweep trial, and a retry for a failed sweep (`POST /api/v1/hpo-studies/{study_id}/retry`).
+- Runs record the trainer's installed packages.
+- Alerts on missing and out-of-range input values. Alerts carry an AI explanation when a key is set and quota is left; the alert is sent first.
+- Generated documents are marked when their sources have changed.
+- The image gallery can be filtered by label, and every chart downloads as PNG. The AI dataset report includes the charts and can be printed.
+- Images can be sent to a deployed endpoint as nested lists.
+- Explainers for Add, Concat and Slice.
+
+### Changed
+
+- The default API limit is 300 requests a minute per user, up from 100. Fast use of the web app could reach the old one. `STUDIO_RATE_LIMIT_API_PER_MINUTE` sets it.
+
+### Fixed
+
+- Assistant plans interrupted by a server stop are closed, with the running step marked as outcome unknown.
+- Compaction no longer separates a tool call from its result.
+- An open WebSocket loses access within a minute of a revoked key, a removed member or a deleted project.
+- A code comment must point at a model version of the project.
+- Stopping a stopped run again finishes a cancellation that was interrupted.
+- Cancelling a dataset ingest, fetch or explanation job stops it while it runs.
+- Drift alerts are stored before the AI is asked, no longer repeat within 6 hours, and are emailed.
+- Splits made before the AI report was ready now receive it.
+- Histograms of columns with spaces or punctuation in their names load again.
+- The `/status` page works in a production build. It always showed the API as unreachable. The web container needs `STUDIO_API_INTERNAL_URL`, which `compose.prod.yaml` sets.
+
 ## 2026-12-29
 
 - **MinIO now comes from `pgsty/minio` and `pgsty/mc`,** a community-maintained fork, at fixed releases. `minio/minio` and `minio/mc` can no longer be downloaded from Docker Hub. The new server read a volume written by the old image, with its version history; back up a production volume before switching.
@@ -15,6 +59,7 @@ Changes since commit `3c095a1`, including work not yet committed.
 - **Run the database migrations.** There are two: `a7c3e91d4f20` (a `mar_key` column on deployment builds) and `e5b2f08a6c31` (`model_version_id` on HPO studies, `reason` on HPO trials). All new columns are nullable. Use `pnpm db:migrate`; the compose stack migrates on API start.
 - **API keys work in one project only.** A key sees no other project, on REST and on WebSocket tickets.
 - **API keys cannot do account actions.** These need a sign-in and return 403: create a project, update your profile, accept an invitation, create or revoke API keys, invite, change or remove members, delete a project, create or revoke endpoint keys.
+- **API keys cannot approve the assistant's actions or remove an approval step.** Approving a plan, turning on automatic approval (`auto_approve_agent`) and turning off production approval (`require_prod_approval`) need a sign-in and return 403. So does moving a model to production while production approval is on, also through the assistant. A key can still reject a plan, edit its steps, and change both settings the other way.
 - **Job access follows current membership.** Creating a job no longer gives a lasting right to it. Viewers cannot cancel a project's jobs.
 - **Unknown HPO parameter names are rejected** with 422. A study on your own model accepts `lr`, `epochs` and `batch_size`; a study without one also accepts `hidden_dim`.
 - **HPO objective:** `minimize` now optimizes `val_loss`, `maximize` optimizes `val_accuracy`. An older `minimize` study that optimized accuracy can no longer be promoted; run it again.
