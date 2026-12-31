@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from studio_ir.schema import (
     CUSTOM_LAYER_TYPE,
+    INPUT_ROLES,
     MERGE_LAYER_TYPES,
     IrValidationError,
     LayerNode,
@@ -78,12 +79,15 @@ def infer_node(node: LayerNode, shape: Shape) -> tuple[Shape, int]:
     t, p = node.type, node.params
 
     if t == "Linear":
-        if len(shape) != 1:
+        # (F,), or a sequence (seq_len, F): nn.Linear maps the last dimension,
+        # which is how a decoder's output becomes per-position logits.
+        per_position = len(shape) == 2 and shape[-1] == p["in_features"]
+        if len(shape) != 1 and not per_position:
             raise ShapeError(
                 f"{node.id}: Linear expects a flat input (F,), got {list(shape)}. "
                 "Add a Flatten layer first."
             )
-        if shape[0] != p["in_features"]:
+        if shape[-1] != p["in_features"]:
             raise ShapeError(
                 f"{node.id}: Linear in_features={p['in_features']} but the "
                 f"incoming feature size is {shape[0]}."
@@ -91,7 +95,7 @@ def infer_node(node: LayerNode, shape: Shape) -> tuple[Shape, int]:
         params = p["in_features"] * p["out_features"]
         if p.get("bias", True):
             params += p["out_features"]
-        return (int(p["out_features"]),), params
+        return (*shape[:-1], int(p["out_features"])), params
 
     if t == "Conv1d":
         if len(shape) != 2:
@@ -220,6 +224,20 @@ def infer_node(node: LayerNode, shape: Shape) -> tuple[Shape, int]:
         oh, ow = _pair(p["output_size"])
         return (shape[0], oh, ow), 0
 
+    if t == "Slice":
+        dim, start, length = int(p["dim"]), int(p["start"]), int(p["length"])
+        if dim >= len(shape):
+            raise ShapeError(
+                f"{node.id}: Slice dim={dim} is out of range for the incoming shape {list(shape)}."
+            )
+        # Python would silently return fewer positions.
+        if start + length > shape[dim]:
+            raise ShapeError(
+                f"{node.id}: Slice takes positions {start} to {start + length} of dim {dim}, "
+                f"but the incoming shape is {list(shape)}."
+            )
+        return (*shape[:dim], length, *shape[dim + 1 :]), 0
+
     if t == "Flatten":
         start = int(p.get("start_dim", 1))
         # Batchless shapes: forward start_dim=1 flattens everything here.
@@ -309,12 +327,36 @@ def infer_node(node: LayerNode, shape: Shape) -> tuple[Shape, int]:
     raise IrValidationError(f"No shape rule for layer type {t!r}.")
 
 
+def _infer_decoder(node: LayerNode, shapes: list[Shape]) -> tuple[Shape, int]:
+    d_model, nhead = int(node.params["d_model"]), int(node.params["nhead"])
+    for role, shape in zip(INPUT_ROLES[node.type], shapes, strict=True):
+        if len(shape) != 2:
+            raise ShapeError(
+                f"{node.id}: {node.type} {role} expects (seq_len, d_model), got {list(shape)}."
+            )
+        if shape[1] != d_model:
+            raise ShapeError(
+                f"{node.id}: {node.type} d_model={d_model} but the {role} feature size "
+                f"is {shape[1]}."
+            )
+    if d_model % nhead != 0:
+        raise ShapeError(f"{node.id}: d_model={d_model} must be divisible by nhead={nhead}.")
+    ff = int(node.params.get("dim_feedforward", 2048))
+    attn_params = 2 * (4 * d_model * d_model + 4 * d_model)  # self + cross
+    ff_params = (d_model * ff + ff) + (ff * d_model + d_model)
+    norm_params = 3 * (2 * d_model)
+    return shapes[0], attn_params + ff_params + norm_params
+
+
 def infer_merge_node(node: LayerNode, shapes: list[Shape]) -> tuple[Shape, int]:
     """Returns (output_shape, param_count) for an Add/Concat merge node —
     these combine 2+ branches (residual/concat blocks, R4.6) instead of
     transforming a single input, so they take the whole list of each
-    branch's shape rather than one."""
+    branch's shape rather than one. Also the two-role decoder layer."""
     t, p = node.type, node.params
+
+    if t in INPUT_ROLES:
+        return _infer_decoder(node, shapes)
 
     if t == "Add":
         first = shapes[0]
@@ -370,7 +412,7 @@ def build_shape_report(ir: ModelIR) -> ShapeReport:
             # The whole point of the opaque node: its output shape and its
             # weight count are both unknowable from the source alone.
             shape, params = None, None
-        elif node.type in MERGE_LAYER_TYPES:
+        elif node.type in MERGE_LAYER_TYPES or node.type in INPUT_ROLES:
             branch_shapes = [shapes_by_id[i] for i in node.inputs]
             if any(s is None for s in branch_shapes):
                 shape, params = None, None

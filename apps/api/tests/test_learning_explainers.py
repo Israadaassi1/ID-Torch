@@ -79,3 +79,19 @@ def test_curated_lookup_never_touches_the_ai_fallback_path() -> None:
     # before that, so this suite stays runnable without the AI client installed.
     for layer_type in APPENDIX_A:
         assert layer_type in explainers._CURATED
+
+
+@pytest.mark.parametrize(
+    ("layer_type", "docs_page"),
+    [
+        ("TransformerDecoderLayer", "torch.nn.TransformerDecoderLayer"),
+        ("Add", "torch.add"),
+        ("Concat", "torch.cat"),
+        ("Slice", "torch.narrow"),
+    ],
+)
+def test_builder_graph_layers_have_curated_explainers(layer_type: str, docs_page: str) -> None:
+    data = asyncio.run(explainers.get_explainer(_NO_SESSION, layer_type))
+    assert data["source"] == "curated"
+    assert data["docs_url"].endswith(f"/{docs_page}.html")
+    assert data["purpose"] and data["operation"] and data["best_practices"]

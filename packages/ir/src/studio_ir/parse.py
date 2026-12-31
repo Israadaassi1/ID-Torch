@@ -2,7 +2,10 @@
 
 Recognizes the shape codegen produces (and hand-written equivalents):
 an nn.Module subclass whose __init__ assigns `self.<id> = nn.<Type>(...)`
-and whose forward is a sequential `x = self.<id>(x)` chain.
+and whose forward is a sequential `x = self.<id>(x)` chain, where a step
+may also be a slice such as `x = x[:, 2:6]`. A graph with a Slice or a
+TransformerDecoderLayer is also read back from the named-variable form that
+codegen writes for it.
 
 Degrades per *node* rather than per model (R4.6, FR-5.4): a layer the
 IR cannot express becomes an opaque `Custom` node, so one hand-written
@@ -18,11 +21,14 @@ worse than admitting it.
 import ast
 from typing import Any
 
+from studio_ir.codegen import render_model_code
 from studio_ir.schema import (
     CUSTOM_CLASS_NAME,
     CUSTOM_LAYER_TYPE,
     FORCE_BATCH_FIRST,
+    INPUT_ROLES,
     LAYER_SPECS,
+    SLICE_LAYER_TYPE,
     LayerNode,
     ModelIR,
 )
@@ -39,25 +45,13 @@ def parse_model_code(source: str, input_shape: list[int] | None = None) -> Model
         return None
 
     layers = _parse_init(cls)
-    order = _parse_forward(cls)
-    if layers is None or order is None:
+    if layers is None:
         return None
-    if set(order) != set(layers) or len(order) != len(layers):
-        return None  # forward doesn't use exactly the declared layers
-
-    nodes: list[LayerNode] = []
-    previous: str | None = None
-    for layer_id in order:
-        layer_type, params = layers[layer_id]
-        nodes.append(
-            LayerNode(
-                id=layer_id,
-                type=layer_type,
-                params=params,
-                inputs=[] if previous is None else [previous],
-            )
-        )
-        previous = layer_id
+    steps = _parse_forward(cls)
+    named = steps is None
+    nodes = _named_nodes(cls, layers) if steps is None else _chain_nodes(layers, steps)
+    if not nodes:
+        return None
 
     resolved_shape = input_shape or _shape_from_docstring(cls) or _shape_from_first_node(nodes)
     if resolved_shape is None:
@@ -66,13 +60,121 @@ def parse_model_code(source: str, input_shape: list[int] | None = None) -> Model
         name=cls.name,
         input_shape=resolved_shape,
         nodes=nodes,
-        output=order[-1],
+        output=nodes[-1].id,
     )
     try:
         ir.validate_structure()
+        # The named form has inputs and a mask to get wrong: accept it only if
+        # this IR would generate the very same forward().
+        if named and not _same_forward(cls, render_model_code(ir)):
+            return None
     except ValueError:
         return None
     return ir
+
+
+def _chain_nodes(
+    layers: dict[str, tuple[str, dict[str, Any]]], steps: list[str | dict[str, int]]
+) -> list[LayerNode] | None:
+    used = [s for s in steps if isinstance(s, str)]
+    if set(used) != set(layers) or len(used) != len(layers):
+        return None  # forward doesn't use exactly the declared layers
+
+    nodes: list[LayerNode] = []
+    number = 0
+    for step in steps:
+        if isinstance(step, str):
+            layer_id = step
+            layer_type, params = layers[step]
+            if layer_type in INPUT_ROLES:
+                # One argument where the layer takes two: not something the IR
+                # can describe.
+                layer_type, params = CUSTOM_LAYER_TYPE, {"class_name": f"nn.{layer_type}"}
+        else:
+            number += 1
+            while f"slice_{number}" in layers:
+                number += 1
+            layer_id, layer_type, params = f"slice_{number}", SLICE_LAYER_TYPE, dict(step)
+        inputs = [nodes[-1].id] if nodes else []
+        nodes.append(LayerNode(id=layer_id, type=layer_type, params=params, inputs=inputs))
+    return nodes
+
+
+def _named_nodes(
+    cls: ast.ClassDef, layers: dict[str, tuple[str, dict[str, Any]]]
+) -> list[LayerNode] | None:
+    """`v_<id> = ...` statements. Add/Concat graphs are deliberately not read."""
+    forward = _method(cls, "forward")
+    if forward is None:
+        return None
+    nodes: list[LayerNode] = []
+    used: list[str] = []
+    for stmt in forward.body[:-1]:
+        if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1):
+            return None
+        target, value = stmt.targets[0], stmt.value
+        if not (isinstance(target, ast.Name) and target.id.startswith("v_")):
+            return None
+        layer_id = target.id[2:]
+        sliced = _parse_slice(value)
+        if sliced is not None:
+            names, params = [sliced[0]], dict(sliced[1])
+            layer_type = SLICE_LAYER_TYPE
+        elif (
+            isinstance(value, ast.Call)
+            and _self_attribute(value.func) == layer_id
+            and layer_id in layers
+            and all(isinstance(a, ast.Name) for a in value.args)
+        ):
+            names = [a.id for a in value.args if isinstance(a, ast.Name)]
+            layer_type, params = layers[layer_id]
+            used.append(layer_id)
+        else:
+            return None
+        if names != ["x"] and not all(n.startswith("v_") for n in names):
+            return None
+        inputs = [] if names == ["x"] else [n[2:] for n in names]
+        try:
+            nodes.append(LayerNode(id=layer_id, type=layer_type, params=params, inputs=inputs))
+        except ValueError:
+            return None
+    if sorted(used) != sorted(layers):
+        return None
+    if not any(n.type == SLICE_LAYER_TYPE or n.type in INPUT_ROLES for n in nodes):
+        return None
+    return nodes
+
+
+def _same_forward(cls: ast.ClassDef, rendered: str) -> bool:
+    other = _find_module_class(ast.parse(rendered))
+    assert other is not None
+    mine, theirs = _method(cls, "forward"), _method(other, "forward")
+    assert mine is not None and theirs is not None
+    return [ast.dump(s) for s in mine.body] == [ast.dump(s) for s in theirs.body]
+
+
+def _self_attribute(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        return node.attr if node.value.id == "self" else None
+    return None
+
+
+def _parse_slice(node: ast.expr) -> tuple[str, dict[str, int]] | None:
+    """`<name>[:, ..., a:b]`: the batch axis and any before `dim` taken whole."""
+    if not (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)):
+        return None
+    parts = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+    slices = [p for p in parts if isinstance(p, ast.Slice) and p.step is None]
+    if len(parts) < 2 or len(slices) != len(parts):
+        return None
+    if any(p.lower is not None or p.upper is not None for p in slices[:-1]):
+        return None
+    lower, upper = slices[-1].lower, slices[-1].upper
+    start = 0 if lower is None else _literal(lower)
+    end = None if upper is None else _literal(upper)
+    if type(start) is not int or type(end) is not int or not 0 <= start < end:
+        return None
+    return node.value.id, {"dim": len(parts) - 2, "start": start, "length": end - start}
 
 
 def _find_module_class(tree: ast.Module) -> ast.ClassDef | None:
@@ -150,14 +252,14 @@ def _parse_init(cls: ast.ClassDef) -> dict[str, tuple[str, dict[str, Any]]] | No
             # this platform's tensor convention, not a real IR param.
             params.pop("batch_first", None)
         layers[target.attr] = (layer_type, params)
-    return layers or None
+    return layers
 
 
 # Types that exist in LAYER_SPECS but have no `nn.*` constructor of their
 # own — a merge op rendered as a tensor expression, or the opaque node
 # itself. Seeing `nn.Add(...)` in source therefore means something this
 # parser does not model, not one of these.
-_NON_CONSTRUCTIBLE = {"Add", "Concat", CUSTOM_LAYER_TYPE}
+_NON_CONSTRUCTIBLE = {"Add", "Concat", SLICE_LAYER_TYPE, CUSTOM_LAYER_TYPE}
 
 
 def _custom_layer(call: ast.Call) -> tuple[str, dict[str, Any]] | None:
@@ -212,11 +314,12 @@ def _literal(node: ast.expr) -> Any:
     return value
 
 
-def _parse_forward(cls: ast.ClassDef) -> list[str] | None:
+def _parse_forward(cls: ast.ClassDef) -> list[str | dict[str, int]] | None:
+    """The chain's steps in order: a layer id, or the params of a slice."""
     forward = _method(cls, "forward")
     if forward is None:
         return None
-    order: list[str] = []
+    order: list[str | dict[str, int]] = []
     for stmt in forward.body:
         if isinstance(stmt, ast.Return):
             value = stmt.value
@@ -226,6 +329,10 @@ def _parse_forward(cls: ast.ClassDef) -> list[str] | None:
             return None
         target = stmt.targets[0]
         call = stmt.value
+        sliced = _parse_slice(call)
+        if sliced is not None and isinstance(target, ast.Name) and target.id == sliced[0] == "x":
+            order.append(sliced[1])
+            continue
         if not (
             isinstance(target, ast.Name)
             and target.id == "x"

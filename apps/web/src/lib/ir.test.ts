@@ -5,19 +5,18 @@ import { describe, expect, it } from "vitest";
 import fixtures from "./ir.fixtures.json";
 import {
   CUSTOM_LAYER_TYPE,
+  INPUT,
   LAYERS,
+  OPEN,
+  explicitInputs,
+  walkShapes,
   customClassName,
   defaultParams,
   formatParam,
   inferShapes,
-  insertLayer,
   irFromJson,
-  moveLayer,
   nextNodeId,
   parseSize,
-  relink,
-  removeLayer,
-  renameLayer,
   setParam,
   structureProblems,
   type ModelIr,
@@ -61,61 +60,14 @@ describe("inferShapes parity with the server", () => {
 
 const mlp = (): ModelIr => asIr(fixtures.valid.mlp.ir);
 
-describe("graph edits", () => {
-  it("relink rewires a sequential chain and the output", () => {
-    const ir = relink({ ...mlp(), nodes: mlp().nodes.slice(1) });
-    expect(ir.nodes[0].inputs).toEqual([]);
-    expect(ir.nodes[1].inputs).toEqual([ir.nodes[0].id]);
-    expect(ir.output).toBe("head");
-  });
-
-  it("insertLayer seeds params from the shape flowing into that position", () => {
-    const { ir, id } = insertLayer(mlp(), "Linear", "fc1");
-    expect(id).toBe("linear_1");
-    const added = ir.nodes.find((n) => n.id === id)!;
-    expect(added.params).toEqual({ in_features: 64, out_features: 64 });
-    expect(ir.nodes.map((n) => n.id)).toEqual(["fc1", "linear_1", "ln", "act", "head"]);
-    expect(ir.nodes[1].inputs).toEqual(["fc1"]);
-    expect(ir.nodes[2].inputs).toEqual(["linear_1"]);
-  });
-
-  it("insertLayer appends when no anchor is given", () => {
-    const { ir } = insertLayer(mlp(), "Softmax", null);
-    expect(ir.nodes[ir.nodes.length - 1].type).toBe("Softmax");
-    expect(ir.output).toBe(ir.nodes[ir.nodes.length - 1].id);
-  });
-
-  it("removeLayer relinks around the gap", () => {
-    const ir = removeLayer(mlp(), "ln");
-    expect(ir.nodes.map((n) => n.id)).toEqual(["fc1", "act", "head"]);
-    expect(ir.nodes[1].inputs).toEqual(["fc1"]);
-  });
-
-  it("moveLayer swaps neighbours and ignores out-of-range moves", () => {
-    const moved = moveLayer(mlp(), "act", -1);
-    expect(moved.nodes.map((n) => n.id)).toEqual(["fc1", "act", "ln", "head"]);
-    expect(moveLayer(mlp(), "fc1", -1)).toEqual(mlp());
-    expect(moveLayer(mlp(), "head", 1)).toEqual(mlp());
-  });
-
-  it("setParam sets and clears a param without mutating the original", () => {
+describe("setParam", () => {
+  it("sets and clears a param without mutating the original", () => {
     const original = mlp();
     const changed = setParam(original, "fc1", "out_features", 128);
     expect(changed.nodes[0].params.out_features).toBe(128);
     expect(original.nodes[0].params.out_features).toBe(64);
     const cleared = setParam(changed, "fc1", "out_features", undefined);
     expect("out_features" in cleared.nodes[0].params).toBe(false);
-  });
-
-  it("renameLayer keeps the chain linked", () => {
-    const ir = renameLayer(mlp(), "fc1", "encoder");
-    expect(ir.nodes[0].id).toBe("encoder");
-    expect(ir.nodes[1].inputs).toEqual(["encoder"]);
-  });
-
-  it("a layer inserted with a wrong-shape neighbour is reported, not thrown", () => {
-    const { ir } = insertLayer(mlp(), "Conv2d", "fc1");
-    expect(inferShapes(ir).error?.nodeId).toBe("conv2d_1");
   });
 });
 
@@ -292,5 +244,28 @@ describe("the layer catalog", () => {
     // The builder can draw one that came from parsing a model's source,
     // but has no business offering to add one: it cannot supply a body.
     expect(LAYERS.some((l) => l.type === CUSTOM_LAYER_TYPE)).toBe(false);
+  });
+});
+
+describe("the two-role decoder layer", () => {
+  const decoder = (inputs: string[], nhead = 2) =>
+    walkShapes([4, 8], [{ id: "dec", type: "TransformerDecoderLayer", params: { d_model: 8, nhead }, inputs }]);
+
+  it("has no shape until both roles are filled", () => {
+    expect(decoder([INPUT, OPEN]).nodes[0].output_shape).toBeNull();
+    expect(decoder([INPUT, OPEN]).errors.size).toBe(0);
+    expect(decoder([INPUT, INPUT]).nodes[0].output_shape).toEqual([4, 8]);
+  });
+
+  it("checks a filled role while the other is still open, and names it", () => {
+    const flat = (inputs: string[]) =>
+      walkShapes([8], [{ id: "dec", type: "TransformerDecoderLayer", params: { d_model: 8, nhead: 2 }, inputs }]);
+    expect(flat([OPEN, INPUT]).errors.get("dec")).toContain("memory expects (seq_len, d_model)");
+    expect(flat([INPUT, OPEN]).errors.get("dec")).toContain("target expects (seq_len, d_model)");
+  });
+
+  it("is not connected, rather than reading the model input, when it lists nothing", () => {
+    const [node] = explicitInputs([{ id: "dec", type: "TransformerDecoderLayer", params: {}, inputs: [] }]);
+    expect(node.inputs).toEqual([OPEN, OPEN]);
   });
 });

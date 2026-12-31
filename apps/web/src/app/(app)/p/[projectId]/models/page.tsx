@@ -29,6 +29,8 @@ type ShapeReport = {
   total_params: number;
 };
 
+const DISCARD = "Discard your unsaved changes to this model?";
+
 export default function ModelsPage() {
   // useSearchParams needs a Suspense boundary or the production build fails.
   return (
@@ -68,6 +70,8 @@ function ModelsWorkspace() {
   });
 
   const active = models.data?.find((m) => m.id === selectedModel) ?? models.data?.[0] ?? null;
+  // Unsaved builder edits: ask before leaving them, and stay on their model.
+  const unsaved = useRef(false);
 
   return (
     <div className="@container">
@@ -77,7 +81,10 @@ function ModelsWorkspace() {
             projectId={projectId}
             models={models.data ?? []}
             activeId={active?.id ?? null}
-            onSelect={setSelectedModel}
+            onSelect={(id) => {
+              if (id !== active?.id && unsaved.current && !window.confirm(DISCARD)) return;
+              setSelectedModel(id);
+            }}
           />
         </aside>
         {/* A `div`, not `main`: the app shell (`layout.tsx`) already owns the
@@ -90,6 +97,10 @@ function ModelsWorkspace() {
               modelId={active.id}
               name={active.name}
               task={active.task}
+              onUnsaved={(dirty) => {
+                unsaved.current = dirty;
+                if (dirty) setSelectedModel(active.id);
+              }}
             />
           ) : (
             <Card className="p-10 text-center text-sm text-fg-secondary">
@@ -120,6 +131,18 @@ const TEMPLATES = {
       { key: "frames", label: "Frames (10 ms each)", default: 101 },
     ],
   },
+  segmentation_fcn: {
+    label: "Segmentation (FCN)",
+    task: "segmentation" as const,
+    hint: "Trained from scratch, no pretrained weights. Needs a zip with images/ and masks/.",
+    params: [{ key: "num_classes", label: "Classes", default: 2 }],
+  },
+  object_detection_grid: {
+    label: "Object detector (grid)",
+    task: "object_detection" as const,
+    hint: "Trained from scratch, no pretrained weights. Needs images and a COCO annotations.json.",
+    params: [{ key: "num_classes", label: "Classes", default: 3 }],
+  },
   tabular_mlp: {
     label: "Tabular MLP",
     task: "tabular_classification" as const,
@@ -136,6 +159,18 @@ const TEMPLATES = {
       { key: "num_targets", label: "Targets", default: 1 },
     ],
   },
+  seq2seq_transformer: {
+    label: "Text to text (encoder-decoder)",
+    task: "seq2seq" as const,
+    hint: "Needs a CSV with a source and a target text column.",
+    params: [
+      { key: "vocab_size", label: "Vocab size", default: 5000 },
+      { key: "src_len", label: "Source length", default: 32 },
+      { key: "tgt_len", label: "Target length", default: 32 },
+      { key: "embed_dim", label: "Embedding dim", default: 128 },
+      { key: "nhead", label: "Attention heads", default: 4 },
+    ],
+  },
   text_classification_transformer: {
     label: "Text classifier (Transformer)",
     task: "text_classification" as const,
@@ -149,7 +184,12 @@ const TEMPLATES = {
   },
 } satisfies Record<
   string,
-  { label: string; task: string; params: { key: string; label: string; default: number }[] }
+  {
+    label: string;
+    task: string;
+    hint?: string;
+    params: { key: string; label: string; default: number }[];
+  }
 >;
 type TemplateName = keyof typeof TEMPLATES;
 
@@ -227,6 +267,7 @@ function ModelList({
               </option>
             ))}
           </select>
+          {"hint" in spec && <p className="text-xs text-fg-muted">{spec.hint}</p>}
           <div className="grid grid-cols-2 gap-2">
             {spec.params.map((p) => (
               <label key={p.key} className="flex flex-col gap-1 text-xs text-fg-muted">
@@ -267,11 +308,13 @@ function ModelDetail({
   modelId,
   name,
   task,
+  onUnsaved,
 }: {
   projectId: string;
   modelId: string;
   name: string;
   task: string;
+  onUnsaved: (dirty: boolean) => void;
 }) {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<"code" | "structure" | "builder" | "project">("code");
@@ -288,8 +331,17 @@ function ModelDetail({
     },
   });
 
+  // While the builder holds unsaved edits, its version stays put.
+  const [editing, setEditing] = useState<{ id: string; newest: string } | null>(null);
   const active =
-    versions.data?.find((v) => v.id === selectedVersion) ?? versions.data?.[0] ?? null;
+    versions.data?.find((v) => v.id === (editing?.id ?? selectedVersion)) ?? versions.data?.[0] ?? null;
+  const latest = versions.data?.[0];
+  const newer = editing && latest && latest.id !== editing.newest ? latest : null;
+  const leave = () => {
+    if (editing && !window.confirm(DISCARD)) return false;
+    setEditing(null);
+    return true;
+  };
 
   return (
     <div className="flex flex-col gap-4">
@@ -308,7 +360,7 @@ function ModelDetail({
           {versions.data?.map((v) => (
             <button
               key={v.id}
-              onClick={() => setSelectedVersion(v.id)}
+              onClick={() => (v.id === active?.id || leave()) && setSelectedVersion(v.id)}
               className={`rounded-lg border px-3 py-1 text-sm transition-colors ${
                 v.id === active?.id
                   ? "border-primary/50 bg-primary/10 text-fg"
@@ -323,7 +375,7 @@ function ModelDetail({
           {(["code", "structure", "builder", "project"] as const).map((t) => (
             <button
               key={t}
-              onClick={() => setTab(t)}
+              onClick={() => t !== tab && leave() && setTab(t)}
               className={`rounded-md px-3 py-1 text-sm capitalize transition-colors ${
                 tab === t ? "bg-primary/15 text-primary" : "text-fg-secondary hover:text-fg"
               }`}
@@ -333,6 +385,17 @@ function ModelDetail({
           ))}
         </div>
       </div>
+
+      {newer && (
+        <Card className="flex flex-wrap items-center justify-between gap-2 border-warning/30 p-3 text-sm">
+          <p role="status">
+            v{newer.version} was saved while you were editing. Your unsaved changes are kept.
+          </p>
+          <Button variant="ghost" onClick={() => leave() && setSelectedVersion(null)}>
+            Load v{newer.version}
+          </Button>
+        </Card>
+      )}
 
       {active && tab === "code" && (
         <CodeTab
@@ -354,6 +417,10 @@ function ModelDetail({
           modelId={modelId}
           name={name}
           ir={irFromJson(active.ir)}
+          onDirtyChange={(dirty) => {
+            setEditing((e) => (dirty ? (e ?? { id: active.id, newest: latest!.id }) : null));
+            onUnsaved(dirty);
+          }}
           onSaved={() => {
             void queryClient.invalidateQueries({ queryKey: ["model-versions", modelId] });
             setSelectedVersion(null); // jump to the newest version
@@ -612,11 +679,13 @@ function BuilderTab({
   name,
   ir,
   onSaved,
+  onDirtyChange,
 }: {
   modelId: string;
   name: string;
   ir: ModelIr | null;
   onSaved: () => void;
+  onDirtyChange: (dirty: boolean) => void;
 }) {
   // Custom-code versions have no IR; offer a blank graph. Saving creates a
   // new version, so the custom-code one is never overwritten.
@@ -635,7 +704,12 @@ function BuilderTab({
           code version.
         </Card>
       )}
-      <ModelBuilder modelId={modelId} initialIr={initial} onSaved={onSaved} />
+      <ModelBuilder
+        modelId={modelId}
+        initialIr={initial}
+        onSaved={onSaved}
+        onDirtyChange={onDirtyChange}
+      />
     </div>
   );
 }

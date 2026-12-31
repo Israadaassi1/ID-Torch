@@ -126,6 +126,13 @@ describe("modelCodeDiagnostics", () => {
     expect(underlined(source, problem)).toBe("dilation=2");
   });
 
+  it("treats nn.Add as unsupported: Add is a graph operation, not a module", () => {
+    const source = CNN.replace("nn.ReLU()", "nn.Add()");
+    expect(modelCodeDiagnostics(source).map((d) => d.message).join()).toContain(
+      "`nn.Add` is outside the supported layer set",
+    );
+  });
+
   it("warns about a layer outside the supported set instead of erroring", () => {
     const source = CNN.replace("nn.ReLU()", "nn.Mish()");
     const [problem, ...rest] = modelCodeDiagnostics(source);
@@ -318,5 +325,25 @@ describe("layerTypeAtLine", () => {
     expect(layerTypeAtLine(SOURCE, 0)).toBeNull();
     expect(layerTypeAtLine(SOURCE, 999)).toBeNull();
     expect(layerTypeAtLine("", 1)).toBeNull();
+  });
+});
+
+describe("Slice and the decoder layer", () => {
+  it("treats nn.Slice as unsupported: Slice is a tensor op, not a module", () => {
+    const source = CNN.replace("nn.ReLU()", "nn.Slice(0, 0, 1)");
+    expect(modelCodeDiagnostics(source).map((d) => d.message).join()).toContain(
+      "`nn.Slice` is outside the supported layer set",
+    );
+  });
+
+  it("does not call nn.TransformerDecoderLayer unsupported, nor the file custom code", () => {
+    const source = CNN.replace("nn.ReLU()", "nn.TransformerDecoderLayer(d_model=8, nhead=2)").replace(
+      "x = self.conv1(x)",
+      "x = x[:, 0:3]",
+    );
+    const messages = modelCodeDiagnostics(source).map((d) => d.message).join();
+    expect(messages).not.toContain("outside the supported layer set");
+    expect(messages).not.toContain("custom code.");
+    expect(messages).toContain("takes two inputs");
   });
 });
