@@ -419,18 +419,26 @@ async def test_agent_tool_sweeps_the_model_within_the_training_quota(
         user, pid, dsv = await _setup(client, "agent-real")
         mv = await _model(client, user, pid)
 
-        async def call() -> dict[str, Any]:
+        async def call(**more: Any) -> dict[str, Any]:
             return await tool.handler(
                 db_session,
                 uuid.UUID(pid),
                 uuid.UUID(user["id"]),
                 {
                     "name": "s", "dataset_version_id": dsv, "model_version_id": mv,
-                    "max_trials": 1, "search_space": _space(epochs=[1]),
+                    "max_trials": 1, "search_space": _space(epochs=[1]), **more,
                 },
             )
 
-        result = await call()
+        for bad in (
+            {"max_trial_seconds": 0},
+            {"max_trial_memory_mb": 1},
+            {"max_trial_memory_mb": 4000, "model_version_id": None},
+        ):
+            refused = await call(**bad)
+            assert refused.get("error") is True and "max_trial" in refused["summary"], refused
+
+        result = await call(max_trial_seconds=600, max_trial_memory_mb=8000)
         assert result.get("error") is not True, result
         study = await db_session.scalar(
             select(HpoStudy)
@@ -440,6 +448,8 @@ async def test_agent_tool_sweeps_the_model_within_the_training_quota(
         assert study is not None
         assert str(study.model_version_id) == mv
         assert study.status.value == "completed", study.summary_md
+        assert study.objective["max_trial_seconds"] == 600
+        assert study.objective["max_trial_memory_mb"] == 8000
 
         # Use up today's training minutes.
         version = await db_session.get(ModelVersion, uuid.UUID(mv))
