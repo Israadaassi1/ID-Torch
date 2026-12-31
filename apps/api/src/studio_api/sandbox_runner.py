@@ -40,6 +40,7 @@ ownership.
 
 import asyncio
 import contextlib
+import io
 import json
 import logging
 import os
@@ -49,12 +50,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
+from typing import IO, BinaryIO
 
 from studio_api import sandbox_client
 from studio_api.sandbox_broker import IMAGE_UID, docker_run_argv
@@ -67,6 +69,12 @@ _REMOVE_ATTEMPTS = 3
 _STOP_GRACE_SECONDS = 10
 # Cap for the workspace files that are parsed in memory (results, metrics).
 MAX_PARSED_BYTES = 32 * 1024 * 1024
+# What `run` keeps of each output stream; the rest is read and dropped.
+MAX_OUTPUT_BYTES = 1024 * 1024
+_WAIT_STEP_SECONDS = 0.05
+_DRAIN_SECONDS = 5
+# Starts the line `run` puts on output it has cut.
+OUTPUT_CUT = "[output cut:"
 _COPY_CHUNK = 1024 * 1024
 # Covers the moment between creating a workspace and locking it, no more: a
 # crashed worker restarts at once.
@@ -82,6 +90,14 @@ class UnsafeWorkspaceFile(RuntimeError):
     """Sandboxed code left something in its workspace that must not be read."""
 
 
+class OutputTooLarge(RuntimeError):
+    """The command printed more than a caller that needs all of it can take."""
+
+
+class Cancelled(RuntimeError):
+    """`run` was told to stop; the command was killed."""
+
+
 @dataclass
 class Launch:
     """What to actually exec, and where. `cwd=None` means the launch
@@ -93,6 +109,7 @@ class Launch:
     extra_env: dict[str, str] = field(default_factory=dict)
     container_name: str | None = None
     broker_socket: str | None = None  # set in broker mode only
+    memory_capped: bool = False  # the caller's memory_mb is the container's limit
 
     def env(self) -> dict[str, str]:
         """The environment for the process spawned from `argv`. In container
@@ -130,6 +147,7 @@ def resolve_launch(
     extra_env: dict[str, str] | None = None,
     *,
     serving: bool = False,
+    memory_mb: int | None = None,
 ) -> Launch:
     """`argv` is specified as it would run directly on the host, e.g.
     `[sys.executable, "train.py"]` or `[sys.executable, "-m", "some.module"]`
@@ -139,7 +157,10 @@ def resolve_launch(
     be relative to the workspace, and its files already written.
 
     `serving` is for a model server: the caller's stdin reaches the code, and the
-    container gets the serving memory limit."""
+    container gets the serving memory limit.
+
+    `memory_mb` lowers the container's memory limit (container mode only: the
+    broker's callers choose no Docker options)."""
     settings = get_settings()
     if settings.sandbox_mode == "subprocess":
         return Launch(argv=list(argv), cwd=str(workspace), extra_env=dict(extra_env or {}))
@@ -157,13 +178,13 @@ def resolve_launch(
             "PATH, and there is none. Run the API and workers directly on a Docker host, "
             "or use STUDIO_SANDBOX_MODE=broker."
         )
+    memory = settings.sandbox_serve_memory_limit if serving else settings.sandbox_memory_limit
+    capped = memory_mb is not None and memory_mb * 1024**2 < _docker_bytes(memory)
     return Launch(
         argv=docker_run_argv(
             name=name,
             image=settings.sandbox_image,
-            memory=(
-                settings.sandbox_serve_memory_limit if serving else settings.sandbox_memory_limit
-            ),
+            memory=f"{memory_mb}m" if capped else memory,
             cpus=settings.sandbox_cpu_limit,
             pids=settings.sandbox_pids_limit,
             tmp_size=settings.sandbox_tmp_size,
@@ -175,7 +196,16 @@ def resolve_launch(
         ),
         cwd=None,
         container_name=name,
+        memory_capped=capped,
     )
+
+
+def _docker_bytes(size: str) -> float:
+    """Docker's "512m", "2g" or plain bytes; unbounded if it is something else."""
+    found = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([bkmg]?)b?", size.strip().lower())
+    if not found:
+        return float("inf")
+    return float(float(found[1]) * 1024 ** "bkmg".index(found[2] or "b"))
 
 
 def _broker_launch(
@@ -273,27 +303,113 @@ def remove_container(launch: Launch) -> None:
     logger.warning("sandbox container %s was not found to remove", name)
 
 
+class _Tail:
+    """Drains a pipe on its own thread, keeping only the last `limit` bytes."""
+
+    def __init__(self, pipe: IO[bytes] | None, limit: int) -> None:
+        assert pipe is not None
+        self.limit = limit
+        self.cut = False
+        self._data = bytearray()
+        self.thread = threading.Thread(target=self._drain, args=(pipe,), daemon=True)
+        self.thread.start()
+
+    def _drain(self, pipe: IO[bytes]) -> None:
+        # Closed here and nowhere else: closing under a blocked read can deadlock.
+        with pipe:
+            while chunk := os.read(pipe.fileno(), _COPY_CHUNK):
+                self._data += chunk
+                if len(self._data) > self.limit:
+                    self.cut = True
+                    del self._data[: -self.limit]
+
+    def text(self, encoding: str | None) -> str:
+        """Decoded as `subprocess.run(text=True)` would, except that bytes that
+        do not decode (such as a character cut in half) are replaced."""
+        raw = io.BytesIO(bytes(self._data))
+        text = io.TextIOWrapper(raw, encoding=encoding, errors="replace").read()
+        if self.cut:
+            return f"{OUTPUT_CUT} only the last {self.limit} bytes are kept]\n{text}"
+        return text
+
+
+def _wait(
+    proc: subprocess.Popen[bytes],
+    tails: tuple[_Tail, ...],
+    timeout: float,
+    cancel: threading.Event | None,
+) -> None:
+    """Until the process has exited and its pipes are closed, which something
+    it started may delay."""
+    deadline = time.monotonic() + timeout
+    while True:
+        reading = [tail.thread for tail in tails if tail.thread.is_alive()]
+        if not reading and proc.poll() is not None:
+            return
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("the sandboxed command was cancelled")
+        if time.monotonic() > deadline:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        if reading:
+            reading[0].join(_WAIT_STEP_SECONDS)
+        else:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(_WAIT_STEP_SECONDS)
+
+
 def run(
-    launch: Launch, *, timeout: float, encoding: str | None = None
+    launch: Launch,
+    *,
+    timeout: float,
+    encoding: str | None = None,
+    whole_stdout: bool = False,
+    cancel: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """`subprocess.run` with captured text output, which also removes the
     container if the wait ends any other way than the command exiting.
     `subprocess.TimeoutExpired` propagates to the caller, and a container that
     never started (no image, no daemon) or a broker that failed raises
-    `SandboxUnavailable`."""
+    `SandboxUnavailable`. Setting `cancel` stops the command and raises
+    `Cancelled`.
+
+    Only the last `MAX_OUTPUT_BYTES` of each stream are kept, after a line
+    saying so. A caller that parses stdout passes `whole_stdout`: it gets up to
+    `MAX_PARSED_BYTES` of it, and `OutputTooLarge` rather than a part."""
     if launch.container_name is not None:
         encoding = "utf-8"  # the container's, whatever the host locale is
+    proc: subprocess.Popen[bytes] | None = None
+    tails: list[_Tail] = []
     try:
-        proc = subprocess.run(
-            launch.argv, cwd=launch.cwd, env=launch.env(), capture_output=True, text=True,
-            encoding=encoding, errors="replace" if encoding else None, timeout=timeout,
+        proc = subprocess.Popen(
+            launch.argv, cwd=launch.cwd, env=launch.env(),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-    except BaseException:
+        stdout = _Tail(proc.stdout, MAX_PARSED_BYTES if whole_stdout else MAX_OUTPUT_BYTES)
+        tails.append(stdout)
+        stderr = _Tail(proc.stderr, MAX_OUTPUT_BYTES)
+        tails.append(stderr)
+        _wait(proc, (stdout, stderr), timeout, cancel)
+    except BaseException as exc:
+        if proc is not None:
+            proc.kill()
+            proc.wait()
+        # Before draining: in broker mode the container holds the pipes.
         remove_container(launch)
+        for tail in tails:
+            tail.thread.join(_DRAIN_SECONDS)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise subprocess.TimeoutExpired(
+                launch.argv, timeout, stdout.text(encoding), stderr.text(encoding)
+            ) from None
         raise
-    if failure := launch_failure(launch, proc.returncode, proc.stderr):
+    done = subprocess.CompletedProcess(
+        launch.argv, proc.returncode, stdout.text(encoding), stderr.text(encoding)
+    )
+    if failure := launch_failure(launch, done.returncode, done.stderr):
         raise SandboxUnavailable(failure)
-    return proc
+    if whole_stdout and stdout.cut and done.returncode == 0:
+        raise OutputTooLarge(f"output too large: more than {stdout.limit} bytes on stdout")
+    return done
 
 
 async def stop(process: asyncio.subprocess.Process, launch: Launch) -> None:

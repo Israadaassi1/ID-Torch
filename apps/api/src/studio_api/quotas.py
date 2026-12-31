@@ -27,6 +27,7 @@ from studio_api.models import (
     Artifact,
     Dataset,
     DatasetVersion,
+    Job,
     Project,
     RegistryModel,
     RegistryVersion,
@@ -129,8 +130,29 @@ async def check_storage_quota(
         )
 
 
+async def _training_minutes(session: AsyncSession, project_id: uuid.UUID) -> float:
+    """Today's runs, plus today's sweeps. A sweep is timed by its job (trials
+    have no times of their own), so failed and cancelled trials count, as do the
+    data download and summary around them. A promoted run is a Run of its own."""
+    since = _today_start()
+    now = datetime.now(UTC)
+    spans: list[Any] = []
+    for query in (
+        select(Run.started_at, Run.finished_at).where(
+            Run.project_id == project_id, Run.started_at >= since
+        ),
+        select(Job.started_at, Job.finished_at).where(
+            Job.project_id == project_id,
+            Job.kind == "training.hpo_study",
+            Job.started_at >= since,
+        ),
+    ):
+        spans += (await session.execute(query)).all()
+    return float(sum(((end or now) - start).total_seconds() / 60 for start, end in spans))
+
+
 async def check_training_quota(session: AsyncSession, project_id: uuid.UUID) -> None:
-    """Call before launching a new run. Stands in for GPU-hours (NFR-7) —
+    """Call before launching a new run or sweep. Stands in for GPU-hours (NFR-7) —
     this platform's trainers are CPU-only today (R2.5 deferred, see
     docs/11-remaining-roadmap.md §6) — wall-clock minutes is the meaningful
     unit until GPU time needs separate accounting; the key name
@@ -139,17 +161,7 @@ async def check_training_quota(session: AsyncSession, project_id: uuid.UUID) -> 
     quota = await _quota(session, project_id, TRAINING_MINUTES_PER_DAY)
     if quota is None:
         return
-    since = _today_start()
-    now = datetime.now(UTC)
-    runs = await session.scalars(
-        select(Run).where(Run.project_id == project_id, Run.started_at >= since)
-    )
-    minutes = sum(
-        ((run.finished_at or now) - run.started_at).total_seconds() / 60
-        for run in runs
-        if run.started_at is not None
-    )
-    if minutes >= quota:
+    if await _training_minutes(session, project_id) >= quota:
         raise ApiError(
             "quota.training_exceeded",
             f"This project's daily training-time quota ({quota} min) is used up "
@@ -197,15 +209,7 @@ async def usage_summary(session: AsyncSession, project_id: uuid.UUID) -> dict[st
         or 0
     )
     storage_used = artifact_total + dataset_total + registry_total
-    now = datetime.now(UTC)
-    runs = await session.scalars(
-        select(Run).where(Run.project_id == project_id, Run.started_at >= since)
-    )
-    training_minutes = sum(
-        ((run.finished_at or now) - run.started_at).total_seconds() / 60
-        for run in runs
-        if run.started_at is not None
-    )
+    training_minutes = await _training_minutes(session, project_id)
 
     def _dim(used: float, key: str) -> dict[str, Any]:
         raw = settings.get(key)

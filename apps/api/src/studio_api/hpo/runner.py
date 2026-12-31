@@ -9,19 +9,22 @@ import asyncio
 import logging
 import math
 import tempfile
+import time
 import uuid
 from collections.abc import Callable
+from itertools import product
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from studio_api import quotas
 from studio_api.agent import llm_client
 from studio_api.errors import ApiError
 from studio_api.events.service import emit
+from studio_api.hpo.budget import TrialOverBudget
 from studio_api.hpo.model_trial import (
     TrialCancelled,
     TrialFailed,
@@ -39,12 +42,14 @@ from studio_api.models import (
     HpoTrial,
     Job,
     JobStatus,
+    ModelTask,
     StudyStatus,
     TrialState,
 )
 from studio_api.sandbox_runner import SandboxUnavailable
 from studio_api.storage import service as storage
 from studio_api.training.executor import fetch_training_data, trainer_inputs
+from studio_api.training.trainers import check_fit, trainer_for
 
 logger = logging.getLogger("studio.hpo")
 
@@ -83,23 +88,32 @@ class HpoRecommendation(BaseModel):
 
 SYSTEM_PROMPT = """You are an ML optimization analyst inside ID-Torch. Summarize \
 a completed hyperparameter sweep and recommend a config, grounded strictly in the trial \
-results provided. Do not invent trials or values."""
+results provided. Do not invent trials or values. Recommend only a trial whose state \
+is complete."""
 
 
-def metric_for(direction: str) -> str:
+def metric_for(
+    direction: str,
+    schema_info: dict[str, Any] | None = None,
+    task: ModelTask | None = None,
+) -> str:
     """The quantity a study optimizes, stored as objective["metric"].
 
     Studies created before this existed say "val_accuracy" even when their
     direction is "minimize". That label is accurate: those sweeps really did
     minimize accuracy, so their values are accuracies and their "best" trial is
     the worst one. They are left as they are (see promote.picked_worst_trial)."""
-    return "val_loss" if direction == "minimize" else "val_accuracy"
+    if direction == "minimize":
+        return "val_loss"
+    trainer = trainer_for(task, schema_info)
+    return trainer.metric if trainer else "val_accuracy"
 
 
 async def _summarize(
     sessions: async_sessionmaker[AsyncSession],
     project_id: uuid.UUID,
     direction: str,
+    metric: str,
     trials: list[dict[str, Any]],
 ) -> str | None:
     """The AI's reading of a finished sweep, or None without a key or quota."""
@@ -111,10 +125,14 @@ async def _summarize(
         HpoRecommendation,
         system=SYSTEM_PROMPT,
         user_content=(
-            f"Objective: {direction} {study_objective(direction)} "
-            f"({metric_for(direction)}). Trials:\n"
+            f"Objective: {direction} {study_objective(metric)} "
+            f"({metric}). Trials:\n"
             + "\n".join(
-                f"#{t['number']}: {t['params']} -> {t['value']} ({t['state']})" for t in trials
+                f"#{t['number']}: {t['params']} -> {t['value']} ({t['state']})"
+                # A pruned trial's reason is the worker's; a failed one's is
+                # whatever the trainer printed, so it stays out of the prompt.
+                + (f" {t['error']}" if t["state"] == "pruned" and t["error"] else "")
+                for t in trials
             )
         ),
     )
@@ -123,8 +141,11 @@ async def _summarize(
     return f"**{rec.summary}**"
 
 
-def study_objective(direction: str) -> str:
-    return "validation accuracy" if direction == "maximize" else "validation loss"
+def study_objective(metric: str) -> str:
+    labels = {"val_loss": "validation loss", "val_miou": "validation mIoU",
+              "val_map50": "validation mAP@0.5",
+              "val_token_accuracy": "validation token accuracy"}
+    return labels.get(metric, "validation accuracy")
 
 
 def _is_number(value: Any) -> bool:
@@ -224,33 +245,49 @@ def validate_search_space(search_space: Any, algorithm: str, *, on_model: bool =
 
 
 async def check_study_model(
-    session: AsyncSession, model_version_id: uuid.UUID, project_id: uuid.UUID, direction: str
-) -> None:
+    session: AsyncSession,
+    model_version_id: uuid.UUID,
+    project_id: uuid.UUID,
+    direction: str,
+    schema_info: dict[str, Any] | None,
+    label_column: str = "label",
+) -> ModelTask:
     """Shared by the create endpoint and the agent tool: what run creation
-    checks. Trials are not runs, so they don't add to the training minutes the
-    quota counts; a sweep is only refused once runs have used them up."""
-    _version, model = await project_model_version(session, model_version_id, project_id)
+    checks about the model. Returns its task."""
+    version, model = await project_model_version(session, model_version_id, project_id)
+    check_fit(model.task, version.shape_report, schema_info, label_column)
     if direction == "maximize" and trainer_task(model) == "regression":
         raise ApiError(
             "validation.failed",
             "A regression model has no validation accuracy to maximize; use 'minimize'.",
             422,
         )
-    await quotas.check_training_quota(session, project_id)
+    return model.task
 
 
-async def launch_study(session: AsyncSession, study: HpoStudy, actor_id: uuid.UUID) -> None:
+def trial_total(search_space: dict[str, Any], algorithm: str, max_trials: int) -> int:
+    """How many trials a study asks for: a grid can be smaller than max_trials."""
+    if algorithm != "grid":
+        return max_trials
+    return min(max_trials, math.prod(len(v) for v in _grid(search_space).values()))
+
+
+async def launch_study(
+    session: AsyncSession, study: HpoStudy, actor_id: uuid.UUID, *, resume: bool = False
+) -> None:
     """Saves a checked study, queues its job and announces it. The one way in,
-    for the create endpoint and the agent tool."""
+    for the create and retry endpoints and the agent tool. With `resume` the job
+    keeps the recorded trials and runs the ones still missing."""
     from studio_api.jobs import service as jobs_service
 
-    session.add(study)
-    await session.commit()
-    await session.refresh(study)
+    if not resume:  # a retry's row exists, and enqueue_job commits its claim
+        session.add(study)
+        await session.commit()
+        await session.refresh(study)
     job = await jobs_service.enqueue_job(
         session,
         "training.hpo_study",
-        {"study_id": str(study.id)},
+        {"study_id": str(study.id), **({"resume": True} if resume else {})},
         project_id=study.project_id,
         created_by=actor_id,
     )
@@ -295,7 +332,7 @@ async def run_study(ctx: JobContext) -> None:
         failure = _db_text(f"{type(exc).__name__}: {exc}")
         async with sessions() as session:
             study = await session.get(HpoStudy, study_id)
-            if study is not None:
+            if study is not None and not _superseded(study, ctx):
                 study.status = StudyStatus.failed
                 study.summary_md = f"Study failed: {failure}"
                 session.add(study)
@@ -318,6 +355,12 @@ def _db_text(text: str) -> str:
     return text.replace("\x00", "")
 
 
+def _superseded(study: HpoStudy, ctx: JobContext) -> bool:
+    """A retry has given the study to a later job: this one writes nothing more.
+    (NULL for a moment while a job is being queued.)"""
+    return study.job_id not in (None, ctx.job_id)
+
+
 async def _announce_end(study: HpoStudy) -> None:
     await emit(
         None,
@@ -334,29 +377,56 @@ async def _run(
     """Returns why the study failed, or None if it did not."""
     async with sessions() as session:
         study = await session.get(HpoStudy, study_id)
-        if study is None or study.status in (StudyStatus.completed, StudyStatus.failed):
+        if (
+            study is None
+            or study.status in (StudyStatus.completed, StudyStatus.failed)
+            or _superseded(study, ctx)
+        ):
             return None
         if await ctx.is_cancelled():
             raise JobCancelled()
         direction = study.objective.get("direction", "maximize")
-        # A redelivered job starts over: the samplers are seeded, and keeping
-        # the dead attempt's rows would duplicate trial numbers.
-        await session.execute(delete(HpoTrial).where(HpoTrial.study_id == study_id))
+        history: list[dict[str, Any]] = []
+        if ctx.args.get("resume"):  # a retry: keep what is recorded
+            rows = await session.scalars(
+                select(HpoTrial).where(HpoTrial.study_id == study_id).order_by(HpoTrial.number)
+            )
+            history = [
+                {"number": t.number, "params": t.params, "value": t.value,
+                 "state": t.state.value, "error": t.reason}
+                for t in rows
+            ]
+        else:
+            # A redelivered job starts over: the samplers are seeded, and keeping
+            # the dead attempt's rows would duplicate trial numbers.
+            await session.execute(delete(HpoTrial).where(HpoTrial.study_id == study_id))
         study.status = StudyStatus.running
-        study.objective = {**study.objective, "metric": metric_for(direction)}
-        study.best_params = None
-        study.best_value = None
+        dataset_version = await session.get(DatasetVersion, study.dataset_version_id)
+        assert dataset_version is not None
+        task = None
+        if study.model_version_id is not None:
+            _, chosen = await project_model_version(
+                session, study.model_version_id, study.project_id
+            )
+            task = chosen.task
+        metric = metric_for(direction, dataset_version.schema_info, task)
+        study.objective = {**study.objective, "metric": metric}
+        completed = [t for t in history if t["state"] == "complete"]
+        pick = min if direction == "minimize" else max
+        best_kept = pick(completed, key=lambda t: t["value"], default=None)
+        study.best_params = best_kept["params"] if best_kept else None
+        study.best_value = best_kept["value"] if best_kept else None
         study.summary_md = None
         session.add(study)
         await session.commit()
-        dataset_version = await session.get(DatasetVersion, study.dataset_version_id)
-        assert dataset_version is not None
         # Studies queued before create_study checked this can point elsewhere.
         dataset = await session.get(Dataset, dataset_version.dataset_id)
         if dataset is None or dataset.project_id != study.project_id:
             raise ApiError("resource.not_found", "Dataset version not found.", 404)
         search_space = dict(study.search_space)
         pruner_name = study.objective.get("pruner", "none")
+        max_seconds = study.objective.get("max_trial_seconds")
+        max_memory_mb = study.objective.get("max_trial_memory_mb")
         max_trials = study.max_trials
         algorithm = study.algorithm
         label_column = study.label_column
@@ -368,9 +438,8 @@ async def _run(
 
     csv_text = "" if on_model else await _load_csv(dataset_version)
 
-    total = max_trials
-    if algorithm == "grid":
-        total = min(max_trials, math.prod(len(v) for v in _grid(search_space).values()))
+    total = trial_total(search_space, algorithm, max_trials)
+    failed_before = sum(t["state"] == "failed" for t in history)
     trials_out: list[dict[str, Any]] = []
     cancelled = False
 
@@ -385,13 +454,13 @@ async def _run(
                     params=record["params"],
                     value=record["value"],
                     state=TrialState(record["state"]),
-                    reason=(record["error"] or "")[:500] or None
-                    if record["state"] == "failed"
-                    else None,
+                    reason=(record["error"] or "")[:500] or None,
                 )
             )
             study = await session.get(HpoStudy, study_id)
             assert study is not None
+            if _superseded(study, ctx):
+                return True
             value = record["value"]
             if record["state"] == "complete" and (
                 study.best_value is None
@@ -431,7 +500,8 @@ async def _run(
         # Optuna runs synchronously, so it gets a thread of its own.
         return await asyncio.to_thread(
             _optimize, csv_text, label_column, search_space, direction, max_trials,
-            algorithm, pruner_name, trials_out, on_trial, evaluate=evaluate,
+            algorithm, pruner_name, trials_out, on_trial,
+            evaluate=evaluate, max_seconds=max_seconds, history=history,
         )
 
     if on_model is None:
@@ -442,12 +512,15 @@ async def _run(
         version, model = on_model
         config = RunConfig(label_column=label_column, task=trainer_task(model)).model_dump()
         config["seed"] = 42  # a run's default, so that promoting reproduces a trial
-        script = trainer_inputs(version, dataset_version, modality, config)
+        script = trainer_inputs(version, dataset_version, modality, config, model.task)
         files = await load_snapshot(version.code_snapshot_key)
 
         with tempfile.TemporaryDirectory() as data_dir:
             await fetch_training_data(dataset_version, modality, Path(data_dir))
-            setup = TrialSetup(files, script, config, Path(data_dir), metric_for(direction))
+            setup = TrialSetup(
+                files, script, config, Path(data_dir), metric,
+                max_seconds, max_memory_mb,
+            )
 
             def evaluate(trial: Any, params: dict[str, Any]) -> float:
                 nonlocal cancelled
@@ -464,7 +537,8 @@ async def _run(
 
     summary_md: str | None = None
     if cancelled:
-        summary_md = f"{CANCELLED_PREFIX} after {len(trials_out)} of {total} trials." + (
+        ran = len(trials_out) - failed_before
+        summary_md = f"{CANCELLED_PREFIX} after {ran} of {total} trials." + (
             " The best result is from those trials only." if best else ""
         )
     elif best is None:
@@ -474,11 +548,14 @@ async def _run(
             f"{len(trials_out) - len(failed)} were pruned, so there is no best config."
         )
         errors = [t["error"] for t in failed if t["error"]]
+        reasons = [t["error"] for t in trials_out if t["error"]]  # budgets too
         if errors:
             summary_md += f" Last error: {errors[-1]}"
+        elif reasons:
+            summary_md += f" Last reason: {reasons[-1]}"
     else:
         try:
-            summary_md = await _summarize(sessions, project_id, direction, trials_out)
+            summary_md = await _summarize(sessions, project_id, direction, metric, trials_out)
         except Exception as exc:  # noqa: BLE001 — the sweep itself succeeded
             logger.warning("HPO summary failed", exc_info=True)
             summary_md = f"The AI summary was unavailable ({type(exc).__name__})."
@@ -486,6 +563,8 @@ async def _run(
     async with sessions() as session:
         study = await session.get(HpoStudy, study_id)
         assert study is not None
+        if _superseded(study, ctx):
+            return None
         # A cancelled sweep with results counts as completed so that its best
         # trial can still be promoted; summary_md says it was cut short.
         study.status = StudyStatus.completed if best else StudyStatus.failed
@@ -526,16 +605,22 @@ def _optimize(
     on_trial: Callable[[dict[str, Any]], bool] | None = None,
     *,
     evaluate: Callable[[Any, dict[str, Any]], float] | None = None,
+    max_seconds: int | None = None,
+    history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Synchronous Optuna optimization. Appends a record to trials_out as each
     trial finishes, hands it to on_trial (True stops the sweep), and returns
     the best {params, value}, or None if no trial completed. `evaluate` trains
-    one trial; without it the stand-in MLP is trained on csv_text."""
+    one trial; without it the stand-in MLP is trained on csv_text.
+
+    `history` holds the trials a retried sweep already has, which are put in
+    trials_out too. Failed ones don't count towards max_trials."""
     import optuna
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
-    train = evaluate or _stand_in(csv_text, label_column, direction)
+    # `evaluate` enforces the budgets itself.
+    train = evaluate or _stand_in(csv_text, label_column, direction, max_seconds)
     # Why no trial can run at all, once that is known.
     unavailable: list[str] = []
 
@@ -549,6 +634,10 @@ def _optimize(
             return value
         except optuna.TrialPruned:
             raise
+        except TrialOverBudget as exc:
+            # Pruned, not failed: never the best, and the sampler learns from it.
+            trial.set_user_attr("error", str(exc))
+            raise optuna.TrialPruned() from exc
         except TrialCancelled:
             trial.set_user_attr("cancelled", True)
             raise
@@ -561,6 +650,10 @@ def _optimize(
         except Exception as exc:
             trial.set_user_attr("error", f"{type(exc).__name__}: {exc}")
             raise
+
+    history = history or []
+    trials_out.extend(history)
+    first_number = max((t["number"] for t in history), default=-1) + 1
 
     def finished(study: "optuna.Study", trial: "optuna.trial.FrozenTrial") -> None:
         if unavailable:
@@ -579,7 +672,7 @@ def _optimize(
         # diverged loss; inf/NaN would break the JSON sent to the browser.
         value = trial.value if trial.value is not None and math.isfinite(trial.value) else None
         record = {
-            "number": trial.number,
+            "number": first_number + len(trials_out) - len(history),
             "params": trial.params,
             "value": value,
             "state": state,
@@ -589,11 +682,30 @@ def _optimize(
         if on_trial is not None and on_trial(record):
             study.stop()
 
-    sampler = _sampler(algorithm, search_space)
+    done = [t for t in history if t["state"] != "failed"]
+    # A sampler seeded as before would suggest the same parameters again.
+    seed = 42 + len(history)
+    remaining: list[dict[str, Any]] = []
+    if algorithm == "grid" and history:
+        # A GridSampler can't be told what has run, so the missing points are queued.
+        grid = _grid(search_space)
+        points = (dict(zip(grid, values, strict=True)) for values in product(*grid.values()))
+        tried = [t["params"] for t in done]
+        missing = trial_total(search_space, algorithm, max_trials) - len(done)
+        remaining = [p for p in points if p not in tried][: max(missing, 0)]
+        sampler = _sampler("random", search_space, seed)
+        n_trials = len(remaining)
+    else:
+        sampler = _sampler(algorithm, search_space, seed)
+        n_trials = max(max_trials - len(done), 0)
     pruner = _pruner(pruner_name)
     study = optuna.create_study(direction=direction, sampler=sampler, pruner=pruner)
+    for past in done:
+        study.add_trial(_past_trial(search_space, past))
+    for point in remaining:
+        study.enqueue_trial(point)
     # catch: one crashing trial is recorded as failed, the sweep carries on.
-    study.optimize(objective, n_trials=max_trials, catch=(Exception,), callbacks=[finished])
+    study.optimize(objective, n_trials=n_trials, catch=(Exception,), callbacks=[finished])
     if unavailable:
         raise SandboxUnavailable(unavailable[0])
 
@@ -603,7 +715,7 @@ def _optimize(
 
 
 def _stand_in(
-    csv_text: str, label_column: str, direction: str
+    csv_text: str, label_column: str, direction: str, max_seconds: int | None = None
 ) -> Callable[[Any, dict[str, Any]], float]:
     """The objective of a study without a model version: a small MLP trained
     in this process on the CSV's numeric columns."""
@@ -632,10 +744,14 @@ def _stand_in(
     )
 
     def train(trial: Any, params: dict[str, Any]) -> float:
-        return _train_eval(
+        deadline = time.monotonic() + max_seconds if max_seconds else None
+        value = _train_eval(
             trial, x_train, y_train, x_val, y_val, len(classes), params,
-            metric=metric_for(direction),
+            metric=metric_for(direction), deadline=deadline,
         )
+        if deadline is not None and time.monotonic() > deadline:
+            raise TrialOverBudget(f"over the time budget of {max_seconds} seconds")
+        return value
 
     return train
 
@@ -660,14 +776,37 @@ def _grid(search_space: dict[str, Any]) -> dict[str, list[Any]]:
     return grid
 
 
-def _sampler(algorithm: str, search_space: dict[str, Any]) -> Any:
+def _past_trial(search_space: dict[str, Any], record: dict[str, Any]) -> Any:
+    """A recorded trial as Optuna history, for the sampler and pruner."""
+    import optuna
+
+    distributions: dict[str, Any] = {}
+    for name in record["params"]:
+        spec = search_space[name]
+        if spec["type"] == "categorical":
+            distributions[name] = optuna.distributions.CategoricalDistribution(spec["choices"])
+        elif spec["type"] == "int":
+            distributions[name] = optuna.distributions.IntDistribution(spec["low"], spec["high"])
+        else:
+            distributions[name] = optuna.distributions.FloatDistribution(
+                spec["low"], spec["high"], log=spec["type"] == "loguniform"
+            )
+    return optuna.trial.create_trial(
+        state=optuna.trial.TrialState[record["state"].upper()],
+        params=record["params"],
+        distributions=distributions,
+        value=record["value"],
+    )
+
+
+def _sampler(algorithm: str, search_space: dict[str, Any], seed: int = 42) -> Any:
     import optuna
 
     if algorithm == "random":
-        return optuna.samplers.RandomSampler(seed=42)
+        return optuna.samplers.RandomSampler(seed=seed)
     if algorithm == "grid":
-        return optuna.samplers.GridSampler(_grid(search_space), seed=42)
-    return optuna.samplers.TPESampler(seed=42)
+        return optuna.samplers.GridSampler(_grid(search_space), seed=seed)
+    return optuna.samplers.TPESampler(seed=seed)
 
 
 def _pruner(name: str) -> Any:
@@ -713,6 +852,7 @@ def _train_eval(
     params: dict[str, Any],
     *,
     metric: str,
+    deadline: float | None = None,
 ) -> float:
     """Trains the stand-in MLP and returns the final epoch's `metric`."""
     import optuna
@@ -743,6 +883,8 @@ def _train_eval(
         # Full batch, in order, unless the sweep tunes batch_size.
         order = torch.randperm(len(xt)) if "batch_size" in params else torch.arange(len(xt))
         for batch in torch.split(order, int(params.get("batch_size", len(xt)))):
+            if deadline is not None and time.monotonic() > deadline:
+                return math.nan  # the caller sees the time and says why
             optimizer.zero_grad()
             loss = loss_fn(model(xt[batch]), yt[batch])
             loss.backward()

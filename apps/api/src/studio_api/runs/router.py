@@ -24,6 +24,7 @@ from studio_api.models import (
     Job,
     JobStatus,
     MetricSplit,
+    MlModel,
     ModelVersion,
     ProjectMember,
     Role,
@@ -35,6 +36,7 @@ from studio_api.models import (
 )
 from studio_api.models.project import ROLE_ORDER
 from studio_api.projects.deps import ProjectCtx, require_project_role
+from studio_api.training.trainers import check_fit
 
 router = APIRouter(tags=["runs"])
 
@@ -139,6 +141,20 @@ async def _project_dataset_version(
     return version
 
 
+async def _check_pair(
+    session: AsyncSession,
+    model_version_id: uuid.UUID,
+    dataset_version: DatasetVersion,
+    config: dict[str, Any],
+) -> None:
+    """A relaunch is checked like a new run: older runs never were."""
+    label_column = str(config.get("label_column", "label"))
+    version = await session.get(ModelVersion, model_version_id)
+    model = None if version is None else await session.get(MlModel, version.ml_model_id)
+    if version is not None and model is not None:
+        check_fit(model.task, version.shape_report, dataset_version.schema_info, label_column)
+
+
 def _code_hash(snapshot_key: str | None) -> str | None:
     """`ModelVersion.code_snapshot_key` is `{project_id}/{sha256_hex}.json`;
     surface just the hash, which is what identifies the code, not the path."""
@@ -163,8 +179,6 @@ async def create_run(body: CreateRunRequest, ctx: ProjectEditor) -> RunResponse:
     version = await ctx.session.get(ModelVersion, body.model_version_id)
     if version is None:
         raise ApiError("resource.not_found", "Model version not found.", 404)
-    from studio_api.models import MlModel
-
     model = await ctx.session.get(MlModel, version.ml_model_id)
     if model is None or model.project_id != ctx.project.id:
         raise ApiError("resource.not_found", "Model version not found.", 404)
@@ -173,6 +187,9 @@ async def create_run(body: CreateRunRequest, ctx: ProjectEditor) -> RunResponse:
         ctx.session, body.dataset_version_id, ctx.project.id
     )
 
+    check_fit(
+        model.task, version.shape_report, dataset_version.schema_info, body.config.label_column
+    )
     await quotas.check_training_quota(ctx.session, ctx.project.id)
     run = Run(
         project_id=ctx.project.id,
@@ -241,7 +258,10 @@ async def reproduce_run(run_id: uuid.UUID, user: CurrentUser, session: Session) 
     and seed (FR-8.5). Model versions are immutable, so pinning the same
     version_id reproduces the exact code snapshot."""
     source = await _resolve_run(session, run_id, user.id, Role.editor)
-    await _project_dataset_version(session, source.dataset_version_id, source.project_id)
+    dataset_version = await _project_dataset_version(
+        session, source.dataset_version_id, source.project_id
+    )
+    await _check_pair(session, source.model_version_id, dataset_version, source.config)
     await quotas.check_training_quota(session, source.project_id)
     run = Run(
         project_id=source.project_id,
@@ -305,7 +325,10 @@ async def apply_fix(
             "validation.failed", "This fix has no applyable configuration change.", 422
         )
 
-    await _project_dataset_version(session, source.dataset_version_id, source.project_id)
+    dataset_version = await _project_dataset_version(
+        session, source.dataset_version_id, source.project_id
+    )
+    await _check_pair(session, source.model_version_id, dataset_version, source.config)
     await quotas.check_training_quota(session, source.project_id)
     run = Run(
         project_id=source.project_id,
@@ -345,7 +368,9 @@ async def apply_fix(
 @router.post("/runs/{run_id}/stop")
 async def stop_run(run_id: uuid.UUID, user: CurrentUser, session: Session) -> RunResponse:
     run = await _resolve_run(session, run_id, user.id, Role.editor)
-    if run.status in (RunStatus.succeeded, RunStatus.failed, RunStatus.stopped):
+    # "stopped" is let through: the request that committed it may have died
+    # before cancelling the job, and then only a repeat gets to do that.
+    if run.status in (RunStatus.succeeded, RunStatus.failed):
         raise ApiError("run.not_pausable", f"Run already {run.status.value}.", 409)
     # Every unfinished state, so stop wins over a pause, resume or claim in
     # flight: they are conditional too, and the executor's own writes never

@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import json
 import math
+import secrets
 import shutil
 import sys
 import uuid
@@ -20,9 +21,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api import sandbox_runner
 from studio_api.errors import ApiError
+from studio_api.hpo.budget import TrialOverBudget, claimed_peak_mb, tree_memory_mb
 from studio_api.jobs.runtime import JobContext
 from studio_api.models import MlModel, ModelTask, ModelVersion
-from studio_api.training.executor import POLL_SECONDS, write_workspace
+from studio_api.training.executor import (
+    POLL_SECONDS,
+    WAITING_FILE,
+    _still_waiting,
+    write_workspace,
+)
 
 _STDERR_KEPT = 4096
 _REASON_LENGTH = 300
@@ -61,19 +68,28 @@ class TrialSetup:
     config: dict[str, Any]  # a normal run's, before the trial's parameters
     data_dir: Path  # downloaded once; each trial gets its own copy
     metric: str  # "val_loss" or "val_accuracy"
+    max_seconds: int | None = None  # the study's budgets, per trial
+    max_memory_mb: int | None = None
 
 
 async def run_trial(
     ctx: JobContext, trial: Any, setup: TrialSetup, params: dict[str, Any]
 ) -> float:
-    """Trains once and returns the best epoch's metric, as a run would report."""
+    """Trains once and returns the best epoch's metric, as a run would report.
+    Raises TrialOverBudget for a trial that breaks one of the study's budgets."""
     import optuna
 
     with sandbox_runner.workspace() as workspace:
-        write_workspace(workspace, setup.files, setup.script, {**setup.config, **params})
+        config = {**setup.config, **params, "report_memory": bool(setup.max_memory_mb)}
+        write_workspace(workspace, setup.files, setup.script, config)
         await asyncio.to_thread(shutil.copytree, setup.data_dir, workspace, dirs_exist_ok=True)
+        token = secrets.token_hex(16).encode()  # as for a run, see the executor
+        (workspace / WAITING_FILE).write_bytes(token)
         launch = sandbox_runner.resolve_launch(
-            workspace, [sys.executable, "train.py"], {"PYTHONUNBUFFERED": "1"}
+            workspace,
+            [sys.executable, "train.py"],
+            {"PYTHONUNBUFFERED": "1"},
+            memory_mb=setup.max_memory_mb,
         )
         process = await asyncio.create_subprocess_exec(
             *launch.argv,
@@ -82,6 +98,10 @@ async def run_trial(
             stderr=asyncio.subprocess.PIPE,
             env=launch.env(),
         )
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        used_mb = 0.0
+        claimed: float | None = None
         stderr = bytearray()
         drain = asyncio.create_task(_keep_tail(process.stderr, stderr))
         values: list[float] = []
@@ -89,6 +109,13 @@ async def run_trial(
         try:
             while True:
                 exited = process.returncode is not None
+                # Behind the broker the trainer may still be waiting for a
+                # sandbox slot, which is not its time.
+                if launch.broker_socket is not None:
+                    now = loop.time()
+                    if _still_waiting(workspace, token):
+                        started = now
+                elapsed = loop.time() - started
                 lines = await asyncio.to_thread(_metric_lines, workspace)
                 for step, value in _validation_values(lines[seen:], setup.metric):
                     if not math.isfinite(value):
@@ -100,12 +127,30 @@ async def run_trial(
                     if trial.should_prune():
                         raise optuna.TrialPruned()
                 seen = len(lines)
+                # An exit does not excuse either budget.
+                if setup.max_seconds and elapsed > setup.max_seconds:
+                    raise TrialOverBudget(
+                        f"over the time budget of {setup.max_seconds} seconds"
+                    )
+                if setup.max_memory_mb:
+                    claimed = await asyncio.to_thread(claimed_peak_mb, workspace) or claimed
+                    used_mb = max(used_mb, claimed or 0.0)
+                    if launch.container_name is None and not exited:  # else the docker client
+                        used_mb = max(used_mb, await asyncio.to_thread(tree_memory_mb, process.pid))
+                    if used_mb > setup.max_memory_mb:
+                        raise TrialOverBudget(
+                            f"over the memory budget of {setup.max_memory_mb} MB: "
+                            f"used {used_mb:.0f} MB"
+                        )
                 if exited:
                     break
                 if await ctx.is_cancelled():
                     raise TrialCancelled()
+                wait = POLL_SECONDS
+                if setup.max_seconds:
+                    wait = min(wait, max(started + setup.max_seconds - loop.time(), 0.05))
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(process.wait(), timeout=POLL_SECONDS)
+                    await asyncio.wait_for(process.wait(), timeout=wait)
         finally:
             # Pruned, cancelled, diverged or an error: stop the training now.
             if process.returncode is None:
@@ -115,6 +160,9 @@ async def run_trial(
                 await asyncio.wait_for(drain, timeout=10)
 
         if process.returncode != 0:
+            # 137: the kernel killed it, here for passing the lowered limit.
+            if launch.memory_capped and process.returncode == 137:
+                raise TrialOverBudget(f"over the memory budget of {setup.max_memory_mb} MB")
             unavailable = sandbox_runner.launch_failure(
                 launch, process.returncode or 0, stderr.decode(errors="replace")
             )
@@ -123,6 +171,11 @@ async def run_trial(
             raise TrialFailed(_reason(stderr, process.returncode or -1))
         if not values:
             raise TrialFailed(f"the trainer reported no {setup.metric}")
+        if setup.max_memory_mb and claimed is None:
+            raise TrialOverBudget(
+                "memory use could not be measured, so it is not known to be within "
+                f"the budget of {setup.max_memory_mb} MB"
+            )
         return min(values) if setup.metric == "val_loss" else max(values)
 
 

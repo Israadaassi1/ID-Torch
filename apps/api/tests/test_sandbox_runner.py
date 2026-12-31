@@ -1,17 +1,22 @@
 """Pure unit tests for the sandbox launch seam (R1.1) — no subprocess, no
 DB; just argv/cwd construction for both modes."""
 
+import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from studio_api import sandbox_broker, sandbox_client, sandbox_runner
+from studio_api.deploy import build
 from studio_api.jobs import celery_app
 from studio_api.sandbox_runner import resolve_launch
 from studio_api.settings import Settings
@@ -238,6 +243,14 @@ def test_broker_mode_without_a_socket_says_so(
         resolve_launch(workspace, [sys.executable, "x.py"])
 
 
+def _ends_with(launch: sandbox_runner.Launch, returncode: int, stderr: str) -> None:
+    """Make the launch a real child that writes `stderr` and exits with `returncode`,
+    standing in for the docker client or `sandbox_client`."""
+    code = f"import sys; sys.stderr.write({stderr!r}); sys.exit({returncode})"
+    launch.argv = [sys.executable, "-c", code]
+    launch.cwd = None
+
+
 @pytest.mark.parametrize(
     ("stderr", "broker_failed"),
     [
@@ -250,13 +263,12 @@ def test_a_broker_failure_is_told_apart_from_the_code_failing(
 ) -> None:
     workspace, _ = _broker_mode(monkeypatch, tmp_path)
     launch = resolve_launch(workspace, [sys.executable, "x.py"])
-    done = subprocess.CompletedProcess(launch.argv, 125, "", stderr)
-    monkeypatch.setattr(sandbox_runner.subprocess, "run", lambda *a, **k: done)
+    _ends_with(launch, 125, stderr)
     if broker_failed:
         with pytest.raises(sandbox_runner.SandboxUnavailable, match="gone"):
-            sandbox_runner.run(launch, timeout=1)
+            sandbox_runner.run(launch, timeout=60)
     else:
-        assert sandbox_runner.run(launch, timeout=1) is done
+        assert sandbox_runner.run(launch, timeout=60).returncode == 125
 
 
 def test_removing_through_an_unreachable_broker_does_not_raise(
@@ -321,13 +333,12 @@ def test_launch_failures_are_told_apart_from_the_code_failing(
     message = sandbox_runner.launch_failure(launch, returncode, stderr)
     assert message is None if expected is None else expected in (message or "")
     assert "docker run --help" not in (message or "")
-    done = subprocess.CompletedProcess(launch.argv, returncode, "", stderr)
-    monkeypatch.setattr(sandbox_runner.subprocess, "run", lambda *a, **k: done)
+    _ends_with(launch, returncode, stderr)
     if expected is None:
-        assert sandbox_runner.run(launch, timeout=1) is done
+        assert sandbox_runner.run(launch, timeout=60).returncode == returncode
     else:
         with pytest.raises(sandbox_runner.SandboxUnavailable, match=expected):
-            sandbox_runner.run(launch, timeout=1)
+            sandbox_runner.run(launch, timeout=60)
 
 
 def test_workspaces_are_made_in_the_configured_root(
@@ -449,3 +460,135 @@ def test_one_workspace_that_cannot_be_removed_does_not_stop_the_rest(
         assert not normal.exists()
     finally:
         subprocess.run(["rm", "-rf", str(deep)], check=True)  # pytest could not either
+
+
+def _python(tmp_path: Path, code: str) -> sandbox_runner.Launch:
+    return sandbox_runner.Launch(argv=[sys.executable, "-c", code], cwd=str(tmp_path))
+
+
+_FLOOD = (
+    "import sys\n"
+    "for stream in (sys.stdout, sys.stderr):\n"
+    "    for n in range(20000):\n"
+    "        stream.write(f'line {n:06d}\\n')\n"
+)
+
+
+def test_output_over_the_limit_keeps_the_marked_tail(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sandbox_runner, "MAX_OUTPUT_BYTES", 1000)
+    proc = sandbox_runner.run(_python(tmp_path, _FLOOD), timeout=60)
+    assert proc.returncode == 0  # drained: the child was never blocked
+    for text in (proc.stdout, proc.stderr):
+        assert text.startswith("[output cut: only the last 1000 bytes are kept]\n")
+        assert text.endswith("line 019999\n")
+        assert len(text) < 1100 and "\r" not in text
+
+
+def test_output_within_the_limit_is_untouched(tmp_path: Path) -> None:
+    proc = sandbox_runner.run(_python(tmp_path, "print('a'); print('b')"), timeout=60)
+    assert (proc.stdout, proc.stderr) == ("a\nb\n", "")
+
+
+def test_a_caller_that_parses_stdout_is_told_it_is_too_large(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sandbox_runner, "MAX_PARSED_BYTES", 1000)
+    with pytest.raises(sandbox_runner.OutputTooLarge, match="output too large"):
+        sandbox_runner.run(_python(tmp_path, _FLOOD), timeout=60, whole_stdout=True)
+    # A failed command still hands back its stderr.
+    failing = _python(tmp_path, _FLOOD + "sys.exit(3)")
+    assert sandbox_runner.run(failing, timeout=60, whole_stdout=True).returncode == 3
+
+
+_ENDLESS = (
+    "import sys\n"
+    "while True:\n"
+    "    sys.stdout.write('x' * 1000 + '\\n')\n"
+)
+
+
+def test_a_flooding_command_still_times_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sandbox_runner, "MAX_OUTPUT_BYTES", 1000)
+    with pytest.raises(subprocess.TimeoutExpired) as raised:
+        sandbox_runner.run(_python(tmp_path, _ENDLESS), timeout=2)
+    assert raised.value.stdout.startswith("[output cut") and raised.value.stderr == ""
+
+
+def test_setting_cancel_stops_the_command_and_its_container(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    removed: list[sandbox_runner.Launch] = []
+    monkeypatch.setattr(sandbox_runner, "remove_container", removed.append)
+    cancel = threading.Event()
+    threading.Timer(1, cancel.set).start()
+    launch = _python(tmp_path, _ENDLESS)
+    started = time.monotonic()
+    with pytest.raises(sandbox_runner.Cancelled):
+        sandbox_runner.run(launch, timeout=60, cancel=cancel)
+    assert time.monotonic() - started < 20
+    assert removed == [launch]
+
+
+async def test_an_export_that_prints_too_much_says_so(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_settings(monkeypatch)
+    monkeypatch.setattr(sandbox_runner, "MAX_PARSED_BYTES", 1000)
+    (tmp_path / "export.py").write_text(_FLOOD)
+
+    report, why = await build._run_export(tmp_path)
+
+    assert report is None and why.startswith("export output too large")
+
+
+def test_a_reader_that_cannot_start_still_kills_the_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    removed: list[sandbox_runner.Launch] = []
+    monkeypatch.setattr(sandbox_runner, "remove_container", removed.append)
+    started: list[subprocess.Popen[bytes]] = []
+    popen = subprocess.Popen
+
+    def spawn(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        started.append(popen(*args, **kwargs))
+        return started[-1]
+
+    def no_thread(*_: Any) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(sandbox_runner.subprocess, "Popen", spawn)
+    monkeypatch.setattr(sandbox_runner, "_Tail", no_thread)
+    launch = _python(tmp_path, "import time; time.sleep(60)")
+
+    with pytest.raises(RuntimeError, match="new thread"):
+        sandbox_runner.run(launch, timeout=60)
+
+    assert started[0].poll() is not None
+    assert removed == [launch]
+
+
+def test_a_grandchild_holding_the_pipe_is_a_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sandbox_runner, "_DRAIN_SECONDS", 0.5)
+    launch = _python(
+        tmp_path,
+        "import pathlib, subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+        "                         stdout=sys.stdout, stderr=sys.stderr)\n"
+        "pathlib.Path('pid').write_text(str(child.pid))\n"
+        "print('done', flush=True)\n",
+    )
+    started = time.monotonic()
+    try:
+        with pytest.raises(subprocess.TimeoutExpired) as raised:
+            sandbox_runner.run(launch, timeout=3)
+        assert time.monotonic() - started < 30
+        assert raised.value.stdout.strip() == "done"
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(int((tmp_path / "pid").read_text()), signal.SIGTERM)

@@ -6,7 +6,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api import quotas
@@ -22,6 +22,7 @@ from studio_api.hpo.runner import (
     check_study_model,
     launch_study,
     metric_for,
+    trial_total,
     validate_search_space,
     visible_status,
 )
@@ -30,10 +31,13 @@ from studio_api.models import (
     ActorType,
     HpoStudy,
     HpoTrial,
+    Job,
+    JobStatus,
     ProjectMember,
     Role,
     Run,
     StudyStatus,
+    TrialState,
 )
 from studio_api.models.project import ROLE_ORDER
 from studio_api.projects.deps import ProjectCtx, require_project_role
@@ -47,6 +51,7 @@ from studio_api.runs.router import (
     _project_dataset_version,
     _run_response,
 )
+from studio_api.training.trainers import check_fit
 
 router = APIRouter(tags=["hpo"])
 
@@ -68,6 +73,11 @@ class CreateStudyRequest(BaseModel):
     search_space: dict[str, Any] | None = None
     # The model each trial trains. Omitted: a built-in stand-in network.
     model_version_id: uuid.UUID | None = None
+    # Budgets for each trial: one that goes over is pruned, so it is never the
+    # best. Memory is host RAM including Python and PyTorch (hpo/budget.py) and
+    # needs a model version.
+    max_trial_seconds: int | None = Field(default=None, ge=1, le=7 * 24 * 3600)
+    max_trial_memory_mb: int | None = Field(default=None, ge=16, le=10_000_000)
 
 
 class PromoteStudyRequest(BaseModel):
@@ -130,23 +140,41 @@ async def _study_response(session: AsyncSession, study: HpoStudy) -> StudyRespon
 
 @router.post("/projects/{project_id}/hpo-studies", status_code=status.HTTP_201_CREATED)
 async def create_study(body: CreateStudyRequest, ctx: ProjectEditor) -> StudyResponse:
-    await _project_dataset_version(ctx.session, body.dataset_version_id, ctx.project.id)
+    dataset_version = await _project_dataset_version(
+        ctx.session, body.dataset_version_id, ctx.project.id
+    )
     on_model = body.model_version_id is not None
+    task = None
     if body.model_version_id is not None:
-        await check_study_model(ctx.session, body.model_version_id, ctx.project.id, body.direction)
+        task = await check_study_model(
+            ctx.session, body.model_version_id, ctx.project.id, body.direction,
+            dataset_version.schema_info, body.label_column,
+        )
     search_space = body.search_space
     if search_space is None:
         search_space = DEFAULT_MODEL_SEARCH_SPACE if on_model else DEFAULT_SEARCH_SPACE
     validate_search_space(search_space, body.algorithm, on_model=on_model)
+    if body.max_trial_memory_mb and not on_model:
+        raise ApiError(
+            "validation.failed",
+            "The built-in network trains inside the worker, so its memory can't be "
+            "measured. Choose a model version, or leave the memory budget out.",
+            422,
+        )
+    budgets = body.model_dump(
+        include={"max_trial_seconds", "max_trial_memory_mb"}, exclude_none=True
+    )
+    await quotas.check_training_quota(ctx.session, ctx.project.id)
 
     study = HpoStudy(
         project_id=ctx.project.id,
         dataset_version_id=body.dataset_version_id,
         name=body.name,
         objective={
-            "metric": metric_for(body.direction),
+            "metric": metric_for(body.direction, dataset_version.schema_info, task),
             "direction": body.direction,
             "pruner": body.pruner,
+            **budgets,
         },
         search_space=search_space,
         algorithm=body.algorithm,
@@ -183,6 +211,56 @@ async def list_trials(
         select(HpoTrial).where(HpoTrial.study_id == study_id).order_by(HpoTrial.number)
     )
     return [TrialResponse.model_validate(t) for t in rows.all()]
+
+
+@router.post("/hpo-studies/{study_id}/retry")
+async def retry_study(study_id: uuid.UUID, user: CurrentUser, session: Session) -> StudyResponse:
+    """Runs what a failed sweep is still missing. Completed and pruned trials
+    are kept and count; failed ones stay as history and are made up."""
+    study = await _resolve_study(session, study_id, user.id, Role.editor)
+    visible, _ = await visible_status(session, study)
+    if visible != StudyStatus.failed:
+        raise ApiError("resource.conflict", "Only a failed sweep can be retried.", 409)
+    if picked_worst_trial(study.objective):
+        raise ApiError(
+            "resource.conflict",
+            "This older 'minimize' sweep minimized accuracy. Launch a new sweep instead.",
+            409,
+        )
+    job = None if study.job_id is None else await session.get(Job, study.job_id)
+    if job is not None and job.status in (JobStatus.queued, JobStatus.running):
+        # Cancelled-before-start reads as failed; anything else is winding down.
+        raise ApiError("resource.conflict", "This sweep's job is still finishing.", 409)
+    done = await session.scalar(
+        select(func.count())
+        .select_from(HpoTrial)
+        .where(HpoTrial.study_id == study.id, HpoTrial.state != TrialState.failed)
+    )
+    if (done or 0) >= trial_total(study.search_space, study.algorithm, study.max_trials):
+        raise ApiError(
+            "resource.conflict",
+            "Every requested trial already ran. Launch a new sweep instead.",
+            409,
+        )
+    await quotas.check_training_quota(session, study.project_id)
+    # Conditional on what was just read: of two clicks, one queues a job.
+    claimed = await session.execute(
+        update(HpoStudy)
+        .where(
+            HpoStudy.id == study.id,
+            HpoStudy.status == study.status,
+            HpoStudy.job_id == study.job_id,
+        )
+        .values(status=StudyStatus.queued, summary_md=None, job_id=None)
+        .execution_options(synchronize_session=False)
+    )
+    if not getattr(claimed, "rowcount", 0):
+        raise ApiError("resource.conflict", "This sweep is already being retried.", 409)
+    await session.refresh(study)
+    # No commit of its own: the claim and the job are saved together, or the old
+    # job, still winding down, sees a queued study nobody owns and fails it.
+    await launch_study(session, study, user.id, resume=True)
+    return await _study_response(session, study)
 
 
 @router.post("/hpo-studies/{study_id}/promote", status_code=status.HTTP_201_CREATED)
@@ -225,6 +303,7 @@ async def promote_study(
         session, study.dataset_version_id, study.project_id
     )
 
+    check_fit(model.task, version.shape_report, dataset_version.schema_info, study.label_column)
     overrides = promotable_config(study.best_params)
     overrides["task"] = task
     try:

@@ -3,8 +3,12 @@ process. Where a test needs a trial to misbehave on cue, a scripted trainer
 stands in for train.py and runs through the same process and metrics file."""
 
 import asyncio
+import contextlib
+import dataclasses
 import os
+import signal
 import subprocess
+import sys
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -19,14 +23,16 @@ from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from conftest import API_DIR, TEST_DB_URL
+from studio_api import sandbox_runner
 from studio_api.agent.tools import get_tool
 from studio_api.db import dispose_engine, get_engine
-from studio_api.hpo import model_trial, runner
+from studio_api.hpo import budget, model_trial, runner
 from studio_api.models import HpoStudy, JobStatus, ModelVersion, Project, Run
 from studio_api.settings import get_settings
 from test_datasets import create_dataset, image_zip, upload_and_complete
 from test_hpo import _job, _post_study, _setup, _trials
-from test_training import _png, docker_cannot_start
+from test_train_script_audio import two_pitch_clips
+from test_training import _png, _sentiment_jsonl, docker_cannot_start
 
 
 async def _model(
@@ -208,6 +214,200 @@ async def test_image_model(client: httpx.AsyncClient, monkeypatch: pytest.Monkey
         study = r.json()
         assert study["status"] == "completed", study
         assert 0 <= study["best_value"] <= 1
+
+
+@pytest.mark.parametrize("modality", ["text", "audio"])
+async def test_text_and_audio_models_are_tuned_and_promoted_within_budget(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, modality: str
+) -> None:
+    _no_stand_in(monkeypatch)
+    async with client:
+        user, pid, _ = await _setup(client, f"tune-{modality}")
+        dataset = await create_dataset(client, user["headers"], pid, "extra")
+        if modality == "text":
+            data, name = _sentiment_jsonl(10), "r.jsonl"
+            model = ("text_classification", "text_classification_transformer")
+            params: dict[str, Any] = {
+                "vocab_size": 200, "seq_len": 16, "num_classes": 2,
+                "embed_dim": 16, "nhead": 2, "num_encoder_layers": 1,
+            }
+        else:
+            data, name = image_zip(two_pitch_clips(8)), "clips.zip"
+            model = ("audio_classification", "audio_classification_cnn")
+            params = {"n_mels": 16, "frames": 21, "num_classes": 2}
+        r = await upload_and_complete(client, user["headers"], dataset["id"], name, data)
+        assert r.status_code == 200, r.text
+        mv = await _model(client, user, pid, *model, **params)
+
+        # Generous budgets: the real trainer has to report its memory to pass.
+        r = await _post_study(
+            client, user, pid, r.json()["id"], model_version_id=mv, max_trials=2,
+            algorithm="grid", search_space=_space(lr=[0.001, 0.01], epochs=[1], batch_size=[8]),
+            max_trial_seconds=600, max_trial_memory_mb=100_000,
+        )
+        study = r.json()
+        assert study["status"] == "completed", study
+        assert study["objective"]["max_trial_memory_mb"] == 100_000
+        trials = await _trials(client, user, study["id"])
+        assert [(t["state"], t["reason"]) for t in trials] == [("complete", None)] * 2
+        assert 0 <= study["best_value"] <= 1
+        r = await client.post(
+            f"/api/v1/hpo-studies/{study['id']}/promote", json={}, headers=user["headers"]
+        )
+        assert r.status_code == 201, r.text
+        assert r.json()["status"] == "succeeded", r.json()
+
+
+# --- Budgets (FR-10.1) --------------------------------------------------------
+
+
+def test_only_a_positive_finite_number_counts_as_a_memory_report(tmp_path: Path) -> None:
+    for raw in ("", "junk", "[1]", '{"peak_mb": NaN}', '{"peak_mb": -5}', '{"peak_mb": "9"}',
+                '{"peak_mb": true}', '{"peak_mb": Infinity}', "x" * 1000):
+        (tmp_path / "studio_memory.json").write_text(raw, encoding="utf-8")
+        assert budget.claimed_peak_mb(tmp_path) is None, raw[:30]
+    (tmp_path / "studio_memory.json").write_text('{"peak_mb": 12.5}', encoding="utf-8")
+    assert budget.claimed_peak_mb(tmp_path) == 12.5
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="no outside measurement there")
+def test_outside_measurement_counts_the_whole_process_tree() -> None:
+    child = "import time; x = b'x' * (200 * 1024 * 1024); print(1, flush=True); time.sleep(60)"
+    parent = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {child!r}])"
+    process = subprocess.Popen([sys.executable, "-c", parent], stdout=subprocess.PIPE)
+    try:
+        assert process.stdout is not None
+        process.stdout.readline()
+        assert budget.tree_memory_mb(process.pid) > 200
+    finally:
+        # Its child ends with the pipe's reader or on its own.
+        for pid in reversed(budget._tree(process.pid, _parents())):
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGTERM)
+        process.wait(timeout=30)
+
+
+def _parents() -> dict[int, int]:
+    if sys.platform == "win32":
+        return budget._parents()
+    out = subprocess.run(["ps", "-eo", "pid,ppid"], capture_output=True, text=True).stdout
+    return {int(a): int(b) for a, b in (line.split() for line in out.splitlines()[1:])}
+
+
+async def test_a_trial_over_its_time_budget_is_stopped_and_cannot_be_best(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake = Scripted(monkeypatch, tmp_path, '''
+if n == 0:
+    emit(1, 0.01)
+    time.sleep(120)
+emit(1, 0.5)
+''')
+    async with client:
+        user, pid, dsv, body = await _scripted_study(
+            client, "too-slow", max_trials=2, max_trial_seconds=8
+        )
+        started = time.monotonic()
+        study = (await _post_study(client, user, pid, dsv, **body)).json()
+
+        assert time.monotonic() - started < 90
+        trials = await _trials(client, user, study["id"])
+        assert [t["state"] for t in trials] == ["pruned", "complete"], trials
+        assert trials[0]["reason"] == "over the time budget of 8 seconds"
+        assert study["best_value"] == 0.5
+        assert fake.processes[0].returncode not in (None, 0)
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        # Claims 1 MB while holding 600: only the outside figure can tell.
+        pytest.param(
+            '''
+open("studio_memory.json", "w").write('{"peak_mb": 1}')
+held = b"x" * (600 * 1024 * 1024)
+emit(1, 0.01)
+time.sleep(120)
+''',
+            "over the memory budget of 300 MB: used",
+            marks=pytest.mark.skipif(sys.platform == "darwin", reason="claim only there"),
+            id="measured",
+        ),
+        pytest.param(
+            '''
+open("studio_memory.json", "w").write('{"peak_mb": 5000}')
+emit(1, 0.01)
+''',
+            "over the memory budget of 300 MB: used 5000 MB",
+            id="reported",
+        ),
+        pytest.param("emit(1, 0.01)\n", "could not be measured", id="unreported"),
+        pytest.param(
+            '''
+open("elsewhere", "w").write('{"peak_mb": 1}')
+os.link("elsewhere", "studio_memory.json")
+emit(1, 0.01)
+''',
+            "could not be measured",
+            id="planted-link",
+        ),
+    ],
+)
+async def test_a_trial_not_shown_to_be_within_its_memory_budget_is_pruned(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    body: str, reason: str,
+) -> None:
+    Scripted(monkeypatch, tmp_path, body)
+    async with client:
+        user, pid, dsv, request = await _scripted_study(
+            client, "too-big", max_trials=1, max_trial_memory_mb=300
+        )
+        study = (await _post_study(client, user, pid, dsv, **request)).json()
+
+        [trial] = await _trials(client, user, study["id"])
+        assert trial["state"] == "pruned", trial
+        assert reason in trial["reason"]
+        assert study["status"] == "failed", study
+        assert study["best_params"] is None
+        assert reason in study["summary_md"]
+
+
+async def test_a_container_killed_at_the_lowered_limit_is_over_budget(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    Scripted(monkeypatch, tmp_path, "sys.exit(137)\n")
+    real = sandbox_runner.resolve_launch
+
+    def capped(*args: Any, memory_mb: int | None = None) -> sandbox_runner.Launch:
+        return dataclasses.replace(real(*args), memory_capped=memory_mb is not None)
+
+    monkeypatch.setattr(sandbox_runner, "resolve_launch", capped)
+    async with client:
+        user, pid, dsv, request = await _scripted_study(
+            client, "oom", max_trials=1, max_trial_memory_mb=300
+        )
+        study = (await _post_study(client, user, pid, dsv, **request)).json()
+        [trial] = await _trials(client, user, study["id"])
+        assert (trial["state"], trial["reason"]) == (
+            "pruned", "over the memory budget of 300 MB"
+        )
+
+
+@pytest.mark.parametrize(
+    ("configured", "asked", "used", "capped"),
+    [("2g", 300, "300m", True), ("2g", 4096, "2g", False), ("256m", 300, "256m", False),
+     ("2g", None, "2g", False)],
+)
+def test_a_memory_budget_only_ever_lowers_the_containers_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    configured: str, asked: int | None, used: str, capped: bool,
+) -> None:
+    monkeypatch.setattr(get_settings(), "sandbox_mode", "container")
+    monkeypatch.setattr(get_settings(), "sandbox_memory_limit", configured)
+    monkeypatch.setattr(sandbox_runner.shutil, "which", lambda name: name)
+    launch = sandbox_runner.resolve_launch(tmp_path, ["python", "train.py"], memory_mb=asked)
+    assert launch.argv[launch.argv.index("--memory") + 1] == used
+    assert launch.memory_capped is capped
 
 
 async def test_agent_tool_sweeps_the_model_within_the_training_quota(

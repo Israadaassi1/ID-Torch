@@ -4,6 +4,7 @@ and a mixed-quality image archive, through the full upload→ingest pipeline.
 
 import io
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -246,21 +247,60 @@ def test_image_gallery_samples_each_class(tmp_path: Any) -> None:
                 assert thumb.size == (64, 32)
 
 
-def test_image_gallery_caps_classes_and_samples_per_class(tmp_path: Any) -> None:
+def test_image_gallery_shares_a_bounded_total_between_labels(tmp_path: Any) -> None:
     from studio_api.datasets import profilers
 
+    png = real_png()
     entries = {
-        f"class{label:02d}/{i}.png": real_png()
-        for label in range(profilers.MAX_GALLERY_CLASSES + 4)
-        for i in range(profilers.MAX_GALLERY_SAMPLES_PER_CLASS + 3)
+        f"class{label:03d}/{i}.png": png
+        for label in range(100)  # CIFAR100
+        for i in range(3)
     }
     _summary, _findings, charts = profilers.profile_images(_write_zip(tmp_path, entries))
 
     gallery = _gallery(charts)
     assert gallery is not None
-    assert len(gallery["classes"]) == profilers.MAX_GALLERY_CLASSES
-    for class_entry in gallery["classes"]:
-        assert len(class_entry["samples"]) == profilers.MAX_GALLERY_SAMPLES_PER_CLASS
+    counts = [len(c["samples"]) for c in gallery["classes"]]
+    assert len(counts) == 100  # nobody left out
+    assert sum(counts) == profilers.MAX_GALLERY_IMAGES
+    assert set(counts) == {1, 2}
+    assert "classes_total" not in gallery
+
+
+def test_image_gallery_says_when_labels_outnumber_the_slots(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from studio_api.datasets import profilers
+
+    monkeypatch.setattr(profilers, "MAX_GALLERY_IMAGES", 3)
+    png = real_png()
+    entries = {f"class{label}/0.png": png for label in range(5)}
+    _summary, _findings, charts = profilers.profile_images(_write_zip(tmp_path, entries))
+
+    gallery = _gallery(charts)
+    assert gallery is not None
+    assert len(gallery["classes"]) == 3
+    assert gallery["classes_total"] == 5
+
+
+def test_image_gallery_reaches_a_rare_label_past_the_profiling_cap(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from studio_api.datasets import profilers
+
+    monkeypatch.setattr(profilers, "MAX_PROFILED_IMAGES", 2)
+    png = real_png()
+    entries = {f"common/{i}.png": png for i in range(30)}
+    entries["rare/broken.png"] = b"not an image"
+    entries["rare/ok.png"] = png
+    summary, _findings, charts = profilers.profile_images(_write_zip(tmp_path, entries))
+
+    assert summary["profiled_images"] == 2
+    gallery = _gallery(charts)
+    assert gallery is not None
+    by_label = {c["label"]: [s["name"] for s in c["samples"]] for c in gallery["classes"]}
+    assert by_label["rare"] == ["rare/ok.png"]  # the broken one is stepped over
+    assert len(by_label["common"]) == profilers.MAX_GALLERY_SAMPLES_PER_CLASS
 
 
 def test_image_gallery_omits_images_it_cannot_decode(tmp_path: Any) -> None:
@@ -425,3 +465,59 @@ def test_profile_tabular_emits_both_new_charts(tmp_path: Any) -> None:
     assert "time_series" in by_key, sorted(by_key)
     assert "feature_projection" in by_key, sorted(by_key)
     assert by_key["time_series"]["x_label"] == "day"
+
+
+async def test_chart_of_a_column_with_spaces_and_dots_can_be_fetched(
+    client: httpx.AsyncClient,
+) -> None:
+    async with client:
+        user = await make_user(client, "iris")
+        pid = await make_project(client, user)
+        dataset = await create_dataset(client, user["headers"], pid, "iris")
+        csv = b"sepal length (cm),petal.width\n5.1,0.2\n4.9,0.4\n6.3,1.8\n"
+        r = await upload_and_complete(client, user["headers"], dataset["id"], "i.csv", csv)
+        assert r.status_code == 200, r.text
+        version_id = r.json()["id"]
+        analysis = await get_analysis(client, user["headers"], version_id)
+        keys = [c["key"] for c in analysis["viz_manifest"]["charts"] if c["type"] == "histogram"]
+        assert keys == ["hist_sepal length (cm)", "hist_petal.width"]
+        for key in keys:
+            r = await client.get(
+                f"/api/v1/dataset-versions/{version_id}/viz/{quote(key, safe='')}",
+                headers=user["headers"],
+            )
+            assert r.status_code == 307, r.text
+
+
+async def test_chart_of_a_column_with_a_slash_can_be_fetched(client: httpx.AsyncClient) -> None:
+    async with client:
+        user = await make_user(client, "speed")
+        pid = await make_project(client, user)
+        dataset = await create_dataset(client, user["headers"], pid, "speed")
+        r = await upload_and_complete(
+            client, user["headers"], dataset["id"], "s.csv", b"km/h\n10\n20\n35\n"
+        )
+        assert r.status_code == 200, r.text
+        base = f"/api/v1/dataset-versions/{r.json()['id']}"
+        r = await client.get(f"{base}/viz/hist_km%2Fh", headers=user["headers"])
+        assert r.status_code == 307, r.text
+        async with httpx.AsyncClient() as raw:
+            assert (await raw.get(r.headers["location"])).json()["key"] == "hist_km/h"
+        # Only keys in the manifest reach storage, and siblings still route.
+        r = await client.get(f"{base}/viz/hist_km%2F..%2Fsecret", headers=user["headers"])
+        assert r.json()["error"]["message"] == "Chart not found."
+        assert (await client.get(f"{base}/analysis", headers=user["headers"])).status_code == 200
+
+
+def test_image_gallery_stops_after_a_bounded_number_of_decodes(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from studio_api.datasets import profilers
+
+    tried: list[bytes] = []
+    monkeypatch.setattr(profilers, "thumbnail_data_uri", tried.append)  # always fails
+    monkeypatch.setattr(profilers, "MAX_GALLERY_DECODES", 5)
+    entries = {f"class{label}/{i}.png": real_png() for label in range(10) for i in range(4)}
+    profilers.profile_images(_write_zip(tmp_path, entries))
+
+    assert len(tried) == 5

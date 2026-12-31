@@ -7,6 +7,7 @@ import contextlib
 import json
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -362,6 +363,43 @@ async def test_stop_reaches_a_claimed_job_the_run_does_not_name_yet(
 
     assert await _job_status(harness, ctx) == JobStatus.cancelled
     assert (await harness.read(run)).status == RunStatus.stopped
+
+
+async def test_a_second_stop_finishes_a_cancellation_the_first_never_made(
+    harness: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The API died between committing "stopped" and cancelling the job."""
+    finished = datetime.now(UTC) - timedelta(minutes=5)
+    run = await harness.world.run(RunStatus.stopped, finished_at=finished)
+    ctx = await harness.job(run)
+    _resolve_as_read(monkeypatch)
+    published: list[str] = []
+
+    async def record(_channel: str, event: str, _data: dict[str, Any]) -> None:
+        published.append(event)
+
+    monkeypatch.setattr(runs_router, "publish", record)
+
+    await _stop(harness, run)
+    await _stop(harness, run)  # nothing left to do: still not an error
+
+    assert await _job_status(harness, ctx) == JobStatus.cancelled
+    after = await harness.read(run)
+    assert after.status == RunStatus.stopped and after.finished_at == finished
+    assert published == []
+
+
+@pytest.mark.parametrize("status", [RunStatus.succeeded, RunStatus.failed])
+async def test_a_finished_run_cannot_be_stopped(
+    harness: Any, monkeypatch: pytest.MonkeyPatch, status: RunStatus
+) -> None:
+    run = await harness.world.run(status)
+    _resolve_as_read(monkeypatch)
+
+    with pytest.raises(ApiError) as refused:
+        await _stop(harness, run)
+
+    assert refused.value.status == 409
 
 
 async def test_pause_and_resume_tell_open_pages(

@@ -5,13 +5,17 @@ and the zip-safety checks from docs/08-security.md §4 (path traversal,
 entry-count and expansion-ratio bombs).
 """
 
+import logging
 import tempfile
+import threading
 import uuid
 import zipfile
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -21,13 +25,23 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.pool import NullPool
 
 from studio_api.agent import llm_client
-from studio_api.datasets import media, profilers
+from studio_api.datasets import layouts, media, profilers
 from studio_api.events.service import emit
-from studio_api.jobs.runtime import JobContext, job_handler
+from studio_api.jobs.runtime import JobCancelled, JobContext, job_handler
 from studio_api.jobs.service import enqueue_job
-from studio_api.models import Dataset, DatasetAnalysis, DatasetVersion, Modality, VersionStatus
+from studio_api.models import (
+    Dataset,
+    DatasetAnalysis,
+    DatasetVersion,
+    Job,
+    Modality,
+    VersionStatus,
+)
 from studio_api.settings import get_settings
 from studio_api.storage import service as storage
+from studio_api.storage.service import Bucket
+
+logger = logging.getLogger("studio.datasets")
 
 MAX_ZIP_ENTRIES = 50_000
 MAX_UNCOMPRESSED_BYTES = 20 * 1024**3
@@ -56,16 +70,75 @@ def _sessions() -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
     return engine, async_sessionmaker(engine, expire_on_commit=False)
 
 
+def stop_transfer(stop: threading.Event) -> Callable[[int], None]:
+    """A boto3 transfer `Callback` that aborts the transfer once `stop` is set."""
+
+    def check(_bytes: int) -> None:
+        if stop.is_set():
+            raise JobCancelled()
+
+    return check
+
+
+async def download_file(ctx: JobContext, bucket: Bucket, key: str, path: Path) -> None:
+    """`storage.download_to` that a cancel of the job interrupts."""
+    await ctx.run_in_thread(
+        lambda stop: storage.s3().download_file(
+            bucket, key, str(path), Callback=stop_transfer(stop)
+        )
+    )
+
+
+async def job_exists(
+    sessions: async_sessionmaker[AsyncSession], kind: str, version_id: uuid.UUID
+) -> bool:
+    async with sessions() as session:
+        found = await session.scalar(
+            select(Job.id)
+            .where(Job.kind == kind, Job.args["dataset_version_id"].astext == str(version_id))
+            .limit(1)
+        )
+    return found is not None
+
+
+async def discard_cancelled(
+    sessions: async_sessionmaker[AsyncSession],
+    version_id: uuid.UUID,
+    bucket: Bucket,
+    keys: list[str],
+    in_use: Callable[[DatasetVersion], bool],
+) -> None:
+    """Delete what a cancelled delivery wrote, unless the version shows that
+    another delivery has recorded it since. Never raises: the caller is about
+    to re-raise the cancel."""
+    try:
+        async with sessions() as session:
+            version = await session.get(DatasetVersion, version_id)
+        if version is not None and in_use(version):
+            return
+        for key in keys:
+            await storage.delete_object(bucket, key)
+    except Exception:  # noqa: BLE001 — a leftover object is better than a lost cancel
+        logger.warning("could not clean up after a cancelled job: %s", keys, exc_info=True)
+
+
 @job_handler("analysis.dataset_ingest")
 async def ingest_dataset(ctx: JobContext) -> None:
     version_id = uuid.UUID(str(ctx.args["dataset_version_id"]))
     object_key = str(ctx.args["object_key"])
     engine, sessions = _sessions()
     try:
+        async with sessions() as session:
+            found = await session.get(DatasetVersion, version_id)
+        if found is not None and found.status == VersionStatus.ready:
+            # An earlier delivery finished; it may have died before the report.
+            await _queue_report(sessions, ctx, version_id)
+            return
+
         await ctx.report_progress(0.1)
         with tempfile.TemporaryDirectory() as tmp:
             local = Path(tmp) / Path(object_key).name
-            await storage.download_to("datasets", object_key, str(local))
+            await download_file(ctx, "datasets", object_key, local)
             await ctx.report_progress(0.5)
 
             try:
@@ -75,6 +148,7 @@ async def ingest_dataset(ctx: JobContext) -> None:
                 await _emit_status(sessions, ctx, version_id, "failed")
                 raise  # job is failed too; the error is user-visible on both
 
+            await ctx.check_cancelled()
             await ctx.report_progress(0.6)
             # Deep profiling (FR-3.3/3.4). Best-effort: a profiler crash must
             # not fail an otherwise valid dataset.
@@ -88,58 +162,83 @@ async def ingest_dataset(ctx: JobContext) -> None:
                     )
                 ], []
 
-        # Chart payloads to object storage (FR-4.2: browsers get precomputed
-        # summaries, never raw data). Best-effort like profiling.
-        viz_manifest: dict[str, Any] | None = None
+        written: list[str] = []
         try:
-            manifest_charts = []
-            for chart in charts:
-                key = f"{version_id}/{chart['key']}.json"
-                await storage.put_json("viz", key, chart)
-                manifest_charts.append(
-                    {"key": chart["key"], "type": chart["type"], "title": chart["title"]}
-                )
-            if manifest_charts:
-                viz_manifest = {"charts": manifest_charts}
-        except Exception:  # noqa: BLE001
-            viz_manifest = None
+            viz_manifest = await _upload_charts(ctx, version_id, charts, written)
+            await ctx.report_progress(0.9)
+            await ctx.check_cancelled()
 
-        await ctx.report_progress(0.9)
-        async with sessions() as session:
-            version = await session.get(DatasetVersion, version_id)
-            if version is None:
-                raise IngestError("dataset version disappeared during ingest")
-            version.num_samples = num_samples
-            version.schema_info = schema_info
-            version.status = VersionStatus.ready
-            session.add(version)
-            session.add(
-                DatasetAnalysis(
-                    dataset_version_id=version_id,
-                    job_id=ctx.job_id,
-                    summary=summary,
-                    findings=findings,
-                    viz_manifest=viz_manifest,
+            async with sessions() as session:
+                await ctx.check_cancelled_in(session)
+                version = await session.get(DatasetVersion, version_id)
+                if version is None:
+                    raise IngestError("dataset version disappeared during ingest")
+                version.num_samples = num_samples
+                version.schema_info = schema_info
+                version.status = VersionStatus.ready
+                session.add(version)
+                session.add(
+                    DatasetAnalysis(
+                        dataset_version_id=version_id,
+                        job_id=ctx.job_id,
+                        summary=summary,
+                        findings=findings,
+                        viz_manifest=viz_manifest,
+                    )
                 )
+                await session.execute(
+                    update(Dataset)
+                    .where(Dataset.id == version.dataset_id)
+                    .values(modality=modality)
+                )
+                await session.commit()
+        except JobCancelled:
+            await discard_cancelled(
+                sessions, version_id, "viz", written,
+                lambda found: found.status == VersionStatus.ready,
             )
-            await session.execute(
-                update(Dataset).where(Dataset.id == version.dataset_id).values(modality=modality)
-            )
-            await session.commit()
+            raise
         await _emit_status(sessions, ctx, version_id, "ready", findings=len(findings))
 
-        # Chain the AI report when a provider key is configured (FR-3.5).
-        # Without one the platform degrades gracefully — data still works.
-        if llm_client.is_configured():
-            async with sessions() as session:
-                await enqueue_job(
-                    session,
-                    "analysis.dataset_report",
-                    {"dataset_version_id": str(version_id)},
-                    project_id=ctx.project_id,
-                )
+        await _queue_report(sessions, ctx, version_id)
     finally:
         await engine.dispose()
+
+
+async def _queue_report(
+    sessions: async_sessionmaker[AsyncSession], ctx: JobContext, version_id: uuid.UUID
+) -> None:
+    """Chain the AI report when a provider key is configured (FR-3.5). Without
+    one the platform degrades gracefully — data still works."""
+    kind = "analysis.dataset_report"
+    if not llm_client.is_configured() or await job_exists(sessions, kind, version_id):
+        return
+    async with sessions() as session:
+        await enqueue_job(
+            session, kind, {"dataset_version_id": str(version_id)}, project_id=ctx.project_id
+        )
+
+
+async def _upload_charts(
+    ctx: JobContext, version_id: uuid.UUID, charts: list[dict[str, Any]], written: list[str]
+) -> dict[str, Any] | None:
+    """Chart payloads to object storage (FR-4.2: browsers get precomputed
+    summaries, never raw data). Best-effort like profiling."""
+    try:
+        manifest_charts = []
+        for chart in charts:
+            await ctx.check_cancelled()
+            key = f"{version_id}/{chart['key']}.json"
+            written.append(key)
+            await storage.put_json("viz", key, chart)
+            manifest_charts.append(
+                {"key": chart["key"], "type": chart["type"], "title": chart["title"]}
+            )
+    except JobCancelled:
+        raise
+    except Exception:  # noqa: BLE001
+        return None
+    return {"charts": manifest_charts} if manifest_charts else None
 
 
 async def _mark(
@@ -195,6 +294,9 @@ def profile_file(
     if modality not in media_profilers:
         return {}, [], []
     profile, noun = media_profilers[modality]
+    if schema_info.get("kind") == layouts.SEGMENTATION:
+        # Masks are labels, not pictures of the data.
+        profile = partial(profilers.profile_images, skip_folder="masks")
     summary, findings, charts = profile(path)
     class_counts = schema_info.get("class_counts") or {}
     findings.extend(profilers.image_class_findings(class_counts, noun))
@@ -322,6 +424,15 @@ def _analyze_zip(path: Path) -> tuple[Modality, int, dict[str, Any]]:
         raise IngestError("File is not a valid zip archive.") from exc
     with zf:
         validate_zip_safety(zf, path.stat().st_size)
+
+        try:
+            layout = layouts.read_layout(zf)
+        except layouts.LayoutError as exc:
+            raise IngestError(str(exc)) from exc
+        if layout is not None:
+            used = {item[key] for item in layout.items for key in ("image", "mask") if key in item}
+            files = sum(not info.is_dir() for info in zf.infolist())
+            return Modality.image, len(layout.items), layout.schema_info(files - len(used))
 
         # Folder-per-class convention: cats/img1.png → class "cats", counted
         # separately per media kind so the majority kind can be picked.
