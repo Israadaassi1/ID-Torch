@@ -21,6 +21,7 @@ worse than admitting it.
 import ast
 from typing import Any
 
+from studio_ir.backbones import BACKBONE_LAYER_TYPE, BACKBONES, has_backbone_class
 from studio_ir.codegen import render_model_code
 from studio_ir.schema import (
     CUSTOM_CLASS_NAME,
@@ -44,7 +45,7 @@ def parse_model_code(source: str, input_shape: list[int] | None = None) -> Model
     if cls is None:
         return None
 
-    layers = _parse_init(cls)
+    layers = _parse_init(cls, has_backbone_class(tree))
     if layers is None:
         return None
     steps = _parse_forward(cls)
@@ -191,7 +192,11 @@ def _find_module_class(tree: ast.Module) -> ast.ClassDef | None:
     return None
 
 
-def _parse_init(cls: ast.ClassDef) -> dict[str, tuple[str, dict[str, Any]]] | None:
+def _parse_init(
+    cls: ast.ClassDef, backbone_known: bool = False
+) -> dict[str, tuple[str, dict[str, Any]]] | None:
+    """`backbone_known`: the file's PretrainedBackbone is the generated class. An
+    edited one stays opaque, or saving from the builder would undo the edit."""
     init = _method(cls, "__init__")
     if init is None:
         return None
@@ -219,6 +224,10 @@ def _parse_init(cls: ast.ClassDef) -> dict[str, tuple[str, dict[str, Any]]] | No
             and isinstance(call.func.value, ast.Name)
             and call.func.value.id == "nn"
         ):
+            backbone = _backbone_layer(call) if backbone_known else None
+            if backbone is not None:
+                layers[target.attr] = backbone
+                continue
             # A non-nn callable: a user's own module, or one from another
             # library. Opaque, not fatal.
             custom = _custom_layer(call)
@@ -259,7 +268,18 @@ def _parse_init(cls: ast.ClassDef) -> dict[str, tuple[str, dict[str, Any]]] | No
 # own — a merge op rendered as a tensor expression, or the opaque node
 # itself. Seeing `nn.Add(...)` in source therefore means something this
 # parser does not model, not one of these.
-_NON_CONSTRUCTIBLE = {"Add", "Concat", SLICE_LAYER_TYPE, CUSTOM_LAYER_TYPE}
+_NON_CONSTRUCTIBLE = {
+    "Add", "Concat", SLICE_LAYER_TYPE, CUSTOM_LAYER_TYPE, BACKBONE_LAYER_TYPE,
+}
+
+
+def _backbone_layer(call: ast.Call) -> tuple[str, dict[str, Any]] | None:
+    if not (isinstance(call.func, ast.Name) and call.func.id == BACKBONE_LAYER_TYPE):
+        return None
+    params = _literal_kwargs(call, BACKBONE_LAYER_TYPE) or {}
+    if params.get("name") not in list(BACKBONES) or type(params.get("trainable")) is not bool:
+        return None
+    return BACKBONE_LAYER_TYPE, params
 
 
 def _custom_layer(call: ast.Call) -> tuple[str, dict[str, Any]] | None:

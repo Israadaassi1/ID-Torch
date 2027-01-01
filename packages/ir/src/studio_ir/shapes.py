@@ -8,6 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from studio_ir.backbones import BACKBONE_LAYER_TYPE, BACKBONES, MIN_SIZE, feature_size
 from studio_ir.schema import (
     CUSTOM_LAYER_TYPE,
     INPUT_ROLES,
@@ -323,6 +324,20 @@ def infer_node(node: LayerNode, shape: Shape) -> tuple[Shape, int]:
         )
         norm_params = 2 * (2 * d_model)  # two LayerNorms
         return (seq_len, d_model), attn_params + ff_params + norm_params
+
+    if t == BACKBONE_LAYER_TYPE:
+        if len(shape) != 3 or shape[0] != 3:
+            raise ShapeError(
+                f"{node.id}: {t} expects a colour image (3, H, W), got {list(shape)}."
+            )
+        if min(shape[1:]) < MIN_SIZE:
+            raise ShapeError(
+                f"{node.id}: {t} needs images of at least {MIN_SIZE} x {MIN_SIZE}, "
+                f"got {shape[1]} x {shape[2]}."
+            )
+        backbone = BACKBONES[p["name"]]
+        size = (feature_size(shape[1]), feature_size(shape[2]))
+        return (backbone.channels, *size), backbone.params
 
     raise IrValidationError(f"No shape rule for layer type {t!r}.")
 

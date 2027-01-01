@@ -1,5 +1,229 @@
 {
  "valid": {
+  "backbone_frozen": {
+   "ir": {
+    "name": "Classifier",
+    "input_shape": [
+     3,
+     224,
+     224
+    ],
+    "nodes": [
+     {
+      "id": "backbone",
+      "type": "PretrainedBackbone",
+      "params": {
+       "name": "resnet18",
+       "trainable": false
+      },
+      "inputs": []
+     },
+     {
+      "id": "gap",
+      "type": "AdaptiveAvgPool2d",
+      "params": {
+       "output_size": 1
+      },
+      "inputs": [
+       "backbone"
+      ]
+     },
+     {
+      "id": "flatten",
+      "type": "Flatten",
+      "params": {},
+      "inputs": [
+       "gap"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 512,
+       "out_features": 4
+      },
+      "inputs": [
+       "flatten"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "report": {
+    "input_shape": [
+     3,
+     224,
+     224
+    ],
+    "nodes": [
+     {
+      "id": "backbone",
+      "type": "PretrainedBackbone",
+      "output_shape": [
+       512,
+       7,
+       7
+      ],
+      "param_count": 11176512
+     },
+     {
+      "id": "gap",
+      "type": "AdaptiveAvgPool2d",
+      "output_shape": [
+       512,
+       1,
+       1
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "flatten",
+      "type": "Flatten",
+      "output_shape": [
+       512
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "output_shape": [
+       4
+      ],
+      "param_count": 2052
+     }
+    ],
+    "output_shape": [
+     4
+    ],
+    "total_params": 11178564,
+    "complete": true
+   },
+   "flops": {
+    "backbone": 3636756480,
+    "gap": 25088,
+    "flatten": 0,
+    "head": 4100
+   },
+   "training": {
+    "train_flops_per_sample": 3636844044,
+    "activation_bytes": 22610432,
+    "training_bytes": 67349312
+   }
+  },
+  "backbone_trainable": {
+   "ir": {
+    "name": "Classifier",
+    "input_shape": [
+     3,
+     65,
+     97
+    ],
+    "nodes": [
+     {
+      "id": "backbone",
+      "type": "PretrainedBackbone",
+      "params": {
+       "name": "resnet50",
+       "trainable": true
+      },
+      "inputs": []
+     },
+     {
+      "id": "gap",
+      "type": "AdaptiveAvgPool2d",
+      "params": {
+       "output_size": 1
+      },
+      "inputs": [
+       "backbone"
+      ]
+     },
+     {
+      "id": "flatten",
+      "type": "Flatten",
+      "params": {},
+      "inputs": [
+       "gap"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 2048,
+       "out_features": 4
+      },
+      "inputs": [
+       "flatten"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "report": {
+    "input_shape": [
+     3,
+     65,
+     97
+    ],
+    "nodes": [
+     {
+      "id": "backbone",
+      "type": "PretrainedBackbone",
+      "output_shape": [
+       2048,
+       3,
+       4
+      ],
+      "param_count": 23508032
+     },
+     {
+      "id": "gap",
+      "type": "AdaptiveAvgPool2d",
+      "output_shape": [
+       2048,
+       1,
+       1
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "flatten",
+      "type": "Flatten",
+      "output_shape": [
+       2048
+      ],
+      "param_count": 0
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "output_shape": [
+       4
+      ],
+      "param_count": 8196
+     }
+    ],
+    "output_shape": [
+     4
+    ],
+    "total_params": 23516228,
+    "complete": true
+   },
+   "flops": {
+    "backbone": 1032052840,
+    "gap": 24576,
+    "flatten": 0,
+    "head": 16388
+   },
+   "training": {
+    "train_flops_per_sample": 3096281412,
+    "activation_bytes": 455612928,
+    "training_bytes": 831872576
+   }
+  },
   "cnn": {
    "ir": {
     "name": "Cnn",
@@ -1326,6 +1550,110 @@
   }
  },
  "errors": {
+  "backbone_grey_image": {
+   "ir": {
+    "name": "Classifier",
+    "input_shape": [
+     1,
+     64,
+     64
+    ],
+    "nodes": [
+     {
+      "id": "backbone",
+      "type": "PretrainedBackbone",
+      "params": {
+       "name": "resnet18",
+       "trainable": false
+      },
+      "inputs": []
+     },
+     {
+      "id": "gap",
+      "type": "AdaptiveAvgPool2d",
+      "params": {
+       "output_size": 1
+      },
+      "inputs": [
+       "backbone"
+      ]
+     },
+     {
+      "id": "flatten",
+      "type": "Flatten",
+      "params": {},
+      "inputs": [
+       "gap"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 512,
+       "out_features": 4
+      },
+      "inputs": [
+       "flatten"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "message": "backbone: PretrainedBackbone expects a colour image (3, H, W), got [1, 64, 64]."
+  },
+  "backbone_small_image": {
+   "ir": {
+    "name": "Classifier",
+    "input_shape": [
+     3,
+     32,
+     64
+    ],
+    "nodes": [
+     {
+      "id": "backbone",
+      "type": "PretrainedBackbone",
+      "params": {
+       "name": "resnet18",
+       "trainable": false
+      },
+      "inputs": []
+     },
+     {
+      "id": "gap",
+      "type": "AdaptiveAvgPool2d",
+      "params": {
+       "output_size": 1
+      },
+      "inputs": [
+       "backbone"
+      ]
+     },
+     {
+      "id": "flatten",
+      "type": "Flatten",
+      "params": {},
+      "inputs": [
+       "gap"
+      ]
+     },
+     {
+      "id": "head",
+      "type": "Linear",
+      "params": {
+       "in_features": 512,
+       "out_features": 4
+      },
+      "inputs": [
+       "flatten"
+      ]
+     }
+    ],
+    "output": "head"
+   },
+   "message": "backbone: PretrainedBackbone needs images of at least 64 x 64, got 32 x 64."
+  },
   "linear_needs_flatten": {
    "ir": {
     "name": "E",
