@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Security:** the first GitHub or Google sign-in to an account that had only a password now removes that password, ends its sessions and turns off its API keys, and says so. Nobody had verified the email, so someone else could have registered the address and kept access. Accounts already linked to GitHub are not changed.
 - Sign in with Google, next to GitHub. Set `STUDIO_GOOGLE_CLIENT_ID` and `STUDIO_GOOGLE_CLIENT_SECRET`; the redirect address to register with Google is `<STUDIO_API_BASE_URL>/api/v1/auth/oauth/google/callback`. It has not been tried against Google yet.
 - One account can be linked to both GitHub and Google, and stays linked when the email changes there. Links moved from `users` to a new table, `oauth_identities`; the migration copies them. **The previous release does not run on the new schema**: to roll back, run `alembic downgrade e5b2f08a6c31` with this release before switching.
 - Cancelling at GitHub, or using a provider that is not set up, returns you to the sign-in page with a message. Both used to show raw JSON.

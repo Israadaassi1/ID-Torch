@@ -42,6 +42,7 @@ users ─┬─< project_members >─┬─ projects
 users (
   id, email CITEXT UNIQUE NOT NULL, password_hash TEXT NULL,  -- null for OAuth-only
   name TEXT, avatar_url TEXT,
+  session_epoch INT DEFAULT 0,      -- raised to end all sessions
   learning_mode_default BOOL DEFAULT false,
   deleted_at
 )
