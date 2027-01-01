@@ -88,6 +88,7 @@ def test_curated_lookup_never_touches_the_ai_fallback_path() -> None:
         ("Add", "torch.add"),
         ("Concat", "torch.cat"),
         ("Slice", "torch.narrow"),
+        ("PretrainedBackbone", "resnet"),
     ],
 )
 def test_builder_graph_layers_have_curated_explainers(layer_type: str, docs_page: str) -> None:

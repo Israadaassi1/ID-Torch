@@ -49,6 +49,7 @@ from studio_api.models import (
 from studio_api.sandbox_runner import SandboxUnavailable
 from studio_api.storage import service as storage
 from studio_api.training.executor import fetch_training_data, trainer_inputs
+from studio_api.training.pretrained import fetch_pretrained
 from studio_api.training.trainers import check_fit, trainer_for
 
 logger = logging.getLogger("studio.hpo")
@@ -517,6 +518,7 @@ async def _run(
 
         with tempfile.TemporaryDirectory() as data_dir:
             await fetch_training_data(dataset_version, modality, Path(data_dir))
+            await fetch_pretrained(ctx, files, Path(data_dir))
             setup = TrialSetup(
                 files, script, config, Path(data_dir), metric,
                 max_seconds, max_memory_mb,

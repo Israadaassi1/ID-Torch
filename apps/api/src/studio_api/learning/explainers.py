@@ -439,6 +439,22 @@ _CURATED: dict[str, dict[str, Any]] = {
         ],
         "docs_url": "https://pytorch.org/docs/stable/generated/torch.cat.html",
     },
+    "PretrainedBackbone": {
+        "purpose": "A ResNet that already learned to see on ImageNet, without its classifier. "
+        "Your own layers turn its features into your classes.",
+        "operation": "features = resnet((x - mean) / std)",
+        "operation_latex": None,
+        "computational_cost": "The largest part of the model. About 3.6 GFLOPs for one 224 x 224 "
+        "image with resnet18, 8.2 with resnet50.",
+        "alternatives": ["Your own Conv2d blocks, trained from scratch (needs more data)"],
+        "best_practices": [
+            "With few images, leave trainable off: only the layers after it learn.",
+            "With trainable on, use a lower learning rate, such as 0.0001, or the "
+            "pretrained weights are quickly lost.",
+            "Photos of 224 x 224 are what it was trained on. Smaller images work, less well.",
+        ],
+        "docs_url": "https://pytorch.org/vision/stable/models/resnet.html",
+    },
     "Slice": {
         "purpose": "Keeps one contiguous range of one dimension, for example to split "
         "one token sequence into its source and target parts.",

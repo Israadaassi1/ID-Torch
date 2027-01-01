@@ -310,6 +310,13 @@ async def get_run_logs_tail(
 TEMPLATE_PARAM_HINTS = {
     "audio_classification_cnn": "num_classes, n_mels, frames (log-mel input, 101 frames = 1 s)",
     "image_classification_cnn": "input_shape [C,H,W], num_classes",
+    "image_classification_resnet18": (
+        "input_shape [3,H,W] of at least 64x64, num_classes; starts from ImageNet weights and "
+        "trains only the head: the best start for a small set of photos"
+    ),
+    "image_classification_resnet50": (
+        "as image_classification_resnet18, with a larger and slower network"
+    ),
     "object_detection_grid": (
         "input_shape [C,H,W] with H and W divisible by 8, num_classes; trains from scratch on "
         "images with a COCO annotations.json"

@@ -2,6 +2,7 @@
 renders the code, so template models are round-trip-safe by construction."""
 
 from studio_ir import LayerNode, ModelIR
+from studio_ir.backbones import BACKBONES
 
 from studio_api.errors import ApiError
 from studio_api.models import ModelTask
@@ -418,6 +419,31 @@ def audio_classification_cnn(
                    output="head")
 
 
+def image_classification_pretrained(
+    name: str, input_shape: list[int] | None = None, num_classes: int = 10
+) -> ModelIR:
+    """A new classifier on an ImageNet network. The network is frozen: only the
+    head is trained, which suits a small dataset and a CPU."""
+    return ModelIR(
+        name="PretrainedClassifier",
+        input_shape=input_shape or [3, 224, 224],
+        nodes=[
+            LayerNode(id="backbone", type="PretrainedBackbone",
+                      params={"name": name, "trainable": False}),
+            LayerNode(id="gap", type="AdaptiveAvgPool2d", params={"output_size": 1},
+                      inputs=["backbone"]),
+            LayerNode(id="flatten", type="Flatten", inputs=["gap"]),
+            LayerNode(id="drop", type="Dropout", params={"p": 0.2}, inputs=["flatten"]),
+            LayerNode(
+                id="head", type="Linear",
+                params={"in_features": BACKBONES[name].channels, "out_features": num_classes},
+                inputs=["drop"],
+            ),
+        ],
+        output="head",
+    )
+
+
 def build_template(
     template: str, task: ModelTask, params: dict[str, int | list[int]] | None
 ) -> ModelIR:
@@ -428,6 +454,14 @@ def build_template(
         return image_classification_cnn(
             input_shape if isinstance(input_shape, list) else None,
             int(num_classes) if isinstance(num_classes, int) else 10,
+        )
+    if template in _PRETRAINED:
+        pre_shape = params.get("input_shape")
+        pre_classes = params.get("num_classes", 10)
+        return image_classification_pretrained(
+            _PRETRAINED[template],
+            pre_shape if isinstance(pre_shape, list) else None,
+            int(pre_classes) if isinstance(pre_classes, int) else 10,
         )
     if template == "segmentation_fcn":
         seg_shape = params.get("input_shape")
@@ -491,9 +525,12 @@ def build_template(
     )
 
 
+_PRETRAINED = {f"image_classification_{name}": name for name in BACKBONES}
+
 TEMPLATES = [
     "audio_classification_cnn",
     "image_classification_cnn",
+    *_PRETRAINED,
     "object_detection_grid",
     "segmentation_fcn",
     "seq2seq_transformer",
