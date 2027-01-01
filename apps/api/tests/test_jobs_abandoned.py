@@ -311,6 +311,7 @@ async def test_reaping_an_explain_job_fails_the_explanation(world: World) -> Non
         ("analysis.dataset_ingest", VersionStatus.processing, True),
         ("analysis.dataset_fetch_url", VersionStatus.uploading, False),
         ("analysis.dataset_fetch_torchvision", VersionStatus.uploading, False),
+        ("analysis.dataset_fetch_huggingface", VersionStatus.uploading, False),
     ],
 )
 async def test_reaping_a_dataset_job_fails_the_version(

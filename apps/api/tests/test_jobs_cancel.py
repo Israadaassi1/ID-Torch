@@ -397,6 +397,7 @@ def _cancel_on_any_write(
     [
         ("analysis.dataset_fetch_url", "data.csv"),
         ("analysis.dataset_fetch_torchvision", "data.zip"),
+        ("analysis.dataset_fetch_huggingface", "data.zip"),
     ],
 )
 async def test_a_redelivered_fetch_leaves_a_finished_version_alone(

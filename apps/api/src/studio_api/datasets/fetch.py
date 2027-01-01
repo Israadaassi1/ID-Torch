@@ -1,38 +1,33 @@
-"""Non-upload dataset sources (R4.1, FR-3.2): a public URL or a torchvision
-built-in. Both feed the exact same ingest pipeline a browser upload does
+"""Non-upload dataset sources (R4.1, FR-3.2): a public URL, a torchvision
+built-in or a Hugging Face dataset. All feed the exact same ingest pipeline a browser upload does
 (`datasets/ingest.py`'s `analysis.dataset_ingest`) — this module's only job
 is turning "a URL" or "a dataset name" into one object sitting in the
 `datasets` bucket, in a format `analyze_file` already understands.
 
-Hugging Face dataset ids are deliberately out of scope: real HF datasets
-vary wildly in storage format (parquet, arrow shards, imagefolder, jsonl,
-...), so a "simple CSV at the repo root" assumption would silently fail for
-most real datasets — a narrow implementation for a new, non-trivial
-dependency (`huggingface_hub` or `datasets`). The URL source already covers
-the common case anyway: every Hugging Face dataset file has a direct,
-stable download URL (`https://huggingface.co/datasets/<id>/resolve/main/
-<path>`), so pulling a specific file from one needs nothing beyond what's
-built here.
+What to take from a Hugging Face dataset, and its conversion, are in
+`datasets/huggingface.py`. Only public datasets: no access token is sent.
 """
 
 import asyncio
 import contextlib
 import io
+import json
 import socket
 import tempfile
 import threading
 import time
 import uuid
 import zipfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from studio_api import quotas
+from studio_api.datasets import huggingface
 from studio_api.datasets.ingest import (
     IngestError,
     discard_cancelled,
@@ -40,6 +35,7 @@ from studio_api.datasets.ingest import (
     stop_transfer,
 )
 from studio_api.datasets.service import ALLOWED_EXTENSIONS, MAX_DATASET_BYTES
+from studio_api.errors import ApiError
 from studio_api.jobs.runtime import (
     CancelCheckFailed,
     JobCancelled,
@@ -62,6 +58,9 @@ DOWNLOAD_TIMEOUT_SECONDS = 300.0  # one connect or read
 DOWNLOAD_DEADLINE_SECONDS = 2 * 60 * 60.0
 WATCH_SECONDS = 2.0  # how often the deadline and the job's cancel are checked
 MAX_FILENAME_BYTES = 150
+
+HUGGINGFACE_API = "https://datasets-server.huggingface.co"
+MAX_ANSWER_BYTES = 20 * 1024**2  # of that API
 
 
 def _sessions() -> tuple[Any, async_sessionmaker[AsyncSession]]:
@@ -270,12 +269,19 @@ class _Abort:
 
 
 async def _download(
-    url: str, workspace: Path, is_cancelled: Callable[[], Awaitable[bool]]
+    url: str,
+    workspace: Path,
+    is_cancelled: Callable[[], Awaitable[bool]],
+    allowed: Collection[str] = ALLOWED_EXTENSIONS,
+    deadline: float | None = None,
 ) -> Path:
     """`_download_url_sync` under a total deadline and the job's cancel."""
     abort = _Abort()
-    deadline = time.monotonic() + DOWNLOAD_DEADLINE_SECONDS
-    task = asyncio.create_task(asyncio.to_thread(_download_url_sync, url, workspace, abort))
+    if deadline is None:
+        deadline = time.monotonic() + DOWNLOAD_DEADLINE_SECONDS
+    task = asyncio.create_task(
+        asyncio.to_thread(_download_url_sync, url, workspace, abort, allowed)
+    )
     cancelled = False
     try:
         while not (await asyncio.wait({task}, timeout=WATCH_SECONDS))[0]:
@@ -300,7 +306,12 @@ async def _download(
     return task.result()
 
 
-def _download_url_sync(url: str, workspace: Path, abort: _Abort | None = None) -> Path:
+def _download_url_sync(
+    url: str,
+    workspace: Path,
+    abort: _Abort | None = None,
+    allowed: Collection[str] = ALLOWED_EXTENSIONS,
+) -> Path:
     """Sync by design (run via asyncio.to_thread), matching this codebase's
     own convention for anything that mixes network/disk I/O with CPU work
     (training/executor.py, explain/predict.py) rather than hand-rolling
@@ -325,10 +336,10 @@ def _download_url_sync(url: str, workspace: Path, abort: _Abort | None = None) -
         content_type = response.headers.get("content-type")
         filename = _filename_from_url(url, content_type)
         suffix = Path(filename).suffix.lower()
-        if suffix not in ALLOWED_EXTENSIONS:
+        if suffix not in allowed:
             raise IngestError(
                 f"Unsupported file type {suffix or '(none)'} — "
-                f"allowed: {sorted(ALLOWED_EXTENSIONS)}"
+                f"allowed: {sorted(allowed)}"
             )
         local_path = workspace / filename
         size = 0
@@ -423,5 +434,101 @@ async def fetch_from_torchvision(ctx: JobContext) -> None:
             await _mark_failed(sessions, version_id, str(exc))
         except Exception as exc:  # noqa: BLE001 — a torchvision/network failure, not our bug
             await _mark_failed(sessions, version_id, f"Could not fetch {name!r}: {exc}")
+    finally:
+        await engine.dispose()
+
+
+async def _ask_huggingface(
+    params: dict[str, str], directory: Path, is_cancelled: Callable[[], Awaitable[bool]]
+) -> dict[str, Any]:
+    """Which Parquet files a dataset has, per subset and split. With a
+    "config", also that subset's column types."""
+    await asyncio.to_thread(directory.mkdir)
+    try:
+        path = await _download(
+            f"{HUGGINGFACE_API}/parquet?{urlencode(params)}", directory, is_cancelled, {".json"}
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403, 404):
+            raise IngestError(
+                "there is no public dataset with that name. It may be private, gated or "
+                "renamed. Use the full name from its page, such as ylecun/mnist."
+            ) from exc
+        if exc.response.status_code in (429, 503):
+            raise IngestError("Hugging Face is busy. Try again in a few minutes.") from exc
+        raise IngestError("Hugging Face has no converted copy of this dataset.") from exc
+    if path.stat().st_size > MAX_ANSWER_BYTES:
+        raise IngestError("Hugging Face's answer could not be read.")
+    try:
+        answer = json.loads(path.read_bytes())
+        if not isinstance(answer["parquet_files"], list):
+            raise TypeError
+    except (ValueError, KeyError, TypeError) as exc:
+        raise IngestError("Hugging Face's answer could not be read.") from exc
+    return answer  # type: ignore[no-any-return]
+
+
+async def _download_huggingface(
+    ref: huggingface.Ref, tmp: Path, ctx: JobContext, project_id: uuid.UUID,
+    sessions: async_sessionmaker[AsyncSession],
+) -> Path:
+    """One split as a file ingest understands."""
+    answer = await _ask_huggingface({"dataset": ref.dataset}, tmp / "subsets", ctx.is_cancelled)
+    config = huggingface.pick_config(ref, answer["parquet_files"])
+    answer = await _ask_huggingface(
+        {"dataset": ref.dataset, "config": config}, tmp / "subset", ctx.is_cancelled
+    )
+    source = huggingface.pick_files(ref, config, answer)
+    if source.size > MAX_DATASET_BYTES:
+        raise IngestError("it exceeds the 10 GB dataset size limit.")
+    async with sessions() as session:
+        try:  # before the download; the converted file is checked again
+            await quotas.check_storage_quota(session, project_id, additional_bytes=source.size)
+        except ApiError as exc:
+            raise IngestError(exc.message) from exc
+
+    files: list[Path] = []
+    deadline = time.monotonic() + DOWNLOAD_DEADLINE_SECONDS
+    for number, url in enumerate(source.urls):
+        directory = tmp / str(number)  # every subset and split has a 0000.parquet
+        directory.mkdir()
+        files.append(await _download(url, directory, ctx.is_cancelled, {".parquet"}, deadline))
+        await ctx.report_progress(0.5 * (number + 1) / len(source.urls))
+    return await ctx.run_in_thread(
+        lambda stop: huggingface.convert(
+            files, answer.get("features") or {}, tmp, MAX_DATASET_BYTES, stop
+        )
+    )
+
+
+@job_handler("analysis.dataset_fetch_huggingface")
+async def fetch_from_huggingface(ctx: JobContext) -> None:
+    version_id = uuid.UUID(str(ctx.args["dataset_version_id"]))
+    source_ref = str(ctx.args["source_ref"])
+    engine, sessions = _sessions()
+    try:
+        if await _already_stored(ctx, sessions, version_id):
+            return
+        async with sessions() as session:
+            version = await session.get(DatasetVersion, version_id)
+            assert version is not None
+            dataset = await session.get(Dataset, version.dataset_id)
+            assert dataset is not None
+            project_id, dataset_id, ver_num = dataset.project_id, dataset.id, version.version
+
+        ref = huggingface.parse_ref(source_ref)  # checked when the dataset was created
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                local_path = await _download_huggingface(
+                    ref, Path(tmp), ctx, project_id, sessions
+                )
+                await ctx.report_progress(0.6)
+                object_key = f"{project_id}/{dataset_id}/v{ver_num}/{local_path.name}"
+                await _finish_fetch(
+                    ctx, sessions, version_id, project_id, local_path, object_key
+                )
+        except (httpx.HTTPError, httpx.InvalidURL, IngestError, OSError) as exc:
+            message = f"Could not import {ref.dataset}: {_fetch_failure(exc)}"
+            await _mark_failed(sessions, version_id, message)
     finally:
         await engine.dispose()
