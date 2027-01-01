@@ -11,9 +11,10 @@ vi.mock("@/lib/auth-store", () => ({ useAuth: { getState: () => ({ loginWithToke
 
 import OAuthCallbackPage from "./page";
 
-const TOKENS = "#access_token=AT&refresh_token=RT&expires_in=900";
+const TOKENS = "#access_token=AT&refresh_token=RT&expires_in=900&client=mine";
 
 beforeEach(() => {
+  localStorage.setItem("studio-oauth-client", "mine");
   replace.mockReset();
   loginWithTokens.mockReset().mockResolvedValue(undefined);
 });
@@ -38,4 +39,18 @@ it("says so when the password was removed, and clears the tokens from the addres
   expect(replace).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Continue" }));
   expect(replace).toHaveBeenCalledWith("/");
+});
+
+it.each(["", "&client=theirs", "&client="])("refuses tokens this browser did not ask for (%s)", async (client) => {
+  window.location.hash = TOKENS.replace("&client=mine", client);
+  render(<OAuthCallbackPage />);
+  await waitFor(() => expect(replace).toHaveBeenCalledWith("/login?error=oauth_failed"));
+  expect(loginWithTokens).not.toHaveBeenCalled();
+});
+
+it("accepts an answer only once", async () => {
+  window.location.hash = TOKENS;
+  render(<OAuthCallbackPage />);
+  await waitFor(() => expect(replace).toHaveBeenCalledWith("/"));
+  expect(localStorage.getItem("studio-oauth-client")).toBeNull();
 });

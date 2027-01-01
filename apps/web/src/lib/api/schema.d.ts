@@ -4115,7 +4115,10 @@ export interface operations {
     };
     github_oauth_login_api_v1_auth_oauth_github_login_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Returned with the tokens, to match them to this call. */
+                client?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -4129,6 +4132,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -4167,7 +4179,10 @@ export interface operations {
     };
     google_oauth_login_api_v1_auth_oauth_google_login_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Returned with the tokens, to match them to this call. */
+                client?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -4181,6 +4196,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
