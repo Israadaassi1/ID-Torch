@@ -6,6 +6,7 @@ import hashlib
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import jwt
 import pytest
 
 from studio_api.auth.oauth import (
@@ -17,7 +18,7 @@ from studio_api.auth.oauth import (
     fetch_google_profile,
     generate_pkce_pair,
 )
-from studio_api.auth.tokens import verify_oauth_state
+from studio_api.auth.tokens import mint_oauth_state, pkce_challenge, verify_oauth_state
 from studio_api.errors import ApiError
 
 
@@ -60,23 +61,31 @@ class TestBuildAuthorizeUrl:
 
 
 class TestOauthState:
-    def test_round_trips_the_code_verifier(self) -> None:
-        from studio_api.auth.tokens import mint_oauth_state
+    def test_returns_the_client_to_the_browser_with_the_verifier(self) -> None:
+        state = mint_oauth_state("github", pkce_challenge("my-verifier"), "tab")
+        assert verify_oauth_state("github", state, "my-verifier") == "tab"
 
-        state = mint_oauth_state("github", "my-verifier")
-        assert verify_oauth_state("github", state) == "my-verifier"
+    @pytest.mark.parametrize("verifier", ["", "another"])
+    def test_rejects_another_browser(self, verifier: str) -> None:
+        state = mint_oauth_state("github", pkce_challenge("my-verifier"))
+        with pytest.raises(ApiError) as exc:
+            verify_oauth_state("github", state, verifier)
+        assert exc.value.code == "auth.oauth_state_invalid"
+
+    def test_does_not_reveal_the_verifier(self) -> None:
+        state = mint_oauth_state("github", pkce_challenge("my-verifier"))
+        claims = jwt.decode(state, options={"verify_signature": False})
+        assert "my-verifier" not in claims.values()
 
     def test_rejects_a_state_minted_for_a_different_provider(self) -> None:
-        from studio_api.auth.tokens import mint_oauth_state
-
-        state = mint_oauth_state("google", "my-verifier")
+        state = mint_oauth_state("google", pkce_challenge("my-verifier"))
         with pytest.raises(ApiError) as exc:
-            verify_oauth_state("github", state)
+            verify_oauth_state("github", state, "my-verifier")
         assert exc.value.code == "auth.oauth_state_invalid"
 
     def test_rejects_garbage(self) -> None:
         with pytest.raises(ApiError) as exc:
-            verify_oauth_state("github", "not-a-real-token")
+            verify_oauth_state("github", "not-a-real-token", "my-verifier")
         assert exc.value.code == "auth.oauth_state_invalid"
 
 

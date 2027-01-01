@@ -320,9 +320,14 @@ def test_an_access_token_stamped_slightly_ahead_is_accepted() -> None:
     assert tokens.verify_access_token(token) == (user_id, 0)  # no epoch: an older token
 
 
+CHALLENGE = tokens.pkce_challenge("v")
+
+
 def test_an_oauth_state_stamped_slightly_ahead_is_accepted() -> None:
-    state = _signed(issued_in=5, lives=600, typ="oauth_state", provider="github", verifier="v")
-    assert tokens.verify_oauth_state("github", state) == "v"
+    state = _signed(
+        issued_in=5, lives=600, typ="oauth_state", provider="github", challenge=CHALLENGE
+    )
+    assert tokens.verify_oauth_state("github", state, "v") == ""
 
 
 def test_expired_tokens_are_still_refused() -> None:
@@ -330,7 +335,9 @@ def test_expired_tokens_are_still_refused() -> None:
     with pytest.raises(ApiError) as refused:
         tokens.verify_access_token(access)
     assert refused.value.code == "auth.token_expired"
-    state = _signed(issued_in=-10, lives=9, typ="oauth_state", provider="github", verifier="v")
+    state = _signed(
+        issued_in=-10, lives=9, typ="oauth_state", provider="github", challenge=CHALLENGE
+    )
     with pytest.raises(ApiError) as refused:
-        tokens.verify_oauth_state("github", state)
+        tokens.verify_oauth_state("github", state, "v")
     assert refused.value.code == "auth.oauth_state_expired"

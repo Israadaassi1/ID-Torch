@@ -3,7 +3,7 @@ from typing import Annotated, Any
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,7 +32,11 @@ from studio_api.auth.schemas import (
     UpdateMeRequest,
     UserResponse,
 )
-from studio_api.auth.tokens import mint_oauth_state, verify_oauth_state
+from studio_api.auth.tokens import (
+    OAUTH_STATE_TTL_SECONDS,
+    mint_oauth_state,
+    verify_oauth_state,
+)
 from studio_api.db import get_session
 from studio_api.errors import ApiError
 from studio_api.settings import get_settings
@@ -41,6 +45,9 @@ auth_router = APIRouter(prefix="/auth", tags=["auth"])
 me_router = APIRouter(tags=["me"])
 
 Session = Annotated[AsyncSession, Depends(get_session)]
+OAuthClient = Annotated[
+    str, Query(max_length=64, description="Returned with the tokens, to match them to this call.")
+]
 
 
 def _client_meta(request: Request) -> tuple[str | None, str | None]:
@@ -83,6 +90,20 @@ def _redirect_uri(provider: str) -> str:
     return f"{get_settings().api_base_url}/api/v1/auth/oauth/{provider}/callback"
 
 
+def _verifier_cookie(provider: str) -> dict[str, Any]:
+    """Holds the PKCE verifier while the browser is at the provider. Lax, as the
+    provider's redirect back is a cross-site navigation. `__Host-` stops another
+    subdomain from planting one; browsers accept it over https only."""
+    secure = get_settings().api_base_url.startswith("https://")
+    return {
+        "key": f"{'__Host-' if secure else ''}studio-oauth-{provider}",
+        "path": "/",
+        "secure": secure,
+        "httponly": True,
+        "samesite": "lax",
+    }
+
+
 def _login_page(error: str) -> RedirectResponse:
     """The browser is on its way to or from the provider, so an error must be a
     page, not an API response."""
@@ -92,14 +113,18 @@ def _login_page(error: str) -> RedirectResponse:
 
 
 def _start_oauth(
-    provider: str, client_id: str, build_url: Callable[[str, str, str], str]
+    provider: str, client_id: str, build_url: Callable[[str, str, str], str], client: str
 ) -> RedirectResponse:
     if not client_id:
         return _login_page("oauth_not_configured")
     code_verifier, code_challenge = generate_pkce_pair()
-    state = mint_oauth_state(provider, code_verifier)
+    state = mint_oauth_state(provider, code_challenge, client)
     url = build_url(_redirect_uri(provider), state, code_challenge)
-    return RedirectResponse(url, status_code=status.HTTP_302_FOUND)
+    response = RedirectResponse(url, status_code=status.HTTP_302_FOUND)
+    response.set_cookie(
+        value=code_verifier, max_age=OAUTH_STATE_TTL_SECONDS, **_verifier_cookie(provider)
+    )
+    return response
 
 
 async def _finish_oauth(
@@ -116,7 +141,9 @@ async def _finish_oauth(
     if not code:  # the user pressed Cancel: the provider sends `error` instead
         return _login_page("oauth_failed")
     try:
-        code_verifier = verify_oauth_state(provider, state)
+        cookie = _verifier_cookie(provider)
+        code_verifier = request.cookies.get(cookie["key"], "")
+        client = verify_oauth_state(provider, state, code_verifier)
         access_token = await exchange(code, _redirect_uri(provider), code_verifier)
         profile = await fetch_profile(access_token)
         user, password_removed = await find_or_create_oauth_user(session, provider, profile)
@@ -125,7 +152,12 @@ async def _finish_oauth(
 
     ua, ip = _client_meta(request)
     access, refresh, expires_in = await service.issue_token_pair(session, user.id, ua, ip)
-    values = {"access_token": access, "refresh_token": refresh, "expires_in": expires_in}
+    values = {
+        "access_token": access,
+        "refresh_token": refresh,
+        "expires_in": expires_in,
+        "client": client,
+    }
     if password_removed:
         values["password_removed"] = 1
         await audit(
@@ -133,15 +165,19 @@ async def _finish_oauth(
             payload={"provider": provider},
         )
     fragment = urlencode(values)
-    return RedirectResponse(
+    response = RedirectResponse(
         f"{get_settings().web_base_url}/oauth/callback#{fragment}",
         status_code=status.HTTP_302_FOUND,
     )
+    response.delete_cookie(**cookie)
+    return response
 
 
 @auth_router.get("/oauth/github/login")
-async def github_oauth_login() -> RedirectResponse:
-    return _start_oauth(GITHUB_PROVIDER, get_settings().github_client_id, build_authorize_url)
+async def github_oauth_login(client: OAuthClient = "") -> RedirectResponse:
+    return _start_oauth(
+        GITHUB_PROVIDER, get_settings().github_client_id, build_authorize_url, client
+    )
 
 
 @auth_router.get("/oauth/github/callback")
@@ -155,9 +191,9 @@ async def github_oauth_callback(
 
 
 @auth_router.get("/oauth/google/login")
-async def google_oauth_login() -> RedirectResponse:
+async def google_oauth_login(client: OAuthClient = "") -> RedirectResponse:
     return _start_oauth(
-        GOOGLE_PROVIDER, get_settings().google_client_id, build_google_authorize_url
+        GOOGLE_PROVIDER, get_settings().google_client_id, build_google_authorize_url, client
     )
 
 
