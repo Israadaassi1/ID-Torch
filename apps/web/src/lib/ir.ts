@@ -19,12 +19,20 @@ export type ModelIr = {
 };
 
 export type ParamKind = "int" | "float" | "bool" | "size" | "choice";
-export type ParamDef = { name: string; kind: ParamKind; required: boolean; choices?: string[] };
+export type ParamDef = {
+  name: string;
+  kind: ParamKind;
+  required: boolean;
+  choices?: string[];
+  /** A "bool" that PyTorch turns on when it is not given. */
+  onByDefault?: boolean;
+};
 export type LayerDef = { type: string; group: LayerGroup; params: ParamDef[] };
 export type LayerGroup = "Linear" | "Convolution" | "Normalization" | "Activation" | "Pooling" | "Sequence" | "Merge";
 
 const req = (name: string, kind: ParamKind): ParamDef => ({ name, kind, required: true });
 const opt = (name: string, kind: ParamKind): ParamDef => ({ name, kind, required: false });
+const on = (name: string): ParamDef => ({ ...opt(name, "bool"), onByDefault: true });
 
 /** Mirrors studio_ir.backbones: networks that start from ImageNet weights. */
 export const BACKBONE_LAYER_TYPE = "PretrainedBackbone";
@@ -38,7 +46,7 @@ export const BACKBONES: Record<
 };
 
 export const LAYERS: LayerDef[] = [
-  { type: "Linear", group: "Linear", params: [req("in_features", "int"), req("out_features", "int"), opt("bias", "bool")] },
+  { type: "Linear", group: "Linear", params: [req("in_features", "int"), req("out_features", "int"), on("bias")] },
   { type: "Flatten", group: "Linear", params: [opt("start_dim", "int")] },
   // `x[:, start:start+length]`; `dim` counts from the first non-batch axis.
   { type: "Slice", group: "Linear", params: [req("dim", "int"), req("start", "int"), req("length", "int")] },
@@ -53,7 +61,7 @@ export const LAYERS: LayerDef[] = [
       req("kernel_size", "int"),
       opt("stride", "int"),
       opt("padding", "int"),
-      opt("bias", "bool"),
+      on("bias"),
     ],
   },
   {
@@ -65,7 +73,7 @@ export const LAYERS: LayerDef[] = [
       req("kernel_size", "size"),
       opt("stride", "size"),
       opt("padding", "size"),
-      opt("bias", "bool"),
+      on("bias"),
     ],
   },
   {
@@ -78,7 +86,7 @@ export const LAYERS: LayerDef[] = [
       opt("stride", "size"),
       opt("padding", "size"),
       opt("output_padding", "size"),
-      opt("bias", "bool"),
+      on("bias"),
     ],
   },
   {
@@ -92,7 +100,7 @@ export const LAYERS: LayerDef[] = [
   { type: "BatchNorm2d", group: "Normalization", params: [req("num_features", "int")] },
   { type: "BatchNorm1d", group: "Normalization", params: [req("num_features", "int")] },
   { type: "LayerNorm", group: "Normalization", params: [req("normalized_shape", "int")] },
-  { type: "GroupNorm", group: "Normalization", params: [req("num_groups", "int"), req("num_channels", "int"), opt("affine", "bool")] },
+  { type: "GroupNorm", group: "Normalization", params: [req("num_groups", "int"), req("num_channels", "int"), on("affine")] },
   { type: "ReLU", group: "Activation", params: [] },
   { type: "Identity", group: "Activation", params: [] },
   { type: "LeakyReLU", group: "Activation", params: [opt("negative_slope", "float")] },

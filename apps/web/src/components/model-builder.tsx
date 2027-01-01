@@ -930,7 +930,7 @@ function ParamField({
         {label}
         <input
           type="checkbox"
-          checked={typeof value === "boolean" ? value : false}
+          checked={typeof value === "boolean" ? value : (def.onByDefault ?? false)}
           onChange={(e) => onChange(e.target.checked)}
           className="size-4 accent-primary"
         />
