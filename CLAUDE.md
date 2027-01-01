@@ -55,6 +55,7 @@ make test              # API tests in a container instead
 
 - A job kind is `queue.name`; the queue is `training`, `analysis` or `build`. Register with `@job_handler` and add new modules to `imports` in `jobs/celery_app.py`.
 - A dataset layout with its own trainer is one entry in `LAYOUT_TRAINERS` (`training/trainers.py`). Every route that starts training calls `check_fit` first.
+- A pretrained network is one entry in `BACKBONES` (`packages/ir/src/studio_ir/backbones.py`), one in `WEIGHTS` (`training/pretrained.py`) and one in `BACKBONES` in `apps/web/src/lib/ir.ts`. Generated model code never downloads weights.
 - A job kind that drives a row with a status needs an entry in `_OWNERS` in `jobs/abandoned.py`.
 - Handlers can run twice. Make them idempotent. Long handlers check `ctx.is_cancelled()`, and run blocking work with `ctx.run_in_thread` so that a cancel can stop it.
 

@@ -402,7 +402,7 @@ Building ID-Torch end to end meant working across machine learning, backend, fro
 - **Production deployment** is written and partly checked locally, but has never run on a real host.
 - **Training is CPU only** in the shipped image. Multi-GPU training is not built.
 - **Video** can be uploaded and ingested, but not trained on.
-- **Models train from scratch.** There are no pretrained weights to fine-tune.
+- **Only image classifiers start from pretrained weights** (ResNet-18 or ResNet-50, from ImageNet). The other templates train from scratch.
 
 Next steps are in the [remaining roadmap](docs/11-remaining-roadmap.md).
 

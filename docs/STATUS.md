@@ -1,6 +1,6 @@
 # Status
 
-State of the code on 2026-12-30. Paths are relative to the repository root. `api/` means `apps/api/src/studio_api/`.
+State of the code on 2026-12-31. Paths are relative to the repository root. `api/` means `apps/api/src/studio_api/`.
 
 The requirement-by-requirement history is in [11-remaining-roadmap.md](11-remaining-roadmap.md). Where it and this page disagree, check the code.
 
@@ -10,7 +10,7 @@ The requirement-by-requirement history is in [11-remaining-roadmap.md](11-remain
 |---|---|---|
 | Accounts and projects | Email and password, GitHub sign-in, roles, invitations (emailed when SMTP is set), per-project API keys, quotas, audit log | `api/auth/`, `api/projects/`, `api/quotas.py`, `api/audit/` |
 | Datasets | Upload, URL and torchvision sources; CSV, JSONL, zip, image, audio and video ingest; image masks and COCO boxes; profiling, charts with PNG export, splits, leakage check, AI report with its charts | `api/datasets/` |
-| Models | Templates; code editor; layer list and drag-and-drop canvas, with branches; AI code edit and project generation | `api/mlmodels/`, `packages/ir/` |
+| Models | Templates, two of them on pretrained ImageNet networks; code editor; layer list and drag-and-drop canvas, with branches; AI code edit and project generation | `api/mlmodels/`, `packages/ir/` |
 | Training | Tabular, image, text, audio, segmentation, detection and text-to-text trainers; pause, resume, stop, optional time limit, logs, metrics, live progress within an epoch, failure diagnosis | `api/training/` |
 | Experiments | Compare, natural-language search, reproduce, apply a suggested fix | `api/experiments/`, `api/runs/router.py` |
 | Hyperparameter search | Optuna sweeps on your own model with the real trainer, or on a built-in test network; search space, time and memory limits per trial, live trials, cancel, retry and promote, from the API and the Tune page | `api/hpo/`, `apps/web/src/app/(app)/p/[projectId]/tune/` |
@@ -94,7 +94,9 @@ Audio and video note: audio can be ingested and used for training. Video can onl
 
 | Gap | Where |
 |---|---|
-| Segmentation and detection train from scratch: no pretrained weights. The detector learns one box per grid cell. Explanations are refused. The prediction inspector shows the mask or the boxes on an image resized to the model's input; boxes under 25% confidence are left out. | `api/training/trainers.py`, `api/mlmodels/templates.py` |
+| A `PretrainedBackbone` layer takes colour images of at least 64 x 64. Unfrozen, it trains at the same learning rate as the other layers, so a low one is needed. Its full weights are stored with every checkpoint, frozen or not. A generated project (`train.py`) does not load the ImageNet weights: only the platform's own trainer does. | `packages/ir/src/studio_ir/backbones.py`, `api/training/pretrained.py` |
+| The first training with a pretrained network needs a worker that can reach `download.pytorch.org` and the address it redirects to (`download-r2.pytorch.org` on 2027-01-01). | `api/training/pretrained.py` |
+| The segmentation and detection templates train from scratch: no pretrained weights. The detector learns one box per grid cell. Explanations are refused. The prediction inspector shows the mask or the boxes on an image resized to the model's input; boxes under 25% confidence are left out. | `api/training/trainers.py`, `api/mlmodels/templates.py` |
 | Text-to-text models use whole words, no subwords, and greedy answers, no beam search. They need a CSV, not JSONL. Explanations and project generation are refused, and deployed endpoints take and return tensors. The template at its default length of 32 reached 86% exact match on a test task with 3 to 12 words; longer texts were not tried. | `api/training/trainers.py`, `api/training/seq2seq_text.py` |
 | Attention layers do not know word order. A hand-built text-to-text model needs a layer that mixes positions on its source side, as the template's `src_pos` does. | `api/mlmodels/templates.py` (`seq2seq_transformer`) |
 | The self-host zip and the TorchServe archive answer 500, not 422, to a token id beyond the smaller of two vocabularies. The template gives both the same size. | `api/deploy/bundle.py` |
@@ -110,7 +112,7 @@ These were deferred in [11-remaining-roadmap.md](11-remaining-roadmap.md) sectio
 - TensorRT export.
 - A permanent container per endpoint with its own scaling and metrics. In production each served model does get its own sandbox container, started on demand.
 - Training on video.
-- Pretrained backbones and fine-tuning.
+- Pretrained weights other than ImageNet ResNet-18 and ResNet-50, and for anything but images.
 - Google sign-in. Only GitHub is implemented (`api/auth/oauth.py`).
 - Hugging Face dataset ids as a source (`api/datasets/fetch.py`).
 
