@@ -317,7 +317,7 @@ def _signed(*, issued_in: int, lives: int, **claims: str) -> str:
 def test_an_access_token_stamped_slightly_ahead_is_accepted() -> None:
     user_id = uuid.uuid4()
     token = _signed(issued_in=5, lives=900, sub=str(user_id), typ="access")
-    assert tokens.verify_access_token(token) == user_id
+    assert tokens.verify_access_token(token) == (user_id, 0)  # no epoch: an older token
 
 
 def test_an_oauth_state_stamped_slightly_ahead_is_accepted() -> None:

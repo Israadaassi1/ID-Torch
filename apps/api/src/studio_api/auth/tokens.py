@@ -12,7 +12,7 @@ from studio_api.settings import get_settings
 OAUTH_STATE_TTL_SECONDS = 10 * 60
 
 
-def mint_access_token(user_id: uuid.UUID) -> tuple[str, int]:
+def mint_access_token(user_id: uuid.UUID, epoch: int) -> tuple[str, int]:
     """Returns (token, expires_in_seconds)."""
     settings = get_settings()
     now = datetime.now(UTC)
@@ -22,13 +22,15 @@ def mint_access_token(user_id: uuid.UUID) -> tuple[str, int]:
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(seconds=ttl)).timestamp()),
         "typ": "access",
+        "epoch": epoch,
     }
     token = jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
     return token, ttl
 
 
-def verify_access_token(token: str) -> uuid.UUID:
-    """Returns the user id or raises an ApiError with a stable code."""
+def verify_access_token(token: str) -> tuple[uuid.UUID, int]:
+    """Returns the user id and the session epoch, or raises an ApiError with a
+    stable code. The caller compares the epoch with the user's (auth/deps.py)."""
     settings = get_settings()
     try:
         payload = jwt.decode(
@@ -44,7 +46,7 @@ def verify_access_token(token: str) -> uuid.UUID:
         raise ApiError("auth.invalid_token", "Access token is invalid.", status=401) from exc
     if payload.get("typ") != "access":
         raise ApiError("auth.invalid_token", "Wrong token type.", status=401)
-    return uuid.UUID(payload["sub"])
+    return uuid.UUID(payload["sub"]), payload.get("epoch", 0)  # older tokens have none
 
 
 def mint_oauth_state(provider: str, code_verifier: str) -> str:

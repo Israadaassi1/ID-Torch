@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api.audit.service import audit
 from studio_api.auth import service
 from studio_api.auth.deps import CurrentUser
 from studio_api.auth.oauth import (
@@ -118,15 +119,20 @@ async def _finish_oauth(
         code_verifier = verify_oauth_state(provider, state)
         access_token = await exchange(code, _redirect_uri(provider), code_verifier)
         profile = await fetch_profile(access_token)
-        user = await find_or_create_oauth_user(session, provider, profile)
+        user, password_removed = await find_or_create_oauth_user(session, provider, profile)
     except (ApiError, httpx.HTTPError):
         return _login_page("oauth_failed")
 
     ua, ip = _client_meta(request)
     access, refresh, expires_in = await service.issue_token_pair(session, user.id, ua, ip)
-    fragment = urlencode(
-        {"access_token": access, "refresh_token": refresh, "expires_in": expires_in}
-    )
+    values = {"access_token": access, "refresh_token": refresh, "expires_in": expires_in}
+    if password_removed:
+        values["password_removed"] = 1
+        await audit(
+            session, "auth.unverified_password_removed", actor_id=user.id, ip=ip, user_agent=ua,
+            payload={"provider": provider},
+        )
+    fragment = urlencode(values)
     return RedirectResponse(
         f"{get_settings().web_base_url}/oauth/callback#{fragment}",
         status_code=status.HTTP_302_FOUND,

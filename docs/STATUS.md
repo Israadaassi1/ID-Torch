@@ -44,7 +44,8 @@ Audio and video note: audio can be ingested and used for training. Video can onl
 | An open WebSocket keeps its access for up to a minute after its API key is revoked, its user removed from the project, or the project deleted. | `api/realtime/router.py` (`_watch_access`) |
 | An API key of a project admin can change the project's quotas. | `api/projects/router.py` (`update_project_settings`) |
 | A stolen refresh token used within the grace window (10 s after rotation) is accepted and not flagged at once. | `api/auth/service.py` (`_within_grace`) |
-| Registering does not check that the email belongs to you. Someone who registers your address first keeps their password on the account after you sign in to it with GitHub or Google. | `api/auth/service.py` (`register_user`), `api/auth/oauth.py` (`_link_or_create`) |
+| Registering does not check that the email belongs to you, so someone can use your address until you sign in with GitHub or Google. That first sign-in removes their password, sessions and API keys. Projects they made, those projects' members and their endpoint keys stay. Accounts linked before this was added (2027-01-01) keep their password. | `api/auth/service.py` (`drop_unverified_access`) |
+| There is no way to set or reset a password. An account whose password was removed signs in with GitHub or Google only. | `api/auth/` |
 | The `state` of a GitHub or Google sign-in is signed but not tied to the browser that started it, and the PKCE verifier can be read from it. Someone could make you finish a sign-in to their account. | `api/auth/tokens.py` (`mint_oauth_state`) |
 | The grace window is measured with the API host's clock. | `api/auth/service.py` (`_now`) |
 

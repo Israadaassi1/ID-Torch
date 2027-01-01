@@ -25,7 +25,7 @@ from studio_api.auth.passwords import hash_password, verify_password
 from studio_api.auth.tokens import mint_access_token
 from studio_api.errors import ApiError
 from studio_api.ids import uuid7
-from studio_api.models import RefreshToken, User
+from studio_api.models import ApiKey, RefreshToken, User
 from studio_api.settings import get_settings
 
 REFRESH_PREFIX = "psr_"  # helps ops identify leaked tokens
@@ -76,7 +76,30 @@ async def authenticate(
             payload={"email": email, "reason": "bad_password"},
         )
         raise ApiError("auth.invalid_credentials", "Invalid email or password.", 401)
+    # Held until the tokens are saved, so a password removed meanwhile
+    # (drop_unverified_access) either stops this login or ends its session.
+    current = await session.scalar(
+        select(User.password_hash).where(User.id == user.id).with_for_update(read=True)
+    )
+    if current != user.password_hash:
+        raise ApiError("auth.invalid_credentials", "Invalid email or password.", 401)
     return user
+
+
+async def drop_unverified_access(session: AsyncSession, user: User) -> None:
+    """Removes the password of an account whose email was never verified, and
+    everything obtained with it: sessions, access tokens, sockets and API keys.
+    Whoever set it may not be the owner of the address. The caller holds the
+    user's row lock and commits."""
+    user.password_hash = None
+    user.session_epoch += 1
+    await session.flush()
+    for credential in (RefreshToken, ApiKey):
+        await session.execute(
+            update(credential)
+            .where(credential.user_id == user.id, credential.revoked_at.is_(None))
+            .values(revoked_at=_now())
+        )
 
 
 async def issue_token_pair(
@@ -88,6 +111,7 @@ async def issue_token_pair(
 ) -> tuple[str, str, int]:
     """Returns (access_token, refresh_token_plain, access_expires_in)."""
     settings = get_settings()
+    epoch = await session.scalar(select(User.session_epoch).where(User.id == user_id))
     plain = REFRESH_PREFIX + secrets.token_urlsafe(48)
     row = RefreshToken(
         user_id=user_id,
@@ -99,7 +123,7 @@ async def issue_token_pair(
     )
     session.add(row)
     await session.commit()
-    access, expires_in = mint_access_token(user_id)
+    access, expires_in = mint_access_token(user_id, epoch or 0)
     return access, plain, expires_in
 
 
@@ -151,7 +175,11 @@ async def rotate_refresh_token(
         raise ApiError("auth.invalid_token", "Refresh token is invalid.", 401)
 
     await _lock_family(session, row.family_id)
-    # Read again: whoever held the lock may have revoked it.
+    # Waits for drop_unverified_access, or makes it wait for the new token.
+    await session.execute(
+        select(User.id).where(User.id == row.user_id).with_for_update(read=True)
+    )
+    # Read again: whoever held a lock may have revoked it.
     row = (await session.scalars(query.execution_options(populate_existing=True))).one()
     reused = row.revoked_at is not None
 

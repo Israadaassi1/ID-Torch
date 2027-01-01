@@ -4,7 +4,7 @@
 >
 > **Today:**
 > - Access tokens are HS256, 15 minutes; refresh tokens rotate with reuse detection (a token rotated in the last 10 s is still accepted, so a stolen one used in that window is not flagged at once). Logout revokes the family. They travel in the JSON body, not a cookie.
-> - Sign-in: password (argon2id), and GitHub and Google OAuth with PKCE. No breach-list check, and a new account's email is not verified.
+> - Sign-in: password (argon2id), and GitHub and Google OAuth with PKCE. No breach-list check, and a new account's email is not verified; the first GitHub or Google sign-in to it removes the password, sessions and API keys made before.
 > - API keys: `psa_` prefix, SHA-256 at rest, sent as `Authorization: Bearer`, limited to one project. No permission sets. Endpoint keys: `pse_`, sent as `X-Endpoint-Key`.
 > - The default sandbox mode (`subprocess`, also used by the dev compose stack) has no isolation. The production stack uses `broker` mode: the controls of `container` mode, started by a small service that alone holds the Docker socket (`sandbox_broker.py`). Neither has GPU, a disk quota, a training wall-clock limit or a metrics socket; gVisor is optional and untested.
 > - The URL and Hugging Face dataset sources connect only to public addresses, checked on every redirect (`safe_http.py`).

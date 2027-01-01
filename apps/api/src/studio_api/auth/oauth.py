@@ -5,7 +5,9 @@ written against the providers' own endpoints.
 Not a separate identity from password auth: a sign-in links to an existing
 account by verified email if one exists (the provider vouches for the address),
 so a user who registered with a password and later uses "Continue with GitHub"
-on the same address gets one account, not two. Once linked, the provider's own
+on the same address gets one account, not two. Registering does not verify the
+email, so the first link removes the password and ends its sessions: someone
+else may have registered the address. Once linked, the provider's own
 id finds the account, so a changed email does not matter."""
 
 import base64
@@ -19,6 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from studio_api.auth.service import drop_unverified_access
 from studio_api.errors import ApiError
 from studio_api.models import OAuthIdentity, User
 from studio_api.settings import get_settings
@@ -183,32 +186,43 @@ async def fetch_google_profile(access_token: str) -> dict[str, Any]:
     }
 
 
-async def _link_or_create(session: AsyncSession, provider: str, profile: dict[str, Any]) -> User:
+async def _link_or_create(
+    session: AsyncSession, provider: str, profile: dict[str, Any]
+) -> tuple[User, bool]:
     identity = await session.get(OAuthIdentity, (provider, profile["id"]))
     if identity is not None:
         linked = await session.get(User, identity.user_id)
         if linked is None or linked.deleted_at is not None:
             raise ApiError("auth.oauth_failed", "This account no longer exists.", 403)
-        return linked
+        return linked, False
 
     user: User | None = await session.scalar(
-        select(User).where(User.email == profile["email"], User.deleted_at.is_(None))
+        select(User)
+        .where(User.email == profile["email"], User.deleted_at.is_(None))
+        .with_for_update()
     )
+    password_removed = False
     if user is None:
         user = User(
             email=profile["email"], name=profile["name"][:120], avatar_url=profile["avatar_url"]
         )
         session.add(user)
         await session.flush()
+    elif user.password_hash is not None and not await session.scalar(
+        select(OAuthIdentity.subject).where(OAuthIdentity.user_id == user.id).limit(1)
+    ):
+        await drop_unverified_access(session, user)
+        password_removed = True
     session.add(OAuthIdentity(provider=provider, subject=profile["id"], user_id=user.id))
     await session.commit()
     await session.refresh(user)
-    return user
+    return user, password_removed
 
 
 async def find_or_create_oauth_user(
     session: AsyncSession, provider: str, profile: dict[str, Any]
-) -> User:
+) -> tuple[User, bool]:
+    """The user, and whether this sign-in removed an unverified password."""
     for _ in range(3):  # at most two clashes: on the new email, then on the new link
         try:
             return await _link_or_create(session, provider, profile)
