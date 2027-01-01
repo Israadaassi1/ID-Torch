@@ -1,4 +1,5 @@
-from typing import Annotated
+from collections.abc import Awaitable, Callable
+from typing import Annotated, Any
 from urllib.parse import urlencode
 
 import httpx
@@ -9,14 +10,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from studio_api.auth import service
 from studio_api.auth.deps import CurrentUser
 from studio_api.auth.oauth import (
-    PROVIDER as GITHUB_PROVIDER,
-)
-from studio_api.auth.oauth import (
+    GOOGLE_PROVIDER,
     build_authorize_url,
+    build_google_authorize_url,
     exchange_code_for_token,
+    exchange_google_code,
     fetch_github_profile,
+    fetch_google_profile,
     find_or_create_oauth_user,
     generate_pkce_pair,
+)
+from studio_api.auth.oauth import (
+    PROVIDER as GITHUB_PROVIDER,
 )
 from studio_api.auth.schemas import (
     LoginRequest,
@@ -73,40 +78,49 @@ async def logout(body: RefreshRequest, session: Session) -> None:
     await service.revoke_refresh_token(session, body.refresh_token)
 
 
-def _github_redirect_uri() -> str:
-    return f"{get_settings().api_base_url}/api/v1/auth/oauth/github/callback"
+def _redirect_uri(provider: str) -> str:
+    return f"{get_settings().api_base_url}/api/v1/auth/oauth/{provider}/callback"
 
 
-@auth_router.get("/oauth/github/login")
-async def github_oauth_login() -> RedirectResponse:
-    settings = get_settings()
-    if not settings.github_client_id:
-        raise ApiError("auth.oauth_not_configured", "GitHub sign-in is not configured.", 503)
+def _login_page(error: str) -> RedirectResponse:
+    """The browser is on its way to or from the provider, so an error must be a
+    page, not an API response."""
+    return RedirectResponse(
+        f"{get_settings().web_base_url}/login?error={error}", status_code=status.HTTP_302_FOUND
+    )
+
+
+def _start_oauth(
+    provider: str, client_id: str, build_url: Callable[[str, str, str], str]
+) -> RedirectResponse:
+    if not client_id:
+        return _login_page("oauth_not_configured")
     code_verifier, code_challenge = generate_pkce_pair()
-    state = mint_oauth_state(GITHUB_PROVIDER, code_verifier)
-    url = build_authorize_url(_github_redirect_uri(), state, code_challenge)
+    state = mint_oauth_state(provider, code_verifier)
+    url = build_url(_redirect_uri(provider), state, code_challenge)
     return RedirectResponse(url, status_code=status.HTTP_302_FOUND)
 
 
-@auth_router.get("/oauth/github/callback")
-async def github_oauth_callback(
-    code: str, state: str, request: Request, session: Session
+async def _finish_oauth(
+    provider: str,
+    code: str,
+    state: str,
+    request: Request,
+    session: AsyncSession,
+    exchange: Callable[[str, str, str], Awaitable[str]],
+    fetch_profile: Callable[[str], Awaitable[dict[str, Any]]],
 ) -> RedirectResponse:
     """Hands tokens to the SPA via the redirect URL's fragment (never sent
-    to a server, never in a Referer header) rather than a JSON response —
-    the browser is mid-redirect from GitHub and must land on a page, not an
-    API response."""
-    settings = get_settings()
-    login_page = f"{settings.web_base_url}/login"
+    to a server, never in a Referer header)."""
+    if not code:  # the user pressed Cancel: the provider sends `error` instead
+        return _login_page("oauth_failed")
     try:
-        code_verifier = verify_oauth_state(GITHUB_PROVIDER, state)
-        access_token = await exchange_code_for_token(code, _github_redirect_uri(), code_verifier)
-        profile = await fetch_github_profile(access_token)
-        user = await find_or_create_oauth_user(session, GITHUB_PROVIDER, profile)
+        code_verifier = verify_oauth_state(provider, state)
+        access_token = await exchange(code, _redirect_uri(provider), code_verifier)
+        profile = await fetch_profile(access_token)
+        user = await find_or_create_oauth_user(session, provider, profile)
     except (ApiError, httpx.HTTPError):
-        return RedirectResponse(
-            f"{login_page}?error=oauth_failed", status_code=status.HTTP_302_FOUND
-        )
+        return _login_page("oauth_failed")
 
     ua, ip = _client_meta(request)
     access, refresh, expires_in = await service.issue_token_pair(session, user.id, ua, ip)
@@ -114,7 +128,40 @@ async def github_oauth_callback(
         {"access_token": access, "refresh_token": refresh, "expires_in": expires_in}
     )
     return RedirectResponse(
-        f"{settings.web_base_url}/oauth/callback#{fragment}", status_code=status.HTTP_302_FOUND
+        f"{get_settings().web_base_url}/oauth/callback#{fragment}",
+        status_code=status.HTTP_302_FOUND,
+    )
+
+
+@auth_router.get("/oauth/github/login")
+async def github_oauth_login() -> RedirectResponse:
+    return _start_oauth(GITHUB_PROVIDER, get_settings().github_client_id, build_authorize_url)
+
+
+@auth_router.get("/oauth/github/callback")
+async def github_oauth_callback(
+    request: Request, session: Session, code: str = "", state: str = ""
+) -> RedirectResponse:
+    return await _finish_oauth(
+        GITHUB_PROVIDER, code, state, request, session,
+        exchange_code_for_token, fetch_github_profile,
+    )
+
+
+@auth_router.get("/oauth/google/login")
+async def google_oauth_login() -> RedirectResponse:
+    return _start_oauth(
+        GOOGLE_PROVIDER, get_settings().google_client_id, build_google_authorize_url
+    )
+
+
+@auth_router.get("/oauth/google/callback")
+async def google_oauth_callback(
+    request: Request, session: Session, code: str = "", state: str = ""
+) -> RedirectResponse:
+    return await _finish_oauth(
+        GOOGLE_PROVIDER, code, state, request, session,
+        exchange_google_code, fetch_google_profile,
     )
 
 

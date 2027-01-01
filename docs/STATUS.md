@@ -8,7 +8,7 @@ The requirement-by-requirement history is in [11-remaining-roadmap.md](11-remain
 
 | Area | What works | Where |
 |---|---|---|
-| Accounts and projects | Email and password, GitHub sign-in, roles, invitations (emailed when SMTP is set), per-project API keys, quotas, audit log | `api/auth/`, `api/projects/`, `api/quotas.py`, `api/audit/` |
+| Accounts and projects | Email and password, GitHub and Google sign-in, roles, invitations (emailed when SMTP is set), per-project API keys, quotas, audit log | `api/auth/`, `api/projects/`, `api/quotas.py`, `api/audit/` |
 | Datasets | Upload, URL, Hugging Face and torchvision sources; CSV, JSONL, zip, image, audio and video ingest; image masks and COCO boxes; profiling, charts with PNG export, splits, leakage check, AI report with its charts | `api/datasets/` |
 | Models | Templates, two of them on pretrained ImageNet networks; code editor; layer list and drag-and-drop canvas, with branches; AI code edit and project generation | `api/mlmodels/`, `packages/ir/` |
 | Training | Tabular, image, text, audio, segmentation, detection and text-to-text trainers; pause, resume, stop, optional time limit, logs, metrics, live progress within an epoch, failure diagnosis | `api/training/` |
@@ -44,6 +44,8 @@ Audio and video note: audio can be ingested and used for training. Video can onl
 | An open WebSocket keeps its access for up to a minute after its API key is revoked, its user removed from the project, or the project deleted. | `api/realtime/router.py` (`_watch_access`) |
 | An API key of a project admin can change the project's quotas. | `api/projects/router.py` (`update_project_settings`) |
 | A stolen refresh token used within the grace window (10 s after rotation) is accepted and not flagged at once. | `api/auth/service.py` (`_within_grace`) |
+| Registering does not check that the email belongs to you. Someone who registers your address first keeps their password on the account after you sign in to it with GitHub or Google. | `api/auth/service.py` (`register_user`), `api/auth/oauth.py` (`_link_or_create`) |
+| The `state` of a GitHub or Google sign-in is signed but not tied to the browser that started it, and the PKCE verifier can be read from it. Someone could make you finish a sign-in to their account. | `api/auth/tokens.py` (`mint_oauth_state`) |
 | The grace window is measured with the API host's clock. | `api/auth/service.py` (`_now`) |
 
 ### Tuning
@@ -114,7 +116,6 @@ These were deferred in [11-remaining-roadmap.md](11-remaining-roadmap.md) sectio
 - A permanent container per endpoint with its own scaling and metrics. In production each served model does get its own sandbox container, started on demand.
 - Training on video.
 - Pretrained weights other than ImageNet ResNet-18 and ResNet-50, and for anything but images.
-- Google sign-in. Only GitHub is implemented (`api/auth/oauth.py`).
 - Private and gated Hugging Face datasets, and importing models from Hugging Face.
 
 ### Deployment tier
@@ -138,6 +139,7 @@ The production tier is **single-host only**. The Ansible roles, nginx config and
 
 - On 2026-12-31 all of CI passed on GitHub for the first time, on `main` at `839213a`: the API tests, the container sandbox tests, the web job and the browser test. The images were built and published. Before that, the API tests passed on Linux (Ubuntu under WSL, CPU PyTorch), and training, deployment and explanations ran in real Docker containers, both directly and through the sandbox broker with the settings of `compose.prod.yaml`. The whole `compose.prod.yaml` stack, with freshly built images behind the project's nginx config and a self-signed certificate, took a segmentation and a seq2seq model from upload to prediction in a browser. Not exercised: a real server, a GPU, and the canvas on a real touch device.
 - **The AI features have not been run against the real Anthropic API.** The assistant, AI dataset reports, failure diagnosis by the model, code editing and project generation are tested only with stand-in responses; no API key was available. The model ids in `api/agent/llm_client.py` (`DEFAULT_MODEL`, `CHEAP_MODEL`) are on Anthropic's model list as of December 2026, but no request has been sent with them. Verify by setting `STUDIO_ANTHROPIC_API_KEY`, sending the assistant a message that needs a plan, approving it, and requesting a dataset report.
+- **Google sign-in has not been run against Google.** It is tested with stand-in responses; no client id was available. Verify by creating an OAuth client in the Google Cloud console with the redirect address `<STUDIO_API_BASE_URL>/api/v1/auth/oauth/google/callback`, setting `STUDIO_GOOGLE_CLIENT_ID` and `STUDIO_GOOGLE_CLIENT_SECRET`, and signing in.
 - The TorchServe archive has not been run in a real TorchServe. Its handler is tested with a stand-in context (`apps/api/tests/test_mar.py`). Verify by serving a built `.mar` and sending good and bad input.
 - `docker compose -f infra/compose.dev.yaml watch web` has not been checked on Linux. Verify by editing a file under `apps/web/src` while it runs.
 - Performance targets have not been measured. Verify with the k6 scripts in [load/](../load/README.md) against a deployed API.

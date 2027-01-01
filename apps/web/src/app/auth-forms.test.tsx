@@ -6,10 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const login = vi.hoisted(() => vi.fn());
 const register = vi.hoisted(() => vi.fn());
+const query = vi.hoisted(() => ({ value: "" }));
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn() }),
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => new URLSearchParams(query.value),
 }));
 vi.mock("@/lib/auth-store", () => ({
   API_URL: "",
@@ -21,6 +22,7 @@ import RegisterPage from "./register/page";
 
 let root: Root | undefined;
 beforeEach(() => {
+  query.value = "";
   login.mockReset().mockRejectedValue(new Error("Wrong password."));
   register.mockReset().mockRejectedValue(new Error("Taken."));
 });
@@ -95,5 +97,28 @@ describe.each([
     await act(async () => {});
     expect(call().mock.calls).toEqual([sent]);
     expect(field("password").value).toBe(typed.password);
+  });
+
+  it("offers Google and GitHub", () => {
+    const links = [...serve(page).querySelectorAll<HTMLAnchorElement>('a[href*="/oauth/"]')];
+    expect(links.map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
+      ["Continue with Google", "/api/v1/auth/oauth/google/login"],
+      ["Continue with GitHub", "/api/v1/auth/oauth/github/login"],
+    ]);
+  });
+});
+
+describe("coming back from a provider", () => {
+  it.each([
+    ["oauth_failed", /didn.t work/],
+    ["oauth_not_configured", /not set up on this server/],
+  ])("explains %s", (code, message) => {
+    query.value = `error=${code}`;
+    expect(serve(<LoginPage />).textContent).toMatch(message);
+  });
+
+  it("ignores an unknown error", () => {
+    query.value = "error=constructor";
+    expect(serve(<LoginPage />).textContent).not.toMatch(/sign-in/);
   });
 });

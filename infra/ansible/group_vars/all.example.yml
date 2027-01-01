@@ -38,6 +38,8 @@ studio_env:
   # STUDIO_SMTP_FROM: noreply@example.com
   # STUDIO_GITHUB_CLIENT_ID: ""
   # STUDIO_GITHUB_CLIENT_SECRET: "{{ vault_github_client_secret }}"
+  # STUDIO_GOOGLE_CLIENT_ID: ""
+  # STUDIO_GOOGLE_CLIENT_SECRET: "{{ vault_google_client_secret }}"
   # STUDIO_SENTRY_DSN: "{{ vault_sentry_dsn }}"
   # STUDIO_OTEL_EXPORTER_ENDPOINT: http://collector.internal:4318/v1/traces
 

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Sign in with Google, next to GitHub. Set `STUDIO_GOOGLE_CLIENT_ID` and `STUDIO_GOOGLE_CLIENT_SECRET`; the redirect address to register with Google is `<STUDIO_API_BASE_URL>/api/v1/auth/oauth/google/callback`. It has not been tried against Google yet.
+- One account can be linked to both GitHub and Google, and stays linked when the email changes there. Links moved from `users` to a new table, `oauth_identities`; the migration copies them. **The previous release does not run on the new schema**: to roll back, run `alembic downgrade e5b2f08a6c31` with this release before switching.
+- Cancelling at GitHub, or using a provider that is not set up, returns you to the sign-in page with a message. Both used to show raw JSON.
 - Datasets can be imported from Hugging Face by name or link: images, audio and text with classes, translations and tables. Only public datasets. The worker needs to reach `datasets-server.huggingface.co` and `huggingface.co`, which redirects to its download servers. New dependency: `pyarrow`.
 - The built-in MNIST, FashionMNIST and KMNIST datasets import again. Each has 60,000 images, and ingest refused archives of more than 50,000 files. The limit is now 100,000, for uploads too.
 - The builder shows `bias` and `affine` as on when they are not set, which is what PyTorch does. It showed them as off.

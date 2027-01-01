@@ -25,6 +25,8 @@ os.environ.update(
         "STUDIO_SMTP_PASSWORD": "",
         "STUDIO_GITHUB_CLIENT_ID": "",
         "STUDIO_GITHUB_CLIENT_SECRET": "",
+        "STUDIO_GOOGLE_CLIENT_ID": "",
+        "STUDIO_GOOGLE_CLIENT_SECRET": "",
         "STUDIO_SENTRY_DSN": "",
         "STUDIO_OTEL_EXPORTER_ENDPOINT": "",
         "STUDIO_SANDBOX_MODE": "subprocess",  # container tests opt in themselves

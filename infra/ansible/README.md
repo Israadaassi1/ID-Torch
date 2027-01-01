@@ -67,7 +67,7 @@ Every variable in `.env` reaches `api`, `worker`, `beat` and `migrate`, so any
 | `STUDIO_CORS_ORIGINS`, `STUDIO_WEB_BASE_URL`, `STUDIO_API_BASE_URL`, `STUDIO_S3_PUBLIC_ENDPOINT` | Required, no default. |
 | `STUDIO_S3_ACCESS_KEY` | Defaults to `studio`. |
 | `ENV`, `DEBUG`, `CELERY_EAGER`, `FETCH_ALLOW_PRIVATE_HOSTS`, `DATABASE_URL`, `REDIS_URL`, `S3_ENDPOINT` | Fixed in `compose.prod.yaml`; `.env` cannot override them. |
-| Anthropic, SMTP, GitHub OAuth, Sentry, OTel | Optional. Off while unset. |
+| Anthropic, SMTP, GitHub and Google sign-in, Sentry, OTel | Optional. Off while unset. |
 | Token lifetimes, rate limits, timeouts, `SANDBOX_*` | Optional. `settings.py` defaults apply. |
 
 **Sandbox.** User and AI-generated code runs in throwaway containers without

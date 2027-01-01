@@ -229,24 +229,95 @@
      "auth"
     ],
     "summary": "Github Oauth Callback",
-    "description": "Hands tokens to the SPA via the redirect URL's fragment (never sent\nto a server, never in a Referer header) rather than a JSON response \u2014\nthe browser is mid-redirect from GitHub and must land on a page, not an\nAPI response.",
     "operationId": "github_oauth_callback_api_v1_auth_oauth_github_callback_get",
     "parameters": [
      {
       "name": "code",
       "in": "query",
-      "required": true,
+      "required": false,
       "schema": {
        "type": "string",
+       "default": "",
        "title": "Code"
       }
      },
      {
       "name": "state",
       "in": "query",
-      "required": true,
+      "required": false,
       "schema": {
        "type": "string",
+       "default": "",
+       "title": "State"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/auth/oauth/google/login": {
+   "get": {
+    "tags": [
+     "auth"
+    ],
+    "summary": "Google Oauth Login",
+    "operationId": "google_oauth_login_api_v1_auth_oauth_google_login_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/auth/oauth/google/callback": {
+   "get": {
+    "tags": [
+     "auth"
+    ],
+    "summary": "Google Oauth Callback",
+    "operationId": "google_oauth_callback_api_v1_auth_oauth_google_callback_get",
+    "parameters": [
+     {
+      "name": "code",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "default": "",
+       "title": "Code"
+      }
+     },
+     {
+      "name": "state",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "default": "",
        "title": "State"
       }
      }

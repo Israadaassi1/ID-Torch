@@ -47,7 +47,7 @@ A model usually crosses five or six disconnected tools on its way to production:
 | AI assistants change things on their own | The assistant's changes wait for approval. In the production stack, its code runs in an isolated container. |
 
 <p align="center">
-  <img src="docs/assets/stats.svg" alt="130 API operations, more than 1,750 automated tests, 40 database tables, 36 agent tools, 3 sandbox modes" width="100%">
+  <img src="docs/assets/stats.svg" alt="133 API operations, more than 1,750 automated tests, 41 database tables, 36 agent tools, 3 sandbox modes" width="100%">
 </p>
 
 ## What it does

@@ -25,6 +25,8 @@ EMPTY = (
     "smtp_password",
     "github_client_id",
     "github_client_secret",
+    "google_client_id",
+    "google_client_secret",
     "sentry_dsn",
     "otel_exporter_endpoint",
     "s3_public_endpoint",

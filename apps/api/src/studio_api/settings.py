@@ -128,12 +128,14 @@ class Settings(BaseSettings):
     # normally the web client builds these from window.location.origin.
     web_base_url: str = "http://localhost:3000"
 
-    # OAuth (FR-1.1, docs/08-security.md §3). An empty github_client_id means
-    # "not configured" — same degrade-mode philosophy as the other optional
+    # OAuth (FR-1.1, docs/08-security.md §3). An empty client id means that
+    # provider is "not configured" — same degrade-mode philosophy as the other optional
     # integrations above: email/password auth keeps working without it.
     github_client_id: str = ""
     github_client_secret: str = ""
-    # The API's own public origin, for the redirect_uri GitHub calls back —
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    # The API's own public origin, for the redirect_uri the provider calls back —
     # distinct from web_base_url, which is where the *browser* ends up after.
     api_base_url: str = "http://localhost:8000"
 

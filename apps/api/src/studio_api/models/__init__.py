@@ -61,7 +61,7 @@ from studio_api.models.run import (
     RunMetric,
     RunStatus,
 )
-from studio_api.models.user import ApiKey, RefreshToken, User
+from studio_api.models.user import ApiKey, OAuthIdentity, RefreshToken, User
 
 __all__ = [
     "ActivityEvent",
@@ -123,6 +123,7 @@ __all__ = [
     "VersionStatus",
     "Project",
     "ProjectMember",
+    "OAuthIdentity",
     "RefreshToken",
     "RegistryModel",
     "RegistryVersion",

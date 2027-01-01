@@ -5,7 +5,7 @@ import { useEffect } from "react";
 
 import { useAuth } from "@/lib/auth-store";
 
-/** Lands here after the GitHub OAuth redirect (FR-1.1). The backend hands
+/** Lands here after the GitHub or Google redirect (FR-1.1). The backend hands
  * tokens back in the URL fragment (never sent to a server, never in a
  * Referer header) rather than a query string — read it once, start the
  * session, then leave no trace of the tokens in the visible URL or history
