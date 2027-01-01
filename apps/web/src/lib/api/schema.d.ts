@@ -130,14 +130,42 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Github Oauth Callback
-         * @description Hands tokens to the SPA via the redirect URL's fragment (never sent
-         *     to a server, never in a Referer header) rather than a JSON response —
-         *     the browser is mid-redirect from GitHub and must land on a page, not an
-         *     API response.
-         */
+        /** Github Oauth Callback */
         get: operations["github_oauth_callback_api_v1_auth_oauth_github_callback_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/oauth/google/login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Google Oauth Login */
+        get: operations["google_oauth_login_api_v1_auth_oauth_google_login_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/oauth/google/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Google Oauth Callback */
+        get: operations["google_oauth_callback_api_v1_auth_oauth_google_callback_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4107,9 +4135,61 @@ export interface operations {
     };
     github_oauth_callback_api_v1_auth_oauth_github_callback_get: {
         parameters: {
-            query: {
-                code: string;
-                state: string;
+            query?: {
+                code?: string;
+                state?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    google_oauth_login_api_v1_auth_oauth_google_login_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    google_oauth_callback_api_v1_auth_oauth_google_callback_get: {
+        parameters: {
+            query?: {
+                code?: string;
+                state?: string;
             };
             header?: never;
             path?: never;

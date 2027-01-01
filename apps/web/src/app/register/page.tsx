@@ -5,8 +5,9 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
 
+import { OAuthButtons } from "@/components/oauth-buttons";
 import { Button, Card, ErrorText, Input } from "@/components/ui";
-import { API_URL, useAuth } from "@/lib/auth-store";
+import { useAuth } from "@/lib/auth-store";
 import { keepTyped } from "@/lib/keep-typed";
 import { safeNextPath } from "@/lib/team";
 
@@ -86,17 +87,7 @@ function RegisterForm() {
               {busy ? "Creating…" : "Create account"}
             </Button>
           </form>
-          <div className="my-4 flex items-center gap-2 text-xs text-fg-muted">
-            <span className="h-px flex-1 bg-white/10" />
-            or
-            <span className="h-px flex-1 bg-white/10" />
-          </div>
-          <a
-            href={`${API_URL}/api/v1/auth/oauth/github/login`}
-            className="flex items-center justify-center gap-2 rounded-lg border border-white/10 bg-elevated px-4 py-2.5 text-sm text-fg hover:bg-white/5"
-          >
-            Continue with GitHub
-          </a>
+          <OAuthButtons />
         </Card>
         <p className="mt-4 text-center text-sm text-fg-secondary">
           Already registered?{" "}
