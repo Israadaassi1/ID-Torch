@@ -8,7 +8,7 @@ Flow:
 
 Channel authorization: `project:{id}` requires project membership. It is
 checked again while the socket is open: lost membership or a deleted project
-drops those channels, a revoked API key or deleted user closes the socket.
+drops those channels, a revoked API key, ended session or deleted user closes the socket.
 Close codes: 4401 invalid/expired ticket or credential no longer valid, 1011
 access could not be re-checked.
 """
@@ -44,6 +44,8 @@ router = APIRouter(tags=["realtime"])
 
 TICKET_TTL_SECONDS = 60
 TICKET_KEY = "ws:ticket:{token}"
+# (user, session epoch, API key's project, API key); the last two only with a key.
+Credential = tuple[uuid.UUID, int, uuid.UUID | None, uuid.UUID | None]
 
 # How long an open socket can outlive the access it was granted on: one interval
 # plus one check, or MAX_UNCHECKED_SECONDS when the checks themselves fail.
@@ -57,25 +59,27 @@ async def create_ws_ticket(
     user: CurrentUser, session: Annotated[AsyncSession, Depends(get_session)]
 ) -> dict[str, str]:
     token = secrets.token_urlsafe(32)
-    # "user" or "user:project:key": a ticket minted by an API key keeps its
-    # limit, and the socket ends when the key is revoked.
+    # "user:epoch:project:key", the last two empty without an API key. The socket
+    # keeps the key's limit, and ends when the key or the session does.
     scope = key_project(session)
-    value = str(user.id) if scope is None else f"{user.id}:{scope}:{session.info['api_key_id']}"
+    key = "" if scope is None else session.info["api_key_id"]
+    value = f"{user.id}:{user.session_epoch}:{scope or ''}:{key}"
     await get_redis().set(TICKET_KEY.format(token=token), value, ex=TICKET_TTL_SECONDS)
     return {"ticket": token}
 
 
 async def _redeem_ticket(
     client: aioredis.Redis, token: str
-) -> tuple[uuid.UUID, uuid.UUID | None, uuid.UUID | None] | None:
-    """One-time redemption: read + delete atomically. (user, project, key)."""
+) -> Credential | None:
+    """One-time redemption: read + delete atomically."""
     value = await client.getdel(TICKET_KEY.format(token=token))
     if value is None:
         return None
     text = value if isinstance(value, str) else value.decode()
-    user_id, scope, key_id = (*text.split(":"), "", "")[:3]
+    user_id, epoch, scope, key_id = text.split(":")
     return (
         uuid.UUID(user_id),
+        int(epoch),
         uuid.UUID(scope) if scope else None,
         uuid.UUID(key_id) if key_id else None,
     )
@@ -90,6 +94,7 @@ def _session(scope: uuid.UUID | None) -> AsyncSession:
 
 async def _access(
     user_id: uuid.UUID,
+    epoch: int,
     scope: uuid.UUID | None,
     key_id: uuid.UUID | None,
     project_ids: Collection[uuid.UUID],
@@ -97,7 +102,9 @@ async def _access(
     """Which of these projects the socket may still hear, in one round however
     many channels it holds; None once the credential itself is dead."""
     async with _session(scope) as session:
-        credential = select(User.id).where(User.id == user_id, User.deleted_at.is_(None))
+        credential = select(User.id).where(
+            User.id == user_id, User.session_epoch == epoch, User.deleted_at.is_(None)
+        )
         if key_id is not None:
             credential = credential.join(ApiKey, ApiKey.user_id == User.id).where(
                 ApiKey.id == key_id, ApiKey.revoked_at.is_(None)
@@ -119,7 +126,11 @@ async def _access(
 
 
 async def _authorize_channel(
-    channel: str, user_id: uuid.UUID, scope: uuid.UUID | None, key_id: uuid.UUID | None
+    channel: str,
+    user_id: uuid.UUID,
+    epoch: int,
+    scope: uuid.UUID | None,
+    key_id: uuid.UUID | None,
 ) -> uuid.UUID | None:
     """`project:{uuid}` / `conv:{uuid}` → the owning project, if the caller is a
     member of it. Unknown channel shapes are denied."""
@@ -137,7 +148,7 @@ async def _authorize_channel(
         if conversation is None:
             return None
         project_id = conversation.project_id
-    allowed = await _access(user_id, scope, key_id, [project_id])
+    allowed = await _access(user_id, epoch, scope, key_id, [project_id])
     return project_id if allowed else None
 
 
@@ -146,7 +157,7 @@ async def _watch_access(
     pubsub: PubSub,
     channels: dict[str, uuid.UUID],
     present_in: set[uuid.UUID],
-    credential: tuple[uuid.UUID, uuid.UUID | None, uuid.UUID | None],
+    credential: Credential,
 ) -> int:
     """Re-checks an open socket. Drops what it may no longer hear; returns the
     close code once it may not stay open at all."""
@@ -217,7 +228,7 @@ async def websocket_gateway(websocket: WebSocket) -> None:
         if redeemed is None:
             await websocket.close(code=4401, reason="invalid or expired ticket")
             return
-        user_id, scope, key_id = redeemed
+        user_id = redeemed[0]
 
         # pubsub.listen() requires at least one subscription; a private
         # per-connection channel keeps the loop alive from the start.
@@ -266,7 +277,7 @@ async def websocket_gateway(websocket: WebSocket) -> None:
                     granted: list[str] = []
                     denied: list[str] = []
                     for channel in requested:
-                        owner = await _authorize_channel(channel, user_id, scope, key_id)
+                        owner = await _authorize_channel(channel, *redeemed)
                         if owner is not None:
                             channels[channel] = owner
                             await pubsub.subscribe(channel)

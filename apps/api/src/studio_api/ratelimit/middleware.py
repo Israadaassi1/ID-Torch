@@ -34,7 +34,7 @@ def _identity(request: Request) -> str:
     header = request.headers.get("authorization", "")
     if header.lower().startswith("bearer "):
         try:
-            return f"u:{verify_access_token(header[7:].strip())}"
+            return f"u:{verify_access_token(header[7:].strip())[0]}"
         except Exception:  # noqa: BLE001 — invalid token falls back to IP identity
             pass
     return f"ip:{_client_ip(request)}"

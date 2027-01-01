@@ -31,7 +31,7 @@ def _req(auth_header: str | None) -> Request:
 
 
 def _user() -> User:
-    return User(id=uuid.uuid4(), email="a@example.com", name="A")
+    return User(id=uuid.uuid4(), email="a@example.com", name="A", session_epoch=0)
 
 
 async def test_missing_header_is_rejected() -> None:
@@ -82,7 +82,7 @@ async def test_a_plain_bearer_token_goes_through_the_jwt_path(
     user = _user()
     authenticate = AsyncMock()
     monkeypatch.setattr(auth_deps, "authenticate_api_key", authenticate)
-    monkeypatch.setattr(auth_deps, "verify_access_token", lambda token: user.id)
+    monkeypatch.setattr(auth_deps, "verify_access_token", lambda token: (user.id, 0))
 
     session = AsyncMock()
     session.info = {}
@@ -97,10 +97,22 @@ async def test_a_plain_bearer_token_goes_through_the_jwt_path(
 
 
 async def test_a_jwt_for_a_gone_user_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(auth_deps, "verify_access_token", lambda token: uuid.uuid4())
+    monkeypatch.setattr(auth_deps, "verify_access_token", lambda token: (uuid.uuid4(), 0))
     session = AsyncMock()
     session.scalar = AsyncMock(return_value=None)
 
     with pytest.raises(ApiError) as exc:
         await auth_deps.get_current_user(_req("Bearer a.jwt.token"), session)
     assert exc.value.code == "auth.invalid_token"
+
+
+async def test_a_jwt_from_an_ended_session_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    user = _user()
+    user.session_epoch = 1
+    monkeypatch.setattr(auth_deps, "verify_access_token", lambda token: (user.id, 0))
+    session = AsyncMock()
+    session.scalar = AsyncMock(return_value=user)
+
+    with pytest.raises(ApiError) as exc:
+        await auth_deps.get_current_user(_req("Bearer a.jwt.token"), session)
+    assert exc.value.status == 401

@@ -29,6 +29,9 @@ class User(TimestampMixin, Base):
     password_hash: Mapped[str | None] = mapped_column(String(256))  # null for OAuth-only
     name: Mapped[str] = mapped_column(String(120))
     avatar_url: Mapped[str | None] = mapped_column(String(2048))
+    # Raised to end every session at once: access tokens and websocket tickets
+    # carry the value they were made with (auth/oauth.py).
+    session_epoch: Mapped[int] = mapped_column(server_default=text("0"))
     learning_mode_default: Mapped[bool] = mapped_column(server_default=text("false"))
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

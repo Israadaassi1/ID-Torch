@@ -10,6 +10,7 @@ import json
 import time
 import uuid
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -18,6 +19,8 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from helpers import add_member, make_project, make_user
+from studio_api.auth import router as auth_router
+from studio_api.auth.tokens import mint_oauth_state
 from studio_api.jobs import service as job_service
 from studio_api.main import create_app
 from studio_api.realtime import router as realtime
@@ -308,6 +311,36 @@ def test_revoking_an_api_key_closes_its_socket(monkeypatch: pytest.MonkeyPatch) 
 
             assert tc.post(f"{url}/{key['id']}/revoke", headers=headers).status_code == 200
             with pytest.raises(WebSocketDisconnect) as closed:
+                _frames_until_pong(ws)
+            assert closed.value.code == 4401
+
+
+def test_removing_an_unverified_password_closes_its_sockets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _quick_checks(monkeypatch)
+    with TestClient(create_app()) as tc:
+        squatter = _sync_user(tc, "squatter")
+        profile = {
+            "id": uuid.uuid4().hex, "name": "Owner", "avatar_url": None, "email": squatter["email"],
+        }
+        monkeypatch.setattr(auth_router, "exchange_google_code", AsyncMock(return_value="t"))
+        monkeypatch.setattr(auth_router, "fetch_google_profile", AsyncMock(return_value=profile))
+        unused = _ticket(tc, squatter["headers"])
+        with tc.websocket_connect(f"/api/v1/ws?ticket={_ticket(tc, squatter['headers'])}") as ws:
+            assert _frames_until_pong(ws) == []
+            r = tc.get(
+                "/api/v1/auth/oauth/google/callback",
+                params={"code": "c", "state": mint_oauth_state("google", "v")},
+                follow_redirects=False,
+            )
+            assert "password_removed=1" in r.headers["location"]
+            with pytest.raises(WebSocketDisconnect) as closed:
+                _frames_until_pong(ws)
+            assert closed.value.code == 4401
+        with tc.websocket_connect(f"/api/v1/ws?ticket={unused}") as ws:
+            with pytest.raises(WebSocketDisconnect) as closed:
+                _frames_until_pong(ws)
                 _frames_until_pong(ws)
             assert closed.value.code == 4401
 

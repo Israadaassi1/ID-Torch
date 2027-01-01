@@ -61,12 +61,14 @@ async def get_current_user(
             )
         return api_key_user
 
-    user_id = verify_access_token(token)
+    user_id, epoch = verify_access_token(token)
     jwt_user = await session.scalar(
         select(User).where(User.id == user_id, User.deleted_at.is_(None))
     )
     if jwt_user is None:
         raise ApiError("auth.invalid_token", "User no longer exists.", 401)
+    if jwt_user.session_epoch != epoch:
+        raise ApiError("auth.invalid_token", "This session was ended.", 401)
     return jwt_user
 
 

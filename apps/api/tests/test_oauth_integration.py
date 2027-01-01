@@ -18,9 +18,11 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from conftest import API_DIR, TEST_DB_URL
-from helpers import make_user
+from helpers import PASSWORD, make_project, make_user
 from studio_api.auth import router as auth_router_module
+from studio_api.auth import service
 from studio_api.auth.oauth import find_or_create_oauth_user
+from studio_api.auth.service import issue_token_pair
 from studio_api.auth.tokens import mint_oauth_state
 from studio_api.db import dispose_engine, get_engine
 from studio_api.errors import ApiError
@@ -59,8 +61,12 @@ def _profile(github_id: int, email: str, name: str = "Ada") -> dict[str, str | N
     return {"id": str(github_id), "name": name, "avatar_url": None, "email": email}
 
 
+async def _sign_in(session, provider: str, profile: dict[str, str | None]) -> User:  # type: ignore[no-untyped-def]
+    return (await find_or_create_oauth_user(session, provider, profile))[0]
+
+
 async def test_creates_a_new_user_on_first_sign_in(db_session) -> None:  # type: ignore[no-untyped-def]
-    user = await find_or_create_oauth_user(db_session, "github", _profile(1, "new@example.com"))
+    user = await _sign_in(db_session, "github", _profile(1, "new@example.com"))
     assert user.email == "new@example.com"
     assert await _links(db_session, user.id) == {("github", "1")}
     assert user.password_hash is None
@@ -68,8 +74,8 @@ async def test_creates_a_new_user_on_first_sign_in(db_session) -> None:  # type:
 
 async def test_repeat_sign_in_returns_the_same_user(db_session) -> None:  # type: ignore[no-untyped-def]
     profile = _profile(2, "repeat@example.com")
-    first = await find_or_create_oauth_user(db_session, "github", profile)
-    second = await find_or_create_oauth_user(db_session, "github", profile)
+    first = await _sign_in(db_session, "github", profile)
+    second = await _sign_in(db_session, "github", profile)
     assert first.id == second.id
 
 
@@ -81,13 +87,103 @@ async def test_links_to_an_existing_password_account_by_verified_email(
 
     maker = async_sessionmaker(get_engine(), expire_on_commit=False)
     async with maker() as session:
-        linked = await find_or_create_oauth_user(
+        linked = await _sign_in(
             session, "github", _profile(3, existing["email"])
         )
         assert str(linked.id) == existing["id"]
         assert await _links(session, linked.id) == {("github", "3")}
-        # The password login path must still work — linking never clears it.
-        assert linked.password_hash is not None
+
+
+async def test_the_first_link_ends_all_access_gained_with_an_unverified_password(
+    client: httpx.AsyncClient, db_session
+) -> None:  # type: ignore[no-untyped-def]
+    async with client:
+        squatter = await make_user(client, "victim")
+        login = {"email": squatter["email"], "password": PASSWORD}
+        refresh = (await client.post("/api/v1/auth/login", json=login)).json()["refresh_token"]
+        pid = await make_project(client, squatter)
+        key = await client.post(
+            f"/api/v1/projects/{pid}/api-keys", json={"name": "k"}, headers=squatter["headers"]
+        )
+        assert key.status_code == 201, key.text
+        key_headers = {"authorization": f"Bearer {key.json()['key']}"}
+        project = f"/api/v1/projects/{pid}"
+        for headers in (squatter["headers"], key_headers):
+            assert (await client.get(project, headers=headers)).status_code == 200
+
+        google = _profile(40, squatter["email"])
+        user, removed = await find_or_create_oauth_user(db_session, "google", google)
+        assert removed
+        assert str(user.id) == squatter["id"]  # the account and its projects stay
+
+        for headers in (squatter["headers"], key_headers):
+            assert (await client.get(project, headers=headers)).status_code == 401
+        assert (await client.post("/api/v1/auth/login", json=login)).status_code == 401
+        r = await client.post("/api/v1/auth/refresh", json={"refresh_token": refresh})
+        assert r.status_code == 401
+
+        # The owner's own session works, and later sign-ins leave it alone.
+        access, *_ = await issue_token_pair(db_session, user.id, None, None)
+        for provider, subject in (("google", 40), ("github", 41)):
+            _, removed = await find_or_create_oauth_user(
+                db_session, provider, _profile(subject, squatter["email"])
+            )
+            assert not removed
+        mine = {"authorization": f"Bearer {access}"}
+        assert (await client.get(project, headers=mine)).status_code == 200
+
+
+async def test_an_account_linked_before_keeps_its_password(
+    client: httpx.AsyncClient, db_session
+) -> None:  # type: ignore[no-untyped-def]
+    async with client:
+        existing = await make_user(client, "linked")
+        db_session.add(
+            OAuthIdentity(provider="github", subject="50", user_id=uuid.UUID(existing["id"]))
+        )
+        await db_session.commit()
+        for provider, subject in (("github", 50), ("google", 51)):
+            user, removed = await find_or_create_oauth_user(
+                db_session, provider, _profile(subject, existing["email"])
+            )
+            assert not removed
+            assert user.password_hash is not None
+
+
+@pytest.mark.parametrize("request_kind", ["login", "refresh"])
+async def test_a_login_or_refresh_during_the_first_link_gains_nothing(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, request_kind: str
+) -> None:
+    issue = service.issue_token_pair
+    started = asyncio.Event()
+
+    async def slow(*args, **kwargs):  # type: ignore[no-untyped-def]
+        started.set()  # the password or token has been accepted, nothing is saved yet
+        await asyncio.sleep(0.5)
+        return await issue(*args, **kwargs)
+
+    async with client:
+        squatter = await make_user(client, "racer")
+        login = {"email": squatter["email"], "password": PASSWORD}
+        first = (await client.post("/api/v1/auth/login", json=login)).json()
+        monkeypatch.setattr(service, "issue_token_pair", slow)
+        body = login if request_kind == "login" else {"refresh_token": first["refresh_token"]}
+        racing = asyncio.create_task(client.post(f"/api/v1/auth/{request_kind}", json=body))
+        await started.wait()
+        maker = async_sessionmaker(get_engine(), expire_on_commit=False)
+        async with maker() as session:
+            subject = 60 if request_kind == "login" else 61
+            await find_or_create_oauth_user(
+                session, "google", _profile(subject, squatter["email"])
+            )
+        gained = (await racing).json()
+
+        headers = {"authorization": f"Bearer {gained['access_token']}"}
+        assert (await client.get("/api/v1/me", headers=headers)).status_code == 401
+        r = await client.post(
+            "/api/v1/auth/refresh", json={"refresh_token": gained["refresh_token"]}
+        )
+        assert r.status_code == 401
 
 
 async def test_login_redirects_to_github_with_pkce_and_state(
@@ -174,13 +270,13 @@ async def test_google_callback_signs_in_and_rejects_a_github_state(
 
 
 async def test_one_account_keeps_both_links_when_an_email_changes(db_session) -> None:  # type: ignore[no-untyped-def]
-    first = await find_or_create_oauth_user(db_session, "github", _profile(10, "both@example.com"))
-    second = await find_or_create_oauth_user(db_session, "google", _profile(11, "both@example.com"))
+    first = await _sign_in(db_session, "github", _profile(10, "both@example.com"))
+    second = await _sign_in(db_session, "google", _profile(11, "both@example.com"))
     assert first.id == second.id
     assert await _links(db_session, first.id) == {("github", "10"), ("google", "11")}
 
     for provider, subject in (("github", 10), ("google", 11)):
-        again = await find_or_create_oauth_user(
+        again = await _sign_in(
             db_session, provider, _profile(subject, "moved@example.com")
         )
         assert again.id == first.id
@@ -193,7 +289,7 @@ async def test_simultaneous_first_sign_ins_make_one_account(_database: None) -> 
     async def sign_in(provider: str, subject: int) -> uuid.UUID:
         async with maker() as session:
             profile = _profile(subject, "race@example.com")
-            return (await find_or_create_oauth_user(session, provider, profile)).id
+            return (await _sign_in(session, provider, profile)).id
 
     ids = await asyncio.gather(
         sign_in("github", 20), sign_in("github", 20), sign_in("google", 21), sign_in("google", 21)
@@ -204,12 +300,12 @@ async def test_simultaneous_first_sign_ins_make_one_account(_database: None) -> 
 
 
 async def test_a_deleted_account_cannot_sign_in(db_session) -> None:  # type: ignore[no-untyped-def]
-    user = await find_or_create_oauth_user(db_session, "google", _profile(30, "gone@example.com"))
+    user = await _sign_in(db_session, "google", _profile(30, "gone@example.com"))
     user.deleted_at = datetime.now(UTC)
     await db_session.commit()
     for subject in (30, 31):  # its own link, and another account with its email
         with pytest.raises(ApiError) as refused:
-            await find_or_create_oauth_user(
+            await _sign_in(
                 db_session, "google", _profile(subject, "gone@example.com")
             )
         assert refused.value.code == "auth.oauth_failed"

@@ -48,6 +48,7 @@ make test              # API tests in a container instead
 - Check membership with ORM selects on `ProjectMember` (`session.get`, `select`, join). `projects/scope.py` filters those for API keys. Raw SQL or a core table query would skip the filter.
 - A session you open yourself has no key limit. Call `limit_to_project` on it (see `realtime/router.py`).
 - Use `require_project_role` (`projects/deps.py`) for `/projects/{project_id}/...` routes. For by-id routes, load the object, then check membership.
+- A credential that acts for a user carries `User.session_epoch` and is refused when it differs (`auth/deps.py`, `realtime/router.py`), or is revoked in `drop_unverified_access` (`auth/service.py`). Do one of these for a new kind.
 - Ids in request bodies must be checked against the project. A foreign id must answer the same as a missing one.
 - Every new writing route must be classified in `apps/api/tests/test_api_key_scope.py` (`KEY_ALLOWED`, `NO_USER`, or `_SIGNED_IN_ONLY` in `auth/deps.py`). A new by-id route also needs a row there.
 
