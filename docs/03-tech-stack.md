@@ -44,7 +44,7 @@
 | Server              | uvicorn (uvloop)                                            | latest  |                                            |
 | Validation/settings | Pydantic v2 + pydantic-settings                             | 2.x     |                                            |
 | ORM                 | SQLAlchemy 2.0 (async) + Alembic                            | 2.x     | Mature, typed, async                       |
-| AuthN               | JWT via `pyjwt`, `argon2-cffi` hashing, `authlib` for OAuth | latest  |                                            |
+| AuthN               | JWT via `pyjwt`, `argon2-cffi` hashing, OAuth through `httpx` | latest  |                                            |
 | Jobs                | **Celery**                                                  | 5.x     | Queue-per-fleet worker model               |
 | Realtime            | FastAPI WebSockets + Redis pub/sub (`redis-py` asyncio)     | latest  |                                            |
 | HTTP client         | httpx                                                       | latest  |                                            |

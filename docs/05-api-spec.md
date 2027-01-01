@@ -25,7 +25,7 @@
 ### 2.1 Auth, users, projects
 ```
 POST   /auth/register | /auth/login | /auth/refresh | /auth/logout
-GET    /auth/oauth/github/login | /auth/oauth/github/callback
+GET    /auth/oauth/{github,google}/login | /auth/oauth/{github,google}/callback
 GET    /me | PATCH /me
 GET    /projects | POST /projects | GET, PATCH, DELETE /projects/{id}
 PATCH  /projects/{id}/settings | GET /projects/{id}/settings/history | GET /projects/{id}/usage

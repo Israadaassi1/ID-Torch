@@ -42,10 +42,11 @@ users ─┬─< project_members >─┬─ projects
 users (
   id, email CITEXT UNIQUE NOT NULL, password_hash TEXT NULL,  -- null for OAuth-only
   name TEXT, avatar_url TEXT,
-  oauth_provider TEXT NULL, oauth_subject TEXT NULL,          -- (provider, subject) UNIQUE
   learning_mode_default BOOL DEFAULT false,
   deleted_at
 )
+
+oauth_identities ( provider, subject, user_id FK, PK (provider, subject) )  -- GitHub and Google accounts
 
 refresh_tokens ( id, user_id FK, token_hash TEXT UNIQUE, expires_at, revoked_at, user_agent, ip )
 

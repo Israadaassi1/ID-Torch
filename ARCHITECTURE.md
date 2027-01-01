@@ -95,7 +95,7 @@ In all modes, files that come back are opened without following links and are si
 
 ## Access control
 
-- Users sign in with a short-lived JWT and a rotating refresh token. A token rotated at most 10 s ago is accepted again; logout ends the whole token family (`auth/service.py`). GitHub OAuth is optional (`auth/`).
+- Users sign in with a short-lived JWT and a rotating refresh token. A token rotated at most 10 s ago is accepted again; logout ends the whole token family (`auth/service.py`). GitHub and Google sign-in are optional (`auth/oauth.py`); each linked account is a row in `oauth_identities`, and a first sign-in links to an existing account with the same verified email.
 - Refresh and logout are rate-limited per token and per IP; other `/auth` routes per IP (`ratelimit/middleware.py`). 429 and 500 answers carry CORS headers (`main.py`). Outside `STUDIO_ENV=dev` the app refuses to start with the public development JWT secret (`settings.py`).
 - Project roles are viewer, editor, admin and owner. `require_project_role` returns 404 to non-members and 403 to a role that is too low (`projects/deps.py`).
 - A project API key (`psa_` prefix, sent as `Authorization: Bearer`) acts as its owner, limited to one project. A query hook hides every other membership row from that request (`projects/scope.py`). Account and credential actions, and approving an assistant plan, refuse keys (`auth/deps.py`), and a key cannot turn on `auto_approve_agent` or turn off `require_prod_approval` (`projects/router.py`), or move a model to production while that is on (`registry/router.py`, `agent/tools.py`).

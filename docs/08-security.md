@@ -4,7 +4,7 @@
 >
 > **Today:**
 > - Access tokens are HS256, 15 minutes; refresh tokens rotate with reuse detection (a token rotated in the last 10 s is still accepted, so a stolen one used in that window is not flagged at once). Logout revokes the family. They travel in the JSON body, not a cookie.
-> - Sign-in: password (argon2id) and GitHub OAuth with PKCE. No Google, no breach-list check.
+> - Sign-in: password (argon2id), and GitHub and Google OAuth with PKCE. No breach-list check, and a new account's email is not verified.
 > - API keys: `psa_` prefix, SHA-256 at rest, sent as `Authorization: Bearer`, limited to one project. No permission sets. Endpoint keys: `pse_`, sent as `X-Endpoint-Key`.
 > - The default sandbox mode (`subprocess`, also used by the dev compose stack) has no isolation. The production stack uses `broker` mode: the controls of `container` mode, started by a small service that alone holds the Docker socket (`sandbox_broker.py`). Neither has GPU, a disk quota, a training wall-clock limit or a metrics socket; gVisor is optional and untested.
 > - The URL and Hugging Face dataset sources connect only to public addresses, checked on every redirect (`safe_http.py`).
@@ -40,7 +40,7 @@ The platform's defining risk: **it executes arbitrary user- and AI-generated Pyt
 
 - **Passwords**: argon2id (memory 64 MB, iterations tuned to ~100ms); breach-list check on registration; rate-limited login with exponential backoff + per-IP and per-account counters.
 - **JWT access tokens**: 15 min TTL; target `RS256` with `kid`-based key rotation (today `HS256`). **Refresh tokens**: opaque 256-bit, hashed at rest, rotating (reuse detection revokes the family, except within `STUDIO_REFRESH_REUSE_GRACE_SECONDS`, default 10, of the rotation while the family still has a live token; logout revokes the family), 30-day TTL, bound to user agent fingerprint.
-- **OAuth** (GitHub/Google) via authlib with PKCE; `state` verified; provider emails must be verified.
+- **OAuth** (GitHub/Google) with PKCE, written against the providers' endpoints (`auth/oauth.py`); `state` verified; provider emails must be verified.
 - **API keys**: `psa_` prefix + 256-bit random; stored as SHA-256; limited to one project (no permission sets); last-used tracking; revocable.
 - **Endpoint keys** (serving plane): separate namespace `pse_`, per-deployment, never grant control-plane access.
 - **RBAC**: enforced in a FastAPI dependency on every project-scoped route (FR-1.3); object ownership re-checked in queries (no trust in path params). Privileged actions (member changes, stage→production, deployment, key mint/revoke, project delete) additionally write `audit_log`.
