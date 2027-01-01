@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api import quotas
-from studio_api.datasets import media
+from studio_api.datasets import huggingface, media
 from studio_api.datasets.profilers import IMAGE_EXTENSIONS
 from studio_api.datasets.splits import (
     STRATEGIES,
@@ -63,12 +63,10 @@ def _safe_filename(filename: str) -> str:
     return name
 
 
-#: (R4.1, FR-3.2) a public URL or a torchvision built-in kick off their
-#: first version's fetch immediately — there is no separate "upload
-#: session" step for them the way there is for `upload`. Hugging Face
-#: dataset ids are deliberately not supported; see datasets/fetch.py's
-#: module docstring for why.
-AUTO_FETCH_SOURCES = (DatasetSource.url, DatasetSource.torchvision)
+#: (R4.1, FR-3.2) these kick off their first version's fetch immediately —
+#: there is no separate "upload session" step for them the way there is for
+#: `upload`.
+AUTO_FETCH_SOURCES = (DatasetSource.url, DatasetSource.torchvision, DatasetSource.huggingface)
 
 
 async def create_dataset(
@@ -79,15 +77,13 @@ async def create_dataset(
     source: DatasetSource,
     source_ref: str | None,
 ) -> Dataset:
-    if source == DatasetSource.huggingface:
-        raise ApiError(
-            "validation.failed",
-            "Hugging Face dataset ids aren't supported — use the direct file URL "
-            "(https://huggingface.co/datasets/<id>/resolve/main/<path>) with the 'url' source.",
-            422,
-        )
     if source in AUTO_FETCH_SOURCES and not (source_ref or "").strip():
         raise ApiError("validation.failed", f"{source.value} datasets need a source_ref.", 422)
+    if source == DatasetSource.huggingface:
+        try:
+            huggingface.parse_ref(source_ref or "")
+        except ValueError as exc:
+            raise ApiError("validation.failed", str(exc), 422) from exc
     dataset = Dataset(
         project_id=project_id, name=name.strip(), source=source, source_ref=source_ref
     )
@@ -127,6 +123,7 @@ async def _start_fetch(
     job_kind = {
         DatasetSource.url: "analysis.dataset_fetch_url",
         DatasetSource.torchvision: "analysis.dataset_fetch_torchvision",
+        DatasetSource.huggingface: "analysis.dataset_fetch_huggingface",
     }[source]
     await enqueue_job(
         session, job_kind,

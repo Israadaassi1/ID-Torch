@@ -61,6 +61,8 @@ dependencies = [
     "opentelemetry-instrumentation-celery>=0.66b2",
     "opentelemetry-instrumentation-fastapi>=0.66b2",
     "opentelemetry-instrumentation-sqlalchemy>=0.66b2",
+    # Reads the Parquet copy of a Hugging Face dataset (datasets/huggingface.py).
+    "pyarrow>=27.0.0",
 ]
 
 [tool.uv.sources]
@@ -111,7 +113,7 @@ packages = ["studio_api"]
 # Celery ships no type stubs; keep its blast radius to the two files that use it.
 module = [
     "celery", "celery.*", "sklearn.*", "optuna.*", "shap", "shap.*", "captum", "captum.*",
-    "torchvision", "torchvision.*",
+    "torchvision", "torchvision.*", "pyarrow", "pyarrow.*",
 ]
 ignore_missing_imports = true
 

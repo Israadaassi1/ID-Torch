@@ -61,7 +61,7 @@ A model usually crosses five or six disconnected tools on its way to production:
 
 | Stage | Features |
 |---|---|
-| **Data** | Upload, URL and torchvision sources. CSV, JSONL, zip, image, audio and video ingest. Image masks and COCO boxes. Profiling, stratified splits, leakage check, AI-written report. |
+| **Data** | Upload, URL, Hugging Face and torchvision sources. CSV, JSONL, zip, image, audio and video ingest. Image masks and COCO boxes. Profiling, stratified splits, leakage check, AI-written report. |
 | **Model** | Templates for tabular, image, text, audio, segmentation, detection and text-to-text tasks. Code editor, drag-and-drop canvas or layer list, AI code edits and project generation. |
 | **Train** | Live metrics and logs. Pause, resume and stop. Early stopping, divergence detection, and a diagnosis with suggested fixes when a run fails. |
 | **Compare** | Overlaid learning curves, significance tests, search in plain English, one-click reproduce. |

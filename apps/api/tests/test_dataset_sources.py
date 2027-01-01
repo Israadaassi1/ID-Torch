@@ -14,10 +14,15 @@ unit-tested there too. STUDIO_CELERY_EAGER=true runs both jobs inline
 during the request, like every other eager-job test in this suite."""
 
 import http.server
+import io
+import json
 import threading
 from collections.abc import Iterator
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from helpers import make_project, make_user
@@ -156,7 +161,82 @@ async def test_dataset_from_url_marks_the_version_failed_on_a_bad_url(
         assert version["error"]
 
 
-async def test_dataset_creation_rejects_huggingface_and_missing_source_ref(
+@pytest.fixture
+def hub(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A stand-in for Hugging Face with one dataset, org/reviews."""
+    monkeypatch.setattr(get_settings(), "fetch_allow_private_hosts", True)
+    buffer = io.BytesIO()
+    pq.write_table(pa.table({"text": ["good", "bad", "fine"], "label": [1, 0, 1]}), buffer)
+
+    class Hub(_Handler):
+        def do_GET(self) -> None:  # noqa: N802
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            status, kind, body = 200, "application/json", b""
+            if url.path.endswith(".parquet"):
+                kind, body = "application/octet-stream", buffer.getvalue()
+            elif query["dataset"] != ["org/reviews"]:
+                status, body = 401, b'{"error": "private"}'
+            else:
+                answer: dict[str, object] = {"partial": False, "parquet_files": [
+                    {"config": "en", "split": split, "size": len(buffer.getvalue()),
+                     "url": f"{base}/{split}/0000.parquet"}
+                    for split in ("test", "train")
+                ]}
+                if "config" in query:
+                    answer["features"] = {
+                        "text": {"dtype": "string", "_type": "Value"},
+                        "label": {"names": ["neg", "pos"], "_type": "ClassLabel"},
+                    }
+                body = json.dumps(answer).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+    base = f"http://127.0.0.1:{server.server_port}"
+    monkeypatch.setattr(fetch, "HUGGINGFACE_API", base)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield
+    server.shutdown()
+    server.server_close()
+
+
+async def test_dataset_from_hugging_face_is_converted_and_ingested(
+    client: httpx.AsyncClient, hub: None
+) -> None:
+    async with client:
+        user = await make_user(client, "hfsource")
+        pid = await make_project(client, user)
+
+        async def version(source_ref: str) -> dict[str, object]:
+            r = await client.post(
+                f"/api/v1/projects/{pid}/datasets",
+                json={"name": "hf", "source": "huggingface", "source_ref": source_ref},
+                headers=user["headers"],
+            )
+            assert r.status_code == 201, r.text
+            r = await client.get(
+                f"/api/v1/datasets/{r.json()['id']}/versions", headers=user["headers"]
+            )
+            return r.json()[0]
+
+        ready = await version("org/reviews")
+        assert ready["status"] == "ready", ready
+        assert ready["num_samples"] == 3
+        assert ready["schema_info"] == {"kind": "jsonl", "fields": ["label", "text"]}
+
+        for ref, reason in [
+            ("org/nothing", "no public dataset with that name"),
+            ("https://huggingface.co/datasets/org/reviews/viewer/en/dev", "no split 'dev'"),
+        ]:
+            failed = await version(ref)
+            assert failed["status"] == "failed"
+            assert reason in str(failed["error"])
+
+
+async def test_dataset_creation_rejects_a_bad_name_and_missing_source_ref(
     client: httpx.AsyncClient,
 ) -> None:
     async with client:
@@ -165,7 +245,7 @@ async def test_dataset_creation_rejects_huggingface_and_missing_source_ref(
 
         r = await client.post(
             f"/api/v1/projects/{pid}/datasets",
-            json={"name": "hf", "source": "huggingface", "source_ref": "org/dataset"},
+            json={"name": "hf", "source": "huggingface", "source_ref": "https://example.com/datasets/a/b"},
             headers=user["headers"],
         )
         assert r.status_code == 422

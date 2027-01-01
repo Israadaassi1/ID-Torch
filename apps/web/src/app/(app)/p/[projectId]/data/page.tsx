@@ -38,6 +38,19 @@ const STATUS_TONE: Record<string, Tone> = {
 // something worth a dedicated endpoint just to avoid the duplication.
 const TORCHVISION_DATASETS = ["MNIST", "FashionMNIST", "KMNIST", "CIFAR10", "CIFAR100"];
 
+type Source = "upload" | "url" | "torchvision" | "huggingface";
+
+/** Where a dataset that was not uploaded came from, for its badge. */
+function sourceLabel(source: string, ref: string | null): string {
+  if (source === "url") return "from URL";
+  if (source === "huggingface") {
+    // Either the name, or a link to the dataset's page.
+    const name = ref?.replace(/^https?:\/\/[^/]+\/datasets\//, "").split(/\/viewer\/|[?#]/)[0];
+    return `Hugging Face: ${name?.split("/").slice(0, 2).join("/")}`;
+  }
+  return `torchvision: ${ref}`;
+}
+
 export default function DataStudioPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
@@ -119,10 +132,10 @@ function DatasetList({
   const queryClient = useQueryClient();
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [source, setSource] = useState<"upload" | "url" | "torchvision">("upload");
+  const [source, setSource] = useState<Source>("upload");
 
   const create = useMutation({
-    mutationFn: async (body: { name: string; source: "upload" | "url" | "torchvision"; source_ref: string | null }) => {
+    mutationFn: async (body: { name: string; source: Source; source_ref: string | null }) => {
       const { data, error } = await api.POST("/api/v1/projects/{project_id}/datasets", {
         params: { path: { project_id: projectId } },
         body,
@@ -169,6 +182,7 @@ function DatasetList({
           >
             <option value="upload">Upload a file</option>
             <option value="url">From a URL</option>
+            <option value="huggingface">From Hugging Face</option>
             <option value="torchvision">Torchvision built-in</option>
           </select>
           {source === "url" && (
@@ -178,6 +192,13 @@ function DatasetList({
               type="url"
               required
             />
+          )}
+          {source === "huggingface" && (
+            <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
+              Name or link of a public dataset. To choose its subset and split, paste the link from
+              its dataset viewer; otherwise the training split is used.
+              <Input name="source_ref" placeholder="ylecun/mnist" required />
+            </label>
           )}
           {source === "torchvision" && (
             <select
@@ -256,7 +277,7 @@ function DatasetDetail({
           {dataset.source !== "upload" && (
             <span title={dataset.source_ref ?? undefined}>
               <Badge>
-                {dataset.source === "url" ? "from URL" : `torchvision: ${dataset.source_ref}`}
+                {sourceLabel(dataset.source, dataset.source_ref)}
               </Badge>
             </span>
           )}

@@ -492,6 +492,22 @@ describe("decoder roles on the canvas", () => {
   });
 });
 
+describe("an option that is not given", () => {
+  const on = (name: RegExp) => (screen.getByRole("checkbox", { name }) as HTMLInputElement).checked;
+  const ir = (type: string, params: Record<string, number>) => ({
+    name: "M", input_shape: [8], output: "a", nodes: [{ id: "a", type, params, inputs: ["input"] }],
+  });
+
+  it("shows what PyTorch does without it, and can be turned off", async () => {
+    show(irFromJson(ir("Linear", { in_features: 8, out_features: 2 }))!);
+    fireEvent.click(button(/^aLinear/));
+    expect(on(/^bias/)).toBe(true);
+    fireEvent.click(screen.getByRole("checkbox", { name: /^bias/ }));
+    expect(on(/^bias/)).toBe(false);
+    expect((await save()).nodes[0].params).toEqual({ in_features: 8, out_features: 2, bias: false });
+  });
+});
+
 describe("a pretrained backbone", () => {
   it("offers its networks and saves the choice", async () => {
     show(irFromJson(fixtures.valid.backbone_frozen.ir)!);

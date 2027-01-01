@@ -126,8 +126,8 @@ async def test_a_step_in_flight_is_outcome_unknown_and_nothing_runs_again(
         await plan.age()
 
         both = await asyncio.gather(
-            orchestrator.recover_stale_plans(get_engine()),
-            orchestrator.recover_stale_plans(get_engine()),
+            orchestrator.recover_stale_plans(get_engine(), plan.conversation_id),
+            orchestrator.recover_stale_plans(get_engine(), plan.conversation_id),
         )
         assert sorted(both) == [0, 1]
 
@@ -171,10 +171,10 @@ async def test_death_between_the_claim_and_the_first_step(
             await orchestrator._claim_plan(session, row, PlanStatus.executing)
             await session.commit()
         # Just claimed: alive, however old the plan is.
-        assert await orchestrator.recover_stale_plans(get_engine()) == 0
+        assert await orchestrator.recover_stale_plans(get_engine(), plan.conversation_id) == 0
 
         await plan.age()
-        assert await orchestrator.recover_stale_plans(get_engine()) == 1
+        assert await orchestrator.recover_stale_plans(get_engine(), plan.conversation_id) == 1
         status, steps, messages = await plan.state()
         assert status == PlanStatus.failed
         assert {s.status for s in steps} == {StepStatus.skipped}
@@ -197,7 +197,7 @@ async def test_a_step_longer_than_the_threshold_is_not_reaped(
         async with asyncio.timeout(30):  # until the next heartbeat
             while await plan.silent_for() > timedelta(minutes=1):  # noqa: ASYNC110
                 await asyncio.sleep(0.1)
-        assert await orchestrator.recover_stale_plans(get_engine()) == 0
+        assert await orchestrator.recover_stale_plans(get_engine(), plan.conversation_id) == 0
         tool.release.set()
         await task
         status, _, _ = await plan.state()
@@ -216,7 +216,7 @@ async def test_the_original_process_coming_back_writes_nothing(
         task = asyncio.create_task(plan.approve())
         await asyncio.wait_for(tool.holding.wait(), 30)
         await plan.age()
-        assert await orchestrator.recover_stale_plans(get_engine()) == 1
+        assert await orchestrator.recover_stale_plans(get_engine(), plan.conversation_id) == 1
         status, steps, messages = await plan.state()
         before = (status, [(s.status, s.error, s.result_summary) for s in steps], len(messages))
 

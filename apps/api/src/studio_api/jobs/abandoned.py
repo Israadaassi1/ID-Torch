@@ -240,7 +240,7 @@ async def _dataset_version(session: AsyncSession, job: _Abandoned) -> Announce |
         .execution_options(synchronize_session=False)
     )
     project_id = job.project_id
-    # Only ingest announces version status; the two fetch handlers never do.
+    # Only ingest announces version status; the fetch handlers never do.
     if updated is None or project_id is None or job.kind != "analysis.dataset_ingest":
         return None
 
@@ -259,6 +259,7 @@ _DATASET_KINDS = (
     "analysis.dataset_ingest",
     "analysis.dataset_fetch_url",
     "analysis.dataset_fetch_torchvision",
+    "analysis.dataset_fetch_huggingface",
 )
 
 # kind -> (job.args key naming the row, kinds that drive that row, settler)

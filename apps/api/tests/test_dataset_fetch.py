@@ -25,7 +25,7 @@ from studio_api.datasets.fetch import (
     _resolve_torchvision_class,
     write_image_dataset_as_zip,
 )
-from studio_api.datasets.ingest import IngestError
+from studio_api.datasets.ingest import MAX_ZIP_ENTRIES, IngestError
 from studio_api.datasets.service import AUTO_FETCH_SOURCES, create_dataset
 from studio_api.errors import ApiError
 from studio_api.jobs.runtime import JobCancelled
@@ -107,11 +107,15 @@ class TestWriteImageDatasetAsZip:
         assert count == 1
 
 
-async def test_create_dataset_rejects_huggingface_source() -> None:
-    with pytest.raises(ApiError, match="Hugging Face"):
+async def test_create_dataset_rejects_what_is_not_a_hugging_face_dataset() -> None:
+    with pytest.raises(ApiError, match="full name"):
         await create_dataset(
-            None, uuid.uuid4(), uuid.uuid4(), "ds", DatasetSource.huggingface, "org/dataset",  # type: ignore[arg-type]
+            None, uuid.uuid4(), uuid.uuid4(), "ds", DatasetSource.huggingface, "a/b/c",  # type: ignore[arg-type]
         )
+
+
+def test_every_torchvision_dataset_fits_in_an_archive_ingest_accepts() -> None:
+    assert MAX_ZIP_ENTRIES >= 60_000  # MNIST, FashionMNIST and KMNIST
 
 
 @pytest.mark.parametrize("source", AUTO_FETCH_SOURCES)
