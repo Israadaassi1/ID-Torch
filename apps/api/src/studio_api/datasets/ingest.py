@@ -43,7 +43,7 @@ from studio_api.storage.service import Bucket
 
 logger = logging.getLogger("studio.datasets")
 
-MAX_ZIP_ENTRIES = 50_000
+MAX_ZIP_ENTRIES = 100_000  # MNIST, a built-in source, has 60,000
 MAX_UNCOMPRESSED_BYTES = 20 * 1024**3
 MAX_COMPRESSION_RATIO = 200  # zip-bomb heuristic
 
