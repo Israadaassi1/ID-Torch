@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Image classifiers can start from ImageNet weights: two new templates, ResNet-18 and ResNet-50, and a `PretrainedBackbone` layer in the builder. The network is frozen by default, so only your last layer is trained. The training worker downloads the weights once from `download.pytorch.org` (which redirects to another PyTorch address), checks them and keeps them in object storage, so it needs internet access the first time. If they can't be fetched, the run fails and says so.
 - The prediction inspector works for segmentation and detection models: it paints the mask or draws the boxes on your image. `predict-sample` returns `overlay_png` and `regions`, or `boxes`.
 - Following a link or using the command palette asks before unsaved model edits are lost, in the builder and in the code editor.
 - The assistant can set a sweep's time and memory limit per trial.

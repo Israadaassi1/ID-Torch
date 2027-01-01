@@ -67,6 +67,7 @@ from studio_api.training.environment import (
     collect_environment,
     parse_environment,
 )
+from studio_api.training.pretrained import PretrainedUnavailable, fetch_pretrained
 from studio_api.training.train_script import (
     TRAIN_AUDIO,
     TRAIN_IMAGE,
@@ -96,6 +97,7 @@ PROGRESS_MAX_BYTES = 4096
 PROGRESS_PUBLISH_SECONDS = 1.0  # the poll loop waits for it
 PROGRESS_MAX_COUNT = 10**12  # epoch and step numbers beyond this are nonsense
 WAITING_FILE = "studio_waiting"  # train_script.py's first statement deletes it
+PRETRAINED_UNAVAILABLE = "pretrained_unavailable"  # the run's exit_code
 TIME_LIMIT = "time_limit"  # _run_and_stream's outcome and the run's exit_code
 logger = logging.getLogger("studio.training")
 
@@ -335,6 +337,8 @@ async def _train(
             write_workspace(workspace, files, train_script, config)
             if dataset_version is not None:
                 await fetch_training_data(dataset_version, modality, workspace)
+            if start_epoch is None:  # else the checkpoint has the weights
+                await fetch_pretrained(ctx, files, workspace)
             if start_epoch is not None:
                 await storage.download_to(
                     "runs", _checkpoint_key(run_id, "last.pt"), str(workspace / "resume.pt")
@@ -386,6 +390,9 @@ async def _train(
     except sandbox_runner.UnsafeWorkspaceFile as exc:
         await _record_failure(sessions, run_id, "unsafe_output", str(exc))
         await _fail(sessions, ctx, run_id, "unsafe_output")
+    except PretrainedUnavailable as exc:
+        await _record_failure(sessions, run_id, PRETRAINED_UNAVAILABLE, str(exc))
+        await _fail(sessions, ctx, run_id, PRETRAINED_UNAVAILABLE)
 
 
 async def _record_failure(
@@ -1082,7 +1089,7 @@ async def _fail(
             session.add(run)
             await session.commit()
 
-    if exit_code == "sandbox_unavailable":
+    if exit_code in ("sandbox_unavailable", PRETRAINED_UNAVAILABLE):
         return  # the platform's fault: nothing in the run to diagnose
 
     # AI Debugger (FR-9): enqueue a diagnosis for the failure. Rule-based

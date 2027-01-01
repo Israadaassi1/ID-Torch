@@ -115,6 +115,18 @@ const TEMPLATES = {
     task: "image_classification" as const,
     params: [{ key: "num_classes", label: "Classes", default: 10 }],
   },
+  image_classification_resnet18: {
+    label: "Image classifier (pretrained ResNet-18)",
+    task: "image_classification" as const,
+    hint: "Starts from ImageNet weights and trains only the last layer. The best start for a few hundred photos.",
+    params: [{ key: "num_classes", label: "Classes", default: 10 }],
+  },
+  image_classification_resnet50: {
+    label: "Image classifier (pretrained ResNet-50)",
+    task: "image_classification" as const,
+    hint: "As ResNet-18, but larger and about twice as slow. Starts from ImageNet weights and trains only the last layer.",
+    params: [{ key: "num_classes", label: "Classes", default: 10 }],
+  },
   audio_classification_cnn: {
     // A log-mel spectrogram CNN; 101 frames is 1 s at the trainer's 10 ms hop.
     label: "Audio classifier (CNN)",

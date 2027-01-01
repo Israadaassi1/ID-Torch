@@ -21,6 +21,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
+from studio_ir.backbones import BACKBONE_LAYER_TYPE, BACKBONES
+
 
 class IrValidationError(ValueError):
     """Structural IR problem, with a user-facing explanation."""
@@ -95,6 +97,14 @@ class ModelIR(BaseModel):
             if node.type == SLICE_LAYER_TYPE:
                 _check_slice(node)
 
+            if node.type == BACKBONE_LAYER_TYPE:
+                _check_backbone(node)
+                if self.name == BACKBONE_LAYER_TYPE:
+                    raise IrValidationError(
+                        f"The model can't be named {BACKBONE_LAYER_TYPE}: its own code uses "
+                        "that name."
+                    )
+
             if node.type in INPUT_ROLES:
                 roles = INPUT_ROLES[node.type]
                 if len(node.inputs) != len(roles) or len(set(node.inputs)) != len(roles):
@@ -168,6 +178,17 @@ def _check_slice(node: LayerNode) -> None:
         raise IrValidationError(
             f"Node {node.id!r} (Slice) needs whole numbers: dim from 0 to 3, start 0 or "
             f"more, length 1 or more (got dim={dim!r}, start={start!r}, length={length!r})."
+        )
+
+
+def _check_backbone(node: LayerNode) -> None:
+    """Both go into the generated source, and the name picks a download."""
+    name, trainable = node.params["name"], node.params["trainable"]
+    if not isinstance(name, str) or name not in BACKBONES or type(trainable) is not bool:
+        raise IrValidationError(
+            f"Node {node.id!r} ({BACKBONE_LAYER_TYPE}) needs a name out of "
+            f"{', '.join(BACKBONES)} and trainable as true or false "
+            f"(got name={name!r}, trainable={trainable!r})."
         )
 
 
@@ -247,6 +268,8 @@ LAYER_SPECS: dict[str, LayerSpec] = {
     # `x[:, start:start+length]`: like Add/Concat a plain tensor op, not an
     # nn.Module. `dim` is counted without the batch dimension, as for Concat.
     "Slice": LayerSpec(required=["dim", "start", "length"]),
+    # An ImageNet network without its classifier: (3, H, W) to a feature map.
+    BACKBONE_LAYER_TYPE: LayerSpec(required=["name", "trainable"]),
 }
 
 # Layer types that merge 2+ branches back together instead of taking exactly

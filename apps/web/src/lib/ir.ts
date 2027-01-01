@@ -5,10 +5,8 @@
  * set in schema.py so the canvas can flag problems live. The server stays
  * authoritative — it re-validates on every save. */
 
-/** `string` is here for the opaque Custom node's `class_name` (R4.6),
- *  which the IR genuinely carries. No ParamKind renders a string editor
- *  yet, so no param editor offers one — the same documented gap that
- *  leaves Upsample's `mode` out of the editable params. */
+/** `string` is for a "choice" param and for the opaque Custom node's
+ *  `class_name` (R4.6), which has no editor. */
 export type ParamValue = number | boolean | number[] | string;
 export type Params = Record<string, ParamValue>;
 
@@ -20,13 +18,24 @@ export type ModelIr = {
   output: string;
 };
 
-export type ParamKind = "int" | "float" | "bool" | "size";
-export type ParamDef = { name: string; kind: ParamKind; required: boolean };
+export type ParamKind = "int" | "float" | "bool" | "size" | "choice";
+export type ParamDef = { name: string; kind: ParamKind; required: boolean; choices?: string[] };
 export type LayerDef = { type: string; group: LayerGroup; params: ParamDef[] };
 export type LayerGroup = "Linear" | "Convolution" | "Normalization" | "Activation" | "Pooling" | "Sequence" | "Merge";
 
 const req = (name: string, kind: ParamKind): ParamDef => ({ name, kind, required: true });
 const opt = (name: string, kind: ParamKind): ParamDef => ({ name, kind, required: false });
+
+/** Mirrors studio_ir.backbones: networks that start from ImageNet weights. */
+export const BACKBONE_LAYER_TYPE = "PretrainedBackbone";
+const BACKBONE_MIN_SIZE = 64;
+export const BACKBONES: Record<
+  string,
+  { channels: number; params: number; flopsPerPixel: number; activationsPerPixel: number }
+> = {
+  resnet18: { channels: 512, params: 11_176_512, flopsPerPixel: 72_480, activationsPerPixel: 118 },
+  resnet50: { channels: 2048, params: 23_508_032, flopsPerPixel: 163_688, activationsPerPixel: 557 },
+};
 
 export const LAYERS: LayerDef[] = [
   { type: "Linear", group: "Linear", params: [req("in_features", "int"), req("out_features", "int"), opt("bias", "bool")] },
@@ -72,6 +81,14 @@ export const LAYERS: LayerDef[] = [
       opt("bias", "bool"),
     ],
   },
+  {
+    type: BACKBONE_LAYER_TYPE,
+    group: "Convolution",
+    params: [
+      { name: "name", kind: "choice", required: true, choices: Object.keys(BACKBONES) },
+      req("trainable", "bool"),
+    ],
+  },
   { type: "BatchNorm2d", group: "Normalization", params: [req("num_features", "int")] },
   { type: "BatchNorm1d", group: "Normalization", params: [req("num_features", "int")] },
   { type: "LayerNorm", group: "Normalization", params: [req("normalized_shape", "int")] },
@@ -87,8 +104,7 @@ export const LAYERS: LayerDef[] = [
   { type: "MaxPool2d", group: "Pooling", params: [req("kernel_size", "size"), opt("stride", "size"), opt("padding", "size")] },
   { type: "AvgPool2d", group: "Pooling", params: [req("kernel_size", "size"), opt("stride", "size"), opt("padding", "size")] },
   { type: "AdaptiveAvgPool2d", group: "Pooling", params: [req("output_size", "size")] },
-  // `mode` (e.g. "nearest"/"bilinear") is a string enum the editor has no
-  // ParamKind for yet, so it's left out of the editable params here; it
+  // `mode` (e.g. "nearest"/"bilinear") is left out of the editable params: it
   // stays a valid optional param server-side and simply defaults there.
   { type: "Upsample", group: "Pooling", params: [req("scale_factor", "size")] },
   {
@@ -414,6 +430,21 @@ function inferNode(node: IrNode, shape: number[]): { shape: number[]; params: nu
       const feed = d * ff + ff + (ff * d + d);
       return { shape: [shape[0], d], params: attn + feed + 2 * (2 * d) };
     }
+    case BACKBONE_LAYER_TYPE: {
+      if (shape.length !== 3 || shape[0] !== 3) {
+        throw new ShapeError(`${id}: ${t} expects a colour image (3, H, W), got ${fmt(shape)}.`);
+      }
+      const [, h, w] = shape;
+      if (Math.min(h, w) < BACKBONE_MIN_SIZE) {
+        throw new ShapeError(
+          `${id}: ${t} needs images of at least ${BACKBONE_MIN_SIZE} x ${BACKBONE_MIN_SIZE}, got ${h} x ${w}.`,
+        );
+      }
+      const name = String(p.name);
+      if (!Object.hasOwn(BACKBONES, name)) throw new ShapeError(`${id}: unknown network ${name}.`);
+      const { channels, params } = BACKBONES[name];
+      return { shape: [channels, Math.ceil(h / 32), Math.ceil(w / 32)], params };
+    }
     default:
       throw new ShapeError(`No shape rule for layer type ${t}.`);
   }
@@ -596,6 +627,8 @@ export function defaultParams(type: string, incoming: number[]): Params {
       return { embed_dim: last, num_heads: 1 };
     case "TransformerEncoderLayer":
       return { d_model: last, nhead: 1, dim_feedforward: 256 };
+    case BACKBONE_LAYER_TYPE:
+      return { name: "resnet18", trainable: false };
     case "Concat":
       return { dim: 0 };
     case "Slice":

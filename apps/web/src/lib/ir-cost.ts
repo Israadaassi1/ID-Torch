@@ -7,7 +7,7 @@
  * fragmentation, cuDNN workspaces) is not. Treat them as "the right order of
  * magnitude", which is what you need to compare architectures and pick a batch size. */
 
-import { rolesOf, type IrNode, type ModelIr, type ShapeResult } from "./ir";
+import { BACKBONE_LAYER_TYPE, BACKBONES, rolesOf, type IrNode, type ModelIr, type ShapeResult } from "./ir";
 
 const numel = (shape: readonly number[]) => shape.reduce((a, b) => a * b, 1);
 
@@ -100,6 +100,8 @@ export function nodeFlops(node: IrNode, inShape: readonly number[], outShape: re
       const ff = num(p.dim_feedforward, 2048);
       return 8 * s * d * d + 4 * s * s * d + 4 * s * d * ff + 4 * s * d;
     }
+    case BACKBONE_LAYER_TYPE:
+      return (BACKBONES[String(p.name)]?.flopsPerPixel ?? 0) * numel(inShape.slice(1));
     // Flatten, Dropout (inference), Embedding (a lookup), Identity and Slice do
     // no arithmetic.
     default:
@@ -126,12 +128,14 @@ export type CostOptions = {
 export type CostEstimate = {
   perNode: NodeCost[];
   flopsPerSample: number;
-  /** Forward + backward: the backward pass costs about twice the forward. */
+  /** Forward + backward: the backward pass costs about twice the forward. A
+   *  frozen backbone has no backward pass. */
   trainFlopsPerSample: number;
   paramBytes: number;
   /** Activations kept for the backward pass at this batch size. */
   activationBytes: number;
-  /** Weights + gradients + optimizer state + activations. */
+  /** Weights + gradients + optimizer state + activations. A frozen backbone
+   *  needs only its weights. */
   trainingBytes: number;
   /** Weights + the largest layer's input and output for one batch. */
   inferenceBytes: number;
@@ -153,6 +157,8 @@ export function estimateCost(ir: ModelIr, shapes: ShapeResult, opts: CostOptions
   const outOf = new Map<string, number[]>();
   let activationValues = numel(ir.input_shape); // the input batch is kept too
   let widest = 0;
+  let frozenFlops = 0;
+  let frozenParams = 0;
   for (const resolved of shapes.nodes) {
     const node = ir.nodes.find((n) => n.id === resolved.id);
     if (!node) break;
@@ -172,6 +178,15 @@ export function estimateCost(ir: ModelIr, shapes: ShapeResult, opts: CostOptions
         : nodeFlops(node, inShapes[0], out);
     perNode.push({ id: node.id, type: node.type, flops });
     activationValues += numel(out);
+    if (node.type === BACKBONE_LAYER_TYPE) {
+      if (node.params.trainable) {
+        activationValues +=
+          (BACKBONES[String(node.params.name)]?.activationsPerPixel ?? 0) * numel(inShapes[0].slice(1));
+      } else {
+        frozenFlops += flops;
+        frozenParams += resolved.param_count ?? 0;
+      }
+    }
     widest = Math.max(widest, inShapes.reduce((sum, s) => sum + numel(s), numel(out)));
     outOf.set(node.id, out);
   }
@@ -182,10 +197,11 @@ export function estimateCost(ir: ModelIr, shapes: ShapeResult, opts: CostOptions
   return {
     perNode,
     flopsPerSample,
-    trainFlopsPerSample: flopsPerSample * 3,
+    trainFlopsPerSample: flopsPerSample * 3 - frozenFlops * 2,
     paramBytes,
     activationBytes,
-    trainingBytes: paramBytes * (1 + copies) + activationBytes,
+    trainingBytes:
+      paramBytes + (shapes.total_params - frozenParams) * BYTES * copies + activationBytes,
     inferenceBytes: paramBytes + batch * widest * BYTES,
     batch,
   };

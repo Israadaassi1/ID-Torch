@@ -18,6 +18,8 @@ Contract with the executor:
   ./outputs/summary.json
 - resuming: reads ./resume.pt and, if present, ./resume_optimizer.pt, which
   then decides the weights and epoch; config "best_metric" is used without it
+- a model with a PretrainedBackbone layer: reads ./pretrained_<name>.pth on the
+  first launch, and stops if it is missing
 - prints human-readable progress to stdout
 '''
 
@@ -105,6 +107,19 @@ def save_checkpoint(model, optimizer, scaler, progress):
     flush_metrics()
 
 
+def load_pretrained(model):
+    # The class is in the user's model.py (studio_ir/backbones.py wrote it).
+    for layer, module in model.named_modules():
+        if type(module).__name__ != "PretrainedBackbone":
+            continue
+        path = f"pretrained_{module.name}.pth"
+        if not os.path.exists(path):  # never train from random weights unnoticed
+            raise SystemExit(f"no pretrained weights for {module.name!r} (layer {layer!r})")
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        module.net.load_state_dict({k: v for k, v in state.items() if not k.startswith("fc.")})
+        print(f"{layer}: starting from the ImageNet weights of {module.name}", flush=True)
+
+
 def resume_progress(model, optimizer, scaler, lr, use_amp):
     """Where to carry on from: the beginning, unless this run was paused."""
     os.makedirs("outputs", exist_ok=True)
@@ -118,6 +133,8 @@ def resume_progress(model, optimizer, scaler, lr, use_amp):
             # score so far, never write best.pt: it could replace a better one.
             progress["best"] = CONFIG.get("best_metric")
             progress["best_unknown"] = progress["best"] is None
+        else:
+            load_pretrained(model)
         return progress
     state = torch.load("resume_optimizer.pt", map_location="cpu", weights_only=True)
     model.load_state_dict(state["model"])

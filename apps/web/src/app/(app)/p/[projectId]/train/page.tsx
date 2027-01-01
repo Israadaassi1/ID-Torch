@@ -20,7 +20,7 @@ import { bestEpoch, runProgress, sysGauges, type LiveProgress } from "@/lib/trai
 import { studioSocket, type WsEnvelope } from "@/lib/ws";
 
 /** Failures no diagnosis is queued for: the run's code did nothing wrong. */
-const UNDIAGNOSED = new Set<unknown>(["time_limit", "sandbox_unavailable"]);
+const UNDIAGNOSED = new Set<unknown>(["time_limit", "sandbox_unavailable", "pretrained_unavailable"]);
 
 const STATUS_TONE: Record<string, Tone> = {
   queued: "default",

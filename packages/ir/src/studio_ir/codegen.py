@@ -9,6 +9,7 @@ for everything."""
 
 from typing import Any
 
+from studio_ir.backbones import BACKBONE_IMPORT, BACKBONE_LAYER_TYPE, BACKBONE_SOURCE
 from studio_ir.schema import (
     FORCE_BATCH_FIRST,
     INPUT_ROLES,
@@ -45,6 +46,7 @@ PARAM_ORDER: dict[str, list[str]] = {
     "MultiheadAttention": ["embed_dim", "num_heads", "dropout"],
     "TransformerEncoderLayer": ["d_model", "nhead", "dim_feedforward", "dropout"],
     "TransformerDecoderLayer": ["d_model", "nhead", "dim_feedforward", "dropout"],
+    BACKBONE_LAYER_TYPE: ["name", "trainable"],
 }
 
 def _render_value(value: Any) -> str:
@@ -168,9 +170,11 @@ def render_model_code(ir: ModelIR) -> str:
             "cannot be generated from it. Edit the model's source directly."
         )
     sequential = _is_pure_sequential(ir)
+    has_backbone = any(node.type == BACKBONE_LAYER_TYPE for node in ir.nodes)
     lines = [
         "import torch",
         "from torch import nn",
+        *([BACKBONE_IMPORT] if has_backbone else []),
         "",
         "",
         f"class {ir.name}(nn.Module):",
@@ -183,7 +187,8 @@ def render_model_code(ir: ModelIR) -> str:
         if node.type in MERGE_LAYER_TYPES or node.type == SLICE_LAYER_TYPE:
             continue  # plain tensor ops, not nn.Modules
         args = _render_args(node.type, node.params)
-        lines.append(f"        self.{node.id} = nn.{node.type}({args})")
+        prefix = "" if node.type == BACKBONE_LAYER_TYPE else "nn."
+        lines.append(f"        self.{node.id} = {prefix}{node.type}({args})")
     lines += ["", "    def forward(self, x: torch.Tensor) -> torch.Tensor:"]
     if sequential:
         for node in ir.nodes:
@@ -200,4 +205,7 @@ def render_model_code(ir: ModelIR) -> str:
                 input_var = _var(node.inputs[0])
             lines.extend(_forward_lines_dag(node, input_var))
         lines += [f"        return {_var(ir.output)}", ""]
+    if has_backbone:
+        # After the model: the parser takes the first module class as the model.
+        lines += ["", BACKBONE_SOURCE]
     return "\n".join(lines)

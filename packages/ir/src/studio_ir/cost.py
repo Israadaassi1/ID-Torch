@@ -17,6 +17,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from studio_ir.backbones import BACKBONE_LAYER_TYPE, BACKBONES
 from studio_ir.schema import (
     INPUT_ROLES,
     MERGE_LAYER_TYPES,
@@ -128,6 +129,8 @@ def _single_node_flops(node: LayerNode, in_shape: Shape, out_shape: Shape) -> in
         d = in_shape[1] if len(in_shape) > 1 else 0
         ff = _num(p.get("dim_feedforward"), 2048)
         return 8 * s * d * d + 4 * s * s * d + 4 * s * d * ff + 4 * s * d
+    if t == BACKBONE_LAYER_TYPE:
+        return BACKBONES[p["name"]].flops_per_pixel * _numel(in_shape[1:])
     # Flatten, Dropout (inference), Embedding (a lookup), Identity and Slice do
     # no arithmetic.
     return 0
@@ -164,12 +167,14 @@ class NodeCost(BaseModel):
 class CostReport(BaseModel):
     per_node: list[NodeCost]
     flops_per_sample: int
-    # Forward + backward: the backward pass costs about twice the forward.
+    # Forward + backward: the backward pass costs about twice the forward. A
+    # frozen backbone has no backward pass.
     train_flops_per_sample: int
     param_bytes: int
     # Activations kept for the backward pass at this batch size.
     activation_bytes: int
-    # Weights + gradients + optimizer state + activations.
+    # Weights + gradients + optimizer state + activations. A frozen backbone
+    # needs only its weights.
     training_bytes: int
     # Weights + the widest layer's input and output for one batch.
     inference_bytes: int
@@ -211,6 +216,7 @@ def build_cost_report(
     per_node: list[NodeCost] = []
     activation_values = _numel(model_input)
     widest = 0
+    frozen_flops = frozen_params = 0
 
     for node, node_report in zip(ir.nodes, report.nodes, strict=True):
         # Non-None for every node: the guard above rejected an incomplete report.
@@ -227,6 +233,15 @@ def build_cost_report(
             in_shape = model_input if not node.inputs else shapes_by_id[node.inputs[0]]
             flops = _single_node_flops(node, in_shape, out_shape)
             in_numel = _numel(in_shape)
+        if node.type == BACKBONE_LAYER_TYPE:
+            if node.params["trainable"]:
+                activation_values += (
+                    BACKBONES[node.params["name"]].activations_per_pixel
+                    * _numel(in_shape[1:])
+                )
+            else:
+                frozen_flops += flops
+                frozen_params += node_report.param_count or 0
 
         per_node.append(NodeCost(id=node.id, type=node.type, flops=flops))
         activation_values += _numel(out_shape)
@@ -239,10 +254,14 @@ def build_cost_report(
     return CostReport(
         per_node=per_node,
         flops_per_sample=flops_per_sample,
-        train_flops_per_sample=flops_per_sample * 3,
+        train_flops_per_sample=flops_per_sample * 3 - frozen_flops * 2,
         param_bytes=param_bytes,
         activation_bytes=activation_bytes,
-        training_bytes=param_bytes * (1 + copies) + activation_bytes,
+        training_bytes=(
+            param_bytes
+            + (report.total_params - frozen_params) * _BYTES * copies
+            + activation_bytes
+        ),
         inference_bytes=param_bytes + batch * widest * _BYTES,
         batch=batch,
     )

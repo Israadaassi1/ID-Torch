@@ -37,7 +37,7 @@
 | FR-2 Agent | 8 / 0 / 0 | None |
 | FR-3 Datasets | 6 / 1 / 0 | Hugging Face dataset ids as a source (3.2) |
 | FR-4 Visualization | 3 / 0 / 0 | None |
-| FR-5 Model builder | 4 / 2 / 0 | Pretrained backbones in the IR, and reading code with Add or Concat back into a graph (5.4); fine-tuning from pretrained weights (5.6) |
+| FR-5 Model builder | 4 / 2 / 0 | Reading code with Add or Concat back into a graph (5.4); pretrained weights for the detection and seq2seq templates (5.6). Image classifiers have them since 2026-12-31 |
 | FR-6 Codegen | 3 / 1 / 0 | Audio and video datasets (6.2) |
 | FR-7 Training | 5 / 0 / 1 | Multi-GPU is missing (7.6). GPU utilization (7.2) is built but has not been tried on a GPU |
 | FR-8 Experiments | 5 / 0 / 0 | None |
