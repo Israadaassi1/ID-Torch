@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Datasets can be imported from Hugging Face by name or link: images, audio and text with classes, translations and tables. Only public datasets. The worker needs to reach `datasets-server.huggingface.co` and `huggingface.co`, which redirects to its download servers. New dependency: `pyarrow`.
+- The built-in MNIST, FashionMNIST and KMNIST datasets import again. Each has 60,000 images, and ingest refused archives of more than 50,000 files. The limit is now 100,000, for uploads too.
+- The builder shows `bias` and `affine` as on when they are not set, which is what PyTorch does. It showed them as off.
 - Image classifiers can start from ImageNet weights: two new templates, ResNet-18 and ResNet-50, and a `PretrainedBackbone` layer in the builder. The network is frozen by default, so only your last layer is trained. The training worker downloads the weights once from `download.pytorch.org` (which redirects to another PyTorch address), checks them and keeps them in object storage, so it needs internet access the first time. If they can't be fetched, the run fails and says so.
 - The prediction inspector works for segmentation and detection models: it paints the mask or draws the boxes on your image. `predict-sample` returns `overlay_png` and `regions`, or `boxes`.
 - Following a link or using the command palette asks before unsaved model edits are lost, in the builder and in the code editor.

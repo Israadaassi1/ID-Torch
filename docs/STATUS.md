@@ -9,7 +9,7 @@ The requirement-by-requirement history is in [11-remaining-roadmap.md](11-remain
 | Area | What works | Where |
 |---|---|---|
 | Accounts and projects | Email and password, GitHub sign-in, roles, invitations (emailed when SMTP is set), per-project API keys, quotas, audit log | `api/auth/`, `api/projects/`, `api/quotas.py`, `api/audit/` |
-| Datasets | Upload, URL and torchvision sources; CSV, JSONL, zip, image, audio and video ingest; image masks and COCO boxes; profiling, charts with PNG export, splits, leakage check, AI report with its charts | `api/datasets/` |
+| Datasets | Upload, URL, Hugging Face and torchvision sources; CSV, JSONL, zip, image, audio and video ingest; image masks and COCO boxes; profiling, charts with PNG export, splits, leakage check, AI report with its charts | `api/datasets/` |
 | Models | Templates, two of them on pretrained ImageNet networks; code editor; layer list and drag-and-drop canvas, with branches; AI code edit and project generation | `api/mlmodels/`, `packages/ir/` |
 | Training | Tabular, image, text, audio, segmentation, detection and text-to-text trainers; pause, resume, stop, optional time limit, logs, metrics, live progress within an epoch, failure diagnosis | `api/training/` |
 | Experiments | Compare, natural-language search, reproduce, apply a suggested fix | `api/experiments/`, `api/runs/router.py` |
@@ -72,6 +72,7 @@ Audio and video note: audio can be ingested and used for training. Video can onl
 | Uploads made concurrently before the fix may already be mixed. Suspects: versions of one dataset that share `storage_prefix` but differ in size or row count. Splits share it with equal values. Nothing detects or repairs this. | `api/datasets/service.py` (`chart_object_key`) |
 | Splits that missed their AI report, and image galleries of datasets ingested before 2026-12-30, are not filled in afterwards. | `api/datasets/report.py`, `api/datasets/profilers.py` |
 | Segmentation and detection datasets have no class-balanced splits. | `api/datasets/layouts.py` |
+| A Hugging Face import takes one subset and one split, and only from the Parquet copy Hugging Face makes. Datasets without one, and those it converts only in part (the largest), are refused. So are splits of more than 100,000 images or clips. Rows without a class are left out of image, audio and text datasets without saying so. Boxes and masks are not imported as labels. | `api/datasets/huggingface.py` |
 | Cancelling a dataset or explanation job waits for the current step when that is torchvision's own download, the profiling of one file, or an explanation's downloads. | `api/datasets/ingest.py`, `api/datasets/fetch.py`, `api/explain/worker.py` |
 
 ### Jobs, serving, tests
@@ -114,7 +115,7 @@ These were deferred in [11-remaining-roadmap.md](11-remaining-roadmap.md) sectio
 - Training on video.
 - Pretrained weights other than ImageNet ResNet-18 and ResNet-50, and for anything but images.
 - Google sign-in. Only GitHub is implemented (`api/auth/oauth.py`).
-- Hugging Face dataset ids as a source (`api/datasets/fetch.py`).
+- Private and gated Hugging Face datasets, and importing models from Hugging Face.
 
 ### Deployment tier
 

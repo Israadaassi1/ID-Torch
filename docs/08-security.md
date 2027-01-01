@@ -7,7 +7,7 @@
 > - Sign-in: password (argon2id) and GitHub OAuth with PKCE. No Google, no breach-list check.
 > - API keys: `psa_` prefix, SHA-256 at rest, sent as `Authorization: Bearer`, limited to one project. No permission sets. Endpoint keys: `pse_`, sent as `X-Endpoint-Key`.
 > - The default sandbox mode (`subprocess`, also used by the dev compose stack) has no isolation. The production stack uses `broker` mode: the controls of `container` mode, started by a small service that alone holds the Docker socket (`sandbox_broker.py`). Neither has GPU, a disk quota, a training wall-clock limit or a metrics socket; gVisor is optional and untested.
-> - The URL dataset source connects only to public addresses, checked on every redirect (`safe_http.py`).
+> - The URL and Hugging Face dataset sources connect only to public addresses, checked on every redirect (`safe_http.py`).
 > - Deployed models run in the same sandbox as other user code, one process per build, without network. The isolation is that of the sandbox mode: none in `subprocess` mode.
 > - Not present: gitleaks, semgrep, ZAP, key-rotation runbooks, account deletion, encryption at rest, secret scanning of model output.
 
