@@ -185,6 +185,18 @@ describe("estimateCost with branches", () => {
     ]);
   });
 
+  it.each(["backbone_frozen", "backbone_trainable"] as const)("matches the server for %s", (name) => {
+    const { ir: raw, flops, training } = fixtures.valid[name];
+    const ir = irFromJson(raw)!;
+    const cost = estimateCost(ir, inferShapes(ir));
+    expect(Object.fromEntries(cost.perNode.map((n) => [n.id, n.flops]))).toEqual(flops);
+    expect({
+      train_flops_per_sample: cost.trainFlopsPerSample,
+      activation_bytes: cost.activationBytes,
+      training_bytes: cost.trainingBytes,
+    }).toEqual(training);
+  });
+
   it("still costs the branches declared after a layer of unknown shape", () => {
     const ir = irFromJson(fixtures.valid.concat_channels.ir)!;
     const walk = inferShapes(ir);

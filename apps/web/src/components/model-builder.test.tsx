@@ -34,7 +34,7 @@ function show(ir = residual()) {
 }
 
 const button = (name: string | RegExp) => screen.getByRole("button", { name }) as HTMLButtonElement;
-const field = (name: string) => screen.getByRole("combobox", { name }) as HTMLSelectElement;
+const field = (name: string | RegExp) => screen.getByRole("combobox", { name }) as HTMLSelectElement;
 const select = (id: string) => fireEvent.click(button(new RegExp(`^${id}(Conv2d|Add|ReLU|BatchNorm2d)`)));
 
 async function save() {
@@ -489,5 +489,23 @@ describe("decoder roles on the canvas", () => {
     pointer("pointerup", node("dec"), at("dec"));
     expect(field("Target input of dec").value).toBe("tgt_emb");
     expect(field("Memory input of dec").value).toBe("enc");
+  });
+});
+
+describe("a pretrained backbone", () => {
+  it("offers its networks and saves the choice", async () => {
+    show(irFromJson(fixtures.valid.backbone_frozen.ir)!);
+    fireEvent.click(button(/^backbonePretrainedBackbone/));
+    expect([...field(/^name/).options].map((o) => o.value)).toEqual(["resnet18", "resnet50"]);
+    fireEvent.click(screen.getByRole("checkbox", { name: /^trainable/ }));
+    expect((await save()).nodes[0].params).toEqual({ name: "resnet18", trainable: true });
+  });
+
+  it("flags the layer after it when the network's size changes", () => {
+    show(irFromJson(fixtures.valid.backbone_frozen.ir)!);
+    fireEvent.click(button(/^backbonePretrainedBackbone/));
+    fireEvent.change(field(/^name/), { target: { value: "resnet50" } });
+    expect(button("Save as new version").disabled).toBe(true);
+    expect(screen.getAllByText(/in_features=512 but the incoming feature size is 2048/).length).toBeGreaterThan(0);
   });
 });

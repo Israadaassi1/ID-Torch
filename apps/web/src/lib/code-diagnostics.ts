@@ -71,7 +71,8 @@ export type ModelSourceExtract = {
 
 const CLASS_RE = /^class\s+([A-Za-z_]\w*)\s*\(\s*nn\.Module\s*\)\s*:/;
 const DEF_RE = /^\s*def\s+([A-Za-z_]\w*)\s*\(/;
-const ASSIGN_RE = /^(\s*)self\.([A-Za-z_]\w*)(\s*=\s*)(nn\.([A-Za-z_]\w*)\((.*)\))\s*$/;
+/** `nn.<Type>(...)`, or the one class that generated code defines itself. */
+const ASSIGN_RE = /^(\s*)self\.([A-Za-z_]\w*)(\s*=\s*)((?:nn\.(?!PretrainedBackbone\b)|(?=PretrainedBackbone\())([A-Za-z_]\w*)\((.*)\))\s*$/;
 const FORWARD_CALL_RE = /^(\s*)x(\s*=\s*)(self\.([A-Za-z_]\w*)\(\s*x\s*\))\s*$/;
 const RETURN_X_RE = /^\s*return\s+x\s*$/;
 const SUPER_RE = /^\s*super\(\)\.__init__\(\)\s*$/;
@@ -79,7 +80,7 @@ const DOC_SHAPE_RE = /Input shape:\s*\(([\d,\s]+)\)/;
 
 /** Params `@/lib/ir` deliberately leaves out of its layer catalog but the
  * server accepts, so they must not be reported as unknown: `mode` is a string
- * enum the param editor has no kind for, and `batch_first` is this platform's
+ * enum the param editor leaves out, and `batch_first` is this platform's
  * tensor convention (codegen always emits it, the Python parser drops it). */
 const EXTRA_PARAMS: Record<string, string[]> = {
   Upsample: ["mode"],
@@ -268,9 +269,11 @@ export function paramsFromArgs(type: string, args: string): ArgResult {
       unknown.push(name);
       continue;
     }
-    // String params are outside `@/lib/ir`'s value types (see EXTRA_PARAMS)
-    // and no shape rule reads them, so they are accepted and dropped.
+    // No shape rule reads a string (see EXTRA_PARAMS) unless it is a choice.
     if (value !== STRING) params[name] = value;
+    else if (def?.params.some((p) => p.name === name && p.kind === "choice")) {
+      params[name] = raw.trim().slice(1, -1);
+    }
   }
   return { ok: true, params, unknown };
 }

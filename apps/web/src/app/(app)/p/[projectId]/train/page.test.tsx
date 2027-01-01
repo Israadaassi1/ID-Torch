@@ -95,6 +95,7 @@ describe("train page failed run", () => {
   it.each([
     ["time_limit", false],
     ["sandbox_unavailable", false],
+    ["pretrained_unavailable", false],
     [1, true],
   ])("with exit code %s waits for a diagnosis: %s", async (exit_code, waits) => {
     Object.assign(run, { status: "failed", failure: { exit_code, tail: ["why it failed"] } });

@@ -28,6 +28,7 @@ import {
   type LayerGroup,
   type ModelIr,
   type ParamDef,
+  type ParamValue,
 } from "@/lib/ir";
 import {
   NODE_H,
@@ -739,7 +740,7 @@ function Inspector({
   graph: Graph;
   node: IrNode | null;
   onRename: (id: string) => void;
-  onParam: (name: string, value: number | boolean | number[] | undefined) => void;
+  onParam: (name: string, value: ParamValue | undefined) => void;
   onConnect: (from: string, slot?: number) => void;
   onDisconnect: (from: string) => void;
 }) {
@@ -770,15 +771,11 @@ function Inspector({
         <IdField id={node.id} onRename={onRename} />
         <InputsEditor graph={graph} node={node} onConnect={onConnect} onDisconnect={onDisconnect} />
         {def?.params.map((d) => {
-          // Bound before the JSX so the typeof check actually narrows: no
-          // ParamKind renders a string editor, so a string-valued param
-          // (the Custom node's class_name) has no field to fill.
-          const raw = node.params[d.name];
           return (
             <ParamField
               key={`${node.id}:${d.name}`}
               def={d}
-              value={typeof raw === "string" ? undefined : raw}
+              value={node.params[d.name]}
               onChange={(v) => onParam(d.name, v)}
             />
           );
@@ -917,8 +914,8 @@ function ParamField({
   onChange,
 }: {
   def: ParamDef;
-  value: number | boolean | number[] | undefined;
-  onChange: (v: number | boolean | number[] | undefined) => void;
+  value: ParamValue | undefined;
+  onChange: (v: ParamValue | undefined) => void;
 }) {
   const label = (
     <span>
@@ -937,6 +934,23 @@ function ParamField({
           onChange={(e) => onChange(e.target.checked)}
           className="size-4 accent-primary"
         />
+      </label>
+    );
+  }
+
+  if (def.kind === "choice") {
+    return (
+      <label className="flex flex-col gap-1 text-xs text-fg-muted">
+        {label}
+        <select
+          value={String(value ?? "")}
+          onChange={(e) => onChange(e.target.value)}
+          className="rounded-lg border border-white/10 bg-elevated px-3 py-2 text-sm text-fg"
+        >
+          {def.choices?.map((choice) => (
+            <option key={choice}>{choice}</option>
+          ))}
+        </select>
       </label>
     );
   }
@@ -974,7 +988,7 @@ function SizeField({
 }: {
   def: ParamDef;
   label: React.ReactNode;
-  value: number | boolean | number[] | undefined;
+  value: ParamValue | undefined;
   onChange: (v: number | number[] | undefined) => void;
 }) {
   const [text, setText] = useState(formatParam(value as number | number[] | undefined));

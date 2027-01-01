@@ -283,6 +283,14 @@ describe("constructor arguments", () => {
     });
   });
 
+  it("keeps a string that is a choice", () => {
+    expect(paramsFromArgs("PretrainedBackbone", "name='resnet18', trainable=False")).toEqual({
+      ok: true,
+      params: { name: "resnet18", trainable: false },
+      unknown: [],
+    });
+  });
+
   it("gives up on a value it cannot read rather than guessing one", () => {
     expect(paramsFromArgs("Linear", "in_features=num_features, out_features=2")).toEqual({
       ok: false,
@@ -345,5 +353,45 @@ describe("Slice and the decoder layer", () => {
     expect(messages).not.toContain("outside the supported layer set");
     expect(messages).not.toContain("custom code.");
     expect(messages).toContain("takes two inputs");
+  });
+});
+
+describe("a pretrained backbone", () => {
+  // As studio_ir renders it: the class follows the model.
+  const source = (shape: string, call = "PretrainedBackbone(name='resnet18', trainable=False)") => `import torch
+from torch import nn
+from torchvision import models
+
+
+class Net(nn.Module):
+    """Input shape: ${shape} (batch dimension excluded)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.backbone = ${call}
+        self.gap = nn.AdaptiveAvgPool2d(output_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.backbone(x)
+        x = self.gap(x)
+        return x
+
+
+class PretrainedBackbone(nn.Module):
+    def __init__(self, name: str, trainable: bool) -> None:
+        super().__init__()
+        self.name = name
+`;
+
+  it("is checked like any other layer", () => {
+    expect(modelCodeDiagnostics(source("(3, 224, 224)"))).toEqual([]);
+    const [problem] = modelCodeDiagnostics(source("(3, 32, 32)"));
+    expect(problem.message).toBe("backbone: PretrainedBackbone needs images of at least 64 x 64, got 32 x 32.");
+    expect(problem.severity).toBe("error");
+  });
+
+  it("is not a torch layer", () => {
+    const found = modelCodeDiagnostics(source("(3, 224, 224)", "nn.PretrainedBackbone(name='resnet18', trainable=False)"));
+    expect(found[0].message).toContain("Not checked here");
   });
 });
