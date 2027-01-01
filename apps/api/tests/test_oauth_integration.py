@@ -1,19 +1,30 @@
-"""GitHub OAuth (FR-1.1), DB-backed half. Needs real Postgres, same as
-every integration test in this suite — the external GitHub calls
-(exchange_code_for_token, fetch_github_profile) are monkeypatched at the
+"""GitHub and Google sign-in (FR-1.1), DB-backed half. Needs real Postgres,
+same as every integration test in this suite — the external calls
+(exchange_code_for_token, fetch_github_profile and the Google pair) are monkeypatched at the
 router's own imported names, mirroring test_auth_deps.py's approach for
-auth/deps.py, so only GitHub's own API is mocked, not this app's logic."""
+auth/deps.py, so only the provider's own API is mocked, not this app's logic."""
 
+import asyncio
 import uuid
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from conftest import API_DIR, TEST_DB_URL
 from helpers import make_user
 from studio_api.auth import router as auth_router_module
 from studio_api.auth.oauth import find_or_create_oauth_user
 from studio_api.auth.tokens import mint_oauth_state
+from studio_api.db import dispose_engine, get_engine
+from studio_api.errors import ApiError
+from studio_api.models import OAuthIdentity, User
 from studio_api.settings import get_settings
 
 
@@ -26,6 +37,24 @@ def github_configured(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyp
     get_settings.cache_clear()
 
 
+@pytest.fixture
+def google_configured(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
+    monkeypatch.setenv("STUDIO_GOOGLE_CLIENT_ID", "google-client-id")
+    monkeypatch.setenv("STUDIO_GOOGLE_CLIENT_SECRET", "google-client-secret")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+async def _links(session, user_id) -> set[tuple[str, str]]:  # type: ignore[no-untyped-def]
+    rows = await session.execute(
+        select(OAuthIdentity.provider, OAuthIdentity.subject).where(
+            OAuthIdentity.user_id == user_id
+        )
+    )
+    return {(p, s) for p, s in rows}
+
+
 def _profile(github_id: int, email: str, name: str = "Ada") -> dict[str, str | None]:
     return {"id": str(github_id), "name": name, "avatar_url": None, "email": email}
 
@@ -33,8 +62,7 @@ def _profile(github_id: int, email: str, name: str = "Ada") -> dict[str, str | N
 async def test_creates_a_new_user_on_first_sign_in(db_session) -> None:  # type: ignore[no-untyped-def]
     user = await find_or_create_oauth_user(db_session, "github", _profile(1, "new@example.com"))
     assert user.email == "new@example.com"
-    assert user.oauth_provider == "github"
-    assert user.oauth_subject == "1"
+    assert await _links(db_session, user.id) == {("github", "1")}
     assert user.password_hash is None
 
 
@@ -51,17 +79,13 @@ async def test_links_to_an_existing_password_account_by_verified_email(
     async with client:
         existing = await make_user(client, "owner")
 
-    from sqlalchemy.ext.asyncio import async_sessionmaker
-
-    from studio_api.db import get_engine
-
     maker = async_sessionmaker(get_engine(), expire_on_commit=False)
     async with maker() as session:
         linked = await find_or_create_oauth_user(
             session, "github", _profile(3, existing["email"])
         )
         assert str(linked.id) == existing["id"]
-        assert linked.oauth_provider == "github"
+        assert await _links(session, linked.id) == {("github", "3")}
         # The password login path must still work — linking never clears it.
         assert linked.password_hash is not None
 
@@ -81,12 +105,155 @@ async def test_login_redirects_to_github_with_pkce_and_state(
     assert "state=" in location
 
 
-async def test_login_is_unavailable_when_not_configured(client: httpx.AsyncClient) -> None:
+@pytest.mark.parametrize("provider", ["github", "google"])
+async def test_login_says_so_when_not_configured(
+    client: httpx.AsyncClient, provider: str
+) -> None:
+    async with client:
+        r = await client.get(f"/api/v1/auth/oauth/{provider}/login", follow_redirects=False)
+    assert r.status_code == 302
+    assert r.headers["location"] == "http://localhost:3000/login?error=oauth_not_configured"
+
+
+@pytest.mark.parametrize("provider", ["github", "google"])
+async def test_cancelling_at_the_provider_returns_to_the_login_page(
+    client: httpx.AsyncClient, provider: str
+) -> None:
+    state = mint_oauth_state(provider, "verifier123")
     async with client:
         r = await client.get(
-            "/api/v1/auth/oauth/github/login", follow_redirects=False
+            f"/api/v1/auth/oauth/{provider}/callback?error=access_denied&state={state}",
+            follow_redirects=False,
         )
-    assert r.status_code == 503
+    assert r.status_code == 302
+    assert r.headers["location"].endswith("/login?error=oauth_failed")
+
+
+async def test_google_login_redirects_with_pkce_and_state(
+    google_configured: None, client: httpx.AsyncClient
+) -> None:
+    async with client:
+        r = await client.get("/api/v1/auth/oauth/google/login", follow_redirects=False)
+    assert r.status_code == 302
+    url = urlsplit(r.headers["location"])
+    assert (url.netloc, url.path) == ("accounts.google.com", "/o/oauth2/v2/auth")
+    query = parse_qs(url.query)
+    assert query["client_id"] == ["google-client-id"]
+    assert query["redirect_uri"] == ["http://localhost:8000/api/v1/auth/oauth/google/callback"]
+    assert query["response_type"] == ["code"]
+    assert query["code_challenge_method"] == ["S256"]
+    assert query["state"]
+
+
+async def test_google_callback_signs_in_and_rejects_a_github_state(
+    google_configured: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exchange = AsyncMock(return_value="ya29_fake")
+    email = f"g-{uuid.uuid4().hex[:8]}@example.com"
+    monkeypatch.setattr(auth_router_module, "exchange_google_code", exchange)
+    monkeypatch.setattr(
+        auth_router_module, "fetch_google_profile", AsyncMock(return_value=_profile(500, email))
+    )
+    callback = "/api/v1/auth/oauth/google/callback?code=abc&state="
+    async with client:
+        refused = await client.get(
+            callback + mint_oauth_state("github", "v"), follow_redirects=False
+        )
+        assert refused.headers["location"].endswith("/login?error=oauth_failed")
+        exchange.assert_not_awaited()
+
+        r = await client.get(callback + mint_oauth_state("google", "v"), follow_redirects=False)
+        fragment = parse_qs(urlsplit(r.headers["location"]).fragment)
+        me = await client.get(
+            "/api/v1/me", headers={"authorization": f"Bearer {fragment['access_token'][0]}"}
+        )
+    assert me.json()["email"] == email
+    exchange.assert_awaited_once_with(
+        "abc", "http://localhost:8000/api/v1/auth/oauth/google/callback", "v"
+    )
+
+
+async def test_one_account_keeps_both_links_when_an_email_changes(db_session) -> None:  # type: ignore[no-untyped-def]
+    first = await find_or_create_oauth_user(db_session, "github", _profile(10, "both@example.com"))
+    second = await find_or_create_oauth_user(db_session, "google", _profile(11, "both@example.com"))
+    assert first.id == second.id
+    assert await _links(db_session, first.id) == {("github", "10"), ("google", "11")}
+
+    for provider, subject in (("github", 10), ("google", 11)):
+        again = await find_or_create_oauth_user(
+            db_session, provider, _profile(subject, "moved@example.com")
+        )
+        assert again.id == first.id
+    assert await db_session.scalar(select(User.id).where(User.email == "moved@example.com")) is None
+
+
+async def test_simultaneous_first_sign_ins_make_one_account(_database: None) -> None:
+    maker = async_sessionmaker(get_engine(), expire_on_commit=False)
+
+    async def sign_in(provider: str, subject: int) -> uuid.UUID:
+        async with maker() as session:
+            profile = _profile(subject, "race@example.com")
+            return (await find_or_create_oauth_user(session, provider, profile)).id
+
+    ids = await asyncio.gather(
+        sign_in("github", 20), sign_in("github", 20), sign_in("google", 21), sign_in("google", 21)
+    )
+    assert len(set(ids)) == 1
+    async with maker() as session:
+        assert await _links(session, ids[0]) == {("github", "20"), ("google", "21")}
+
+
+async def test_a_deleted_account_cannot_sign_in(db_session) -> None:  # type: ignore[no-untyped-def]
+    user = await find_or_create_oauth_user(db_session, "google", _profile(30, "gone@example.com"))
+    user.deleted_at = datetime.now(UTC)
+    await db_session.commit()
+    for subject in (30, 31):  # its own link, and another account with its email
+        with pytest.raises(ApiError) as refused:
+            await find_or_create_oauth_user(
+                db_session, "google", _profile(subject, "gone@example.com")
+            )
+        assert refused.value.code == "auth.oauth_failed"
+
+
+async def test_migration_keeps_existing_links_both_ways() -> None:
+    cfg = Config(str(API_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", str(API_DIR / "migrations"))
+    cfg.set_main_option("sqlalchemy.url", TEST_DB_URL)
+    a, b, c = (uuid.uuid4() for _ in range(3))
+
+    async def run(sql: str, **params: object) -> list[tuple[object, ...]]:
+        async with get_engine().begin() as connection:
+            result = await connection.execute(text(sql), params)
+            rows = [tuple(row) for row in result] if result.returns_rows else []
+        await dispose_engine()
+        return rows
+
+    await asyncio.to_thread(command.downgrade, cfg, "e5b2f08a6c31")
+    try:
+        # a and b hold the same GitHub id, which the old columns allowed.
+        for user_id, subject, day in ((a, "900", 1), (b, "900", 2), (c, None, 3)):
+            await run(
+                "INSERT INTO users (id, email, name, oauth_provider, oauth_subject, created_at) "
+                "VALUES (:id, :email, 'x', :provider, :subject, :at)",
+                id=user_id,
+                email=f"{user_id}@example.com",
+                provider="github" if subject else None,
+                subject=subject,
+                at=datetime(2026, 1, day, tzinfo=UTC),
+            )
+    finally:
+        await asyncio.to_thread(command.upgrade, cfg, "head")
+    mine = "SELECT user_id, provider, subject FROM oauth_identities WHERE user_id = ANY(:ids)"
+    assert await run(mine, ids=[a, b, c]) == [(a, "github", "900")]
+
+    await asyncio.to_thread(command.downgrade, cfg, "e5b2f08a6c31")
+    try:
+        old = "SELECT oauth_provider, oauth_subject FROM users WHERE id = :id"
+        assert await run(old, id=a) == [("github", "900")]
+        assert await run(old, id=b) == [(None, None)]
+    finally:
+        await asyncio.to_thread(command.upgrade, cfg, "head")
+        await run("DELETE FROM users WHERE id = ANY(:ids)", ids=[a, b, c])
 
 
 async def test_callback_with_an_invalid_state_redirects_to_login_with_an_error(
@@ -122,8 +289,6 @@ async def test_callback_success_issues_tokens_for_a_new_user(
         assert r.status_code == 302
         location = r.headers["location"]
         assert location.startswith("http://localhost:3000/oauth/callback#")
-        from urllib.parse import parse_qs, urlsplit
-
         fragment = parse_qs(urlsplit(location).fragment)
         access_token = fragment["access_token"][0]
         assert fragment["refresh_token"]

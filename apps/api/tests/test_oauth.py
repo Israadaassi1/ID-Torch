@@ -1,4 +1,4 @@
-"""GitHub OAuth (FR-1.1). Pure logic and mocked httpx — no DB, no real
+"""GitHub and Google sign-in (FR-1.1). Pure logic and mocked httpx — no DB, no real
 network calls, no Postgres required."""
 
 import base64
@@ -12,7 +12,9 @@ from studio_api.auth.oauth import (
     _select_verified_email,
     build_authorize_url,
     exchange_code_for_token,
+    exchange_google_code,
     fetch_github_profile,
+    fetch_google_profile,
     generate_pkce_pair,
 )
 from studio_api.auth.tokens import verify_oauth_state
@@ -229,3 +231,48 @@ class TestFetchGithubProfile:
         with pytest.raises(ApiError) as exc:
             await fetch_github_profile("token")
         assert exc.value.code == "auth.oauth_email_unverified"
+
+
+class TestGoogle:
+    async def test_exchanges_the_code(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from studio_api.auth import oauth as oauth_module
+
+        fake = _FakeAsyncClient(
+            {oauth_module.GOOGLE_TOKEN_URL: _FakeResponse({"access_token": "ya29"})}
+        )
+        post = AsyncMock(wraps=fake.post)
+        fake.post = post  # type: ignore[method-assign]
+        monkeypatch.setattr("studio_api.auth.oauth.httpx.AsyncClient", lambda **_kw: fake)
+
+        assert await exchange_google_code("code", "https://cb", "verifier") == "ya29"
+        form = post.await_args.kwargs["data"]
+        assert form["grant_type"] == "authorization_code"
+        assert form["code_verifier"] == "verifier"
+
+    async def test_reads_the_profile(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        profile = await self._fetch(monkeypatch, email_verified=True)
+        assert profile == {
+            "id": "1098",
+            "name": "Ada L.",
+            "avatar_url": "https://p/a.png",
+            "email": "ada@example.com",
+        }
+
+    @pytest.mark.parametrize("claims", [{"email_verified": False}, {}])
+    async def test_refuses_an_unverified_email(
+        self, monkeypatch: pytest.MonkeyPatch, claims: dict[str, Any]
+    ) -> None:
+        with pytest.raises(ApiError) as exc:
+            await self._fetch(monkeypatch, **claims)
+        assert exc.value.code == "auth.oauth_email_unverified"
+
+    async def _fetch(self, monkeypatch: pytest.MonkeyPatch, **claims: Any) -> dict[str, Any]:
+        from studio_api.auth import oauth as oauth_module
+
+        body = {
+            "sub": "1098", "name": "Ada L.", "picture": "https://p/a.png",
+            "email": "Ada@example.com",
+        } | claims
+        fake = _FakeAsyncClient({oauth_module.GOOGLE_USERINFO_URL: _FakeResponse(body)})
+        monkeypatch.setattr("studio_api.auth.oauth.httpx.AsyncClient", lambda **_kw: fake)
+        return await fetch_google_profile("token")

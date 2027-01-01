@@ -40,7 +40,7 @@ x-app: &app
     STUDIO_S3_SECRET_KEY: ${STUDIO_S3_SECRET_KEY:?set in .env}
     STUDIO_JWT_SECRET: ${STUDIO_JWT_SECRET:?set in .env}
     STUDIO_CORS_ORIGINS: ${STUDIO_CORS_ORIGINS:?set in .env (e.g. ["https://app.example.com"])}
-    # Invite links and the GitHub OAuth callback; both default to localhost.
+    # Invite links and the GitHub and Google sign-in callbacks; both default to localhost.
     STUDIO_WEB_BASE_URL: ${STUDIO_WEB_BASE_URL:?set in .env (e.g. https://app.example.com)}
     STUDIO_API_BASE_URL: ${STUDIO_API_BASE_URL:?set in .env (e.g. https://app.example.com)}
 

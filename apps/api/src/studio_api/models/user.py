@@ -29,10 +29,21 @@ class User(TimestampMixin, Base):
     password_hash: Mapped[str | None] = mapped_column(String(256))  # null for OAuth-only
     name: Mapped[str] = mapped_column(String(120))
     avatar_url: Mapped[str | None] = mapped_column(String(2048))
-    oauth_provider: Mapped[str | None] = mapped_column(String(32))
-    oauth_subject: Mapped[str | None] = mapped_column(String(256))
     learning_mode_default: Mapped[bool] = mapped_column(server_default=text("false"))
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class OAuthIdentity(TimestampMixin, Base):
+    """A GitHub or Google account that signs in as this user. One user can have
+    several; `subject` is the provider's own id, which outlives an email change."""
+
+    __tablename__ = "oauth_identities"
+
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    subject: Mapped[str] = mapped_column(String(256), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
 
 
 class RefreshToken(TimestampMixin, Base):

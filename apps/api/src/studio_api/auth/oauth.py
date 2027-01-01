@@ -1,17 +1,12 @@
-"""GitHub OAuth (FR-1.1, docs/08-security.md §3): authorization code flow
-with PKCE, state verification, and provider-email-verification — hand-rolled
-against the raw endpoints rather than via authlib (not an installable
-dependency in this environment: no network-resolved lockfile regeneration
-available here, and `uv sync --frozen` in CI would reject an unpinned add).
-authlib was the security doc's suggested *implementation*, not an exposed
-contract; what it actually specifies — PKCE, a verified state parameter,
-verified provider emails — is what this module delivers.
+"""GitHub and Google sign-in (FR-1.1, docs/08-security.md §3): authorization
+code flow with PKCE, a verified state parameter and verified provider emails,
+written against the providers' own endpoints.
 
-Not a separate identity from password auth: an OAuth sign-in links to an
-existing account by verified email if one exists (GitHub itself vouches for
-the address's verification, which is exactly what makes this safe), so a
-user who registered with a password and later uses "Sign in with GitHub"
-on the same address gets one account, not two."""
+Not a separate identity from password auth: a sign-in links to an existing
+account by verified email if one exists (the provider vouches for the address),
+so a user who registered with a password and later uses "Continue with GitHub"
+on the same address gets one account, not two. Once linked, the provider's own
+id finds the account, so a changed email does not matter."""
 
 import base64
 import hashlib
@@ -21,10 +16,11 @@ from urllib.parse import urlencode
 
 import httpx
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.errors import ApiError
-from studio_api.models import User
+from studio_api.models import OAuthIdentity, User
 from studio_api.settings import get_settings
 
 PROVIDER = "github"
@@ -32,6 +28,12 @@ AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
 TOKEN_URL = "https://github.com/login/oauth/access_token"
 USER_URL = "https://api.github.com/user"
 EMAILS_URL = "https://api.github.com/user/emails"
+
+# From https://accounts.google.com/.well-known/openid-configuration
+GOOGLE_PROVIDER = "google"
+GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 
 
 def generate_pkce_pair() -> tuple[str, str]:
@@ -54,6 +56,21 @@ def build_authorize_url(redirect_uri: str, state: str, code_challenge: str) -> s
     return f"{AUTHORIZE_URL}?{urlencode(params)}"
 
 
+def build_google_authorize_url(redirect_uri: str, state: str, code_challenge: str) -> str:
+    params = {
+        "client_id": get_settings().google_client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+        # Otherwise a browser signed in to one Google account never offers another.
+        "prompt": "select_account",
+    }
+    return f"{GOOGLE_AUTHORIZE_URL}?{urlencode(params)}"
+
+
 def _select_verified_email(
     primary_email: str | None, emails: list[dict[str, Any]]
 ) -> str | None:
@@ -72,26 +89,47 @@ def _select_verified_email(
     return str(found) if found is not None else None
 
 
+async def _exchange(url: str, provider_name: str, form: dict[str, str]) -> str:
+    async with httpx.AsyncClient(timeout=10) as client:
+        response = await client.post(url, data=form, headers={"Accept": "application/json"})
+    response.raise_for_status()
+    access_token = response.json().get("access_token")
+    if not access_token:
+        raise ApiError(
+            "auth.oauth_failed", f"{provider_name} did not return an access token.", 502
+        )
+    return str(access_token)
+
+
 async def exchange_code_for_token(code: str, redirect_uri: str, code_verifier: str) -> str:
     settings = get_settings()
-    async with httpx.AsyncClient(timeout=10) as client:
-        response = await client.post(
-            TOKEN_URL,
-            data={
-                "client_id": settings.github_client_id,
-                "client_secret": settings.github_client_secret,
-                "code": code,
-                "redirect_uri": redirect_uri,
-                "code_verifier": code_verifier,
-            },
-            headers={"Accept": "application/json"},
-        )
-    response.raise_for_status()
-    body = response.json()
-    access_token = body.get("access_token")
-    if not access_token:
-        raise ApiError("auth.oauth_failed", "GitHub did not return an access token.", 502)
-    return str(access_token)
+    return await _exchange(
+        TOKEN_URL,
+        "GitHub",
+        {
+            "client_id": settings.github_client_id,
+            "client_secret": settings.github_client_secret,
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "code_verifier": code_verifier,
+        },
+    )
+
+
+async def exchange_google_code(code: str, redirect_uri: str, code_verifier: str) -> str:
+    settings = get_settings()
+    return await _exchange(
+        GOOGLE_TOKEN_URL,
+        "Google",
+        {
+            "grant_type": "authorization_code",
+            "client_id": settings.google_client_id,
+            "client_secret": settings.google_client_secret,
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "code_verifier": code_verifier,
+        },
+    )
 
 
 async def fetch_github_profile(access_token: str) -> dict[str, Any]:
@@ -123,34 +161,58 @@ async def fetch_github_profile(access_token: str) -> dict[str, Any]:
     }
 
 
-async def find_or_create_oauth_user(
-    session: AsyncSession, provider: str, profile: dict[str, Any]
-) -> User:
-    linked_user: User | None = await session.scalar(
-        select(User).where(User.oauth_provider == provider, User.oauth_subject == profile["id"])
-    )
-    if linked_user is not None:
-        return linked_user
+async def fetch_google_profile(access_token: str) -> dict[str, Any]:
+    async with httpx.AsyncClient(timeout=10) as client:
+        response = await client.get(
+            GOOGLE_USERINFO_URL, headers={"Authorization": f"Bearer {access_token}"}
+        )
+    response.raise_for_status()
+    claims = response.json()
+    email = claims.get("email")
+    if not email or claims.get("email_verified") is not True:
+        raise ApiError(
+            "auth.oauth_email_unverified",
+            "Your Google account has no verified email address.",
+            403,
+        )
+    return {
+        "id": str(claims["sub"]),
+        "name": (claims.get("name") or "Google user").strip(),
+        "avatar_url": claims.get("picture"),
+        "email": email.strip().lower(),
+    }
 
-    existing_user: User | None = await session.scalar(
+
+async def _link_or_create(session: AsyncSession, provider: str, profile: dict[str, Any]) -> User:
+    identity = await session.get(OAuthIdentity, (provider, profile["id"]))
+    if identity is not None:
+        linked = await session.get(User, identity.user_id)
+        if linked is None or linked.deleted_at is not None:
+            raise ApiError("auth.oauth_failed", "This account no longer exists.", 403)
+        return linked
+
+    user: User | None = await session.scalar(
         select(User).where(User.email == profile["email"], User.deleted_at.is_(None))
     )
-    if existing_user is not None:
-        existing_user.oauth_provider = provider
-        existing_user.oauth_subject = profile["id"]
-        session.add(existing_user)
-        await session.commit()
-        await session.refresh(existing_user)
-        return existing_user
-
-    user = User(
-        email=profile["email"],
-        name=profile["name"][:120],
-        avatar_url=profile["avatar_url"],
-        oauth_provider=provider,
-        oauth_subject=profile["id"],
-    )
-    session.add(user)
+    if user is None:
+        user = User(
+            email=profile["email"], name=profile["name"][:120], avatar_url=profile["avatar_url"]
+        )
+        session.add(user)
+        await session.flush()
+    session.add(OAuthIdentity(provider=provider, subject=profile["id"], user_id=user.id))
     await session.commit()
     await session.refresh(user)
     return user
+
+
+async def find_or_create_oauth_user(
+    session: AsyncSession, provider: str, profile: dict[str, Any]
+) -> User:
+    for _ in range(3):  # at most two clashes: on the new email, then on the new link
+        try:
+            return await _link_or_create(session, provider, profile)
+        except IntegrityError:
+            # Another sign-in for the same person got there first: read its rows.
+            await session.rollback()
+    raise ApiError("auth.oauth_failed", "This email can't be used to sign in.", 409)
