@@ -99,11 +99,17 @@ describe.each([
     expect(field("password").value).toBe(typed.password);
   });
 
-  it("offers Google and GitHub", () => {
-    const links = [...serve(page).querySelectorAll<HTMLAnchorElement>('a[href*="/oauth/"]')];
+  it("offers Google and GitHub, marked with this browser's secret", async () => {
+    const container = serve(page);
+    await act(async () => {
+      root = hydrateRoot(container, page);
+    });
+    const client = localStorage.getItem("studio-oauth-client");
+    expect(client).toMatch(/^[0-9a-f]{32}$/);
+    const links = [...container.querySelectorAll<HTMLAnchorElement>('a[href*="/oauth/"]')];
     expect(links.map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
-      ["Continue with Google", "/api/v1/auth/oauth/google/login"],
-      ["Continue with GitHub", "/api/v1/auth/oauth/github/login"],
+      ["Continue with Google", `/api/v1/auth/oauth/google/login?client=${client}`],
+      ["Continue with GitHub", `/api/v1/auth/oauth/github/login?client=${client}`],
     ]);
   });
 });

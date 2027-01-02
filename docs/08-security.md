@@ -40,7 +40,7 @@ The platform's defining risk: **it executes arbitrary user- and AI-generated Pyt
 
 - **Passwords**: argon2id (memory 64 MB, iterations tuned to ~100ms); breach-list check on registration; rate-limited login with exponential backoff + per-IP and per-account counters.
 - **JWT access tokens**: 15 min TTL; target `RS256` with `kid`-based key rotation (today `HS256`). **Refresh tokens**: opaque 256-bit, hashed at rest, rotating (reuse detection revokes the family, except within `STUDIO_REFRESH_REUSE_GRACE_SECONDS`, default 10, of the rotation while the family still has a live token; logout revokes the family), 30-day TTL, bound to user agent fingerprint.
-- **OAuth** (GitHub/Google) with PKCE, written against the providers' endpoints (`auth/oauth.py`); `state` verified; provider emails must be verified.
+- **OAuth** (GitHub/Google) with PKCE, written against the providers' endpoints (`auth/oauth.py`); `state` verified and tied to the browser that started the sign-in, by a cookie with the PKCE verifier and by a secret the web app checks before it accepts the tokens; provider emails must be verified.
 - **API keys**: `psa_` prefix + 256-bit random; stored as SHA-256; limited to one project (no permission sets); last-used tracking; revocable.
 - **Endpoint keys** (serving plane): separate namespace `pse_`, per-deployment, never grant control-plane access.
 - **RBAC**: enforced in a FastAPI dependency on every project-scoped route (FR-1.3); object ownership re-checked in queries (no trust in path params). Privileged actions (member changes, stage→production, deployment, key mint/revoke, project delete) additionally write `audit_log`.

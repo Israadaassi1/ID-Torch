@@ -7,6 +7,7 @@ auth/deps.py, so only the provider's own API is mocked, not this app's logic."""
 import asyncio
 import uuid
 from datetime import UTC, datetime
+from http.cookies import SimpleCookie
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
@@ -23,7 +24,7 @@ from studio_api.auth import router as auth_router_module
 from studio_api.auth import service
 from studio_api.auth.oauth import find_or_create_oauth_user
 from studio_api.auth.service import issue_token_pair
-from studio_api.auth.tokens import mint_oauth_state
+from studio_api.auth.tokens import mint_oauth_state, pkce_challenge, verify_oauth_state
 from studio_api.db import dispose_engine, get_engine
 from studio_api.errors import ApiError
 from studio_api.models import OAuthIdentity, User
@@ -46,6 +47,12 @@ def google_configured(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyp
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+def _started(provider: str, client: str = "") -> tuple[str, dict[str, str]]:
+    """The state and cookie of a sign-in this browser started, with verifier "v"."""
+    state = mint_oauth_state(provider, pkce_challenge("v"), client)
+    return state, {"cookie": f"studio-oauth-{provider}=v"}
 
 
 async def _links(session, user_id) -> set[tuple[str, str]]:  # type: ignore[no-untyped-def]
@@ -215,10 +222,11 @@ async def test_login_says_so_when_not_configured(
 async def test_cancelling_at_the_provider_returns_to_the_login_page(
     client: httpx.AsyncClient, provider: str
 ) -> None:
-    state = mint_oauth_state(provider, "verifier123")
+    state, cookie = _started(provider)
     async with client:
         r = await client.get(
             f"/api/v1/auth/oauth/{provider}/callback?error=access_denied&state={state}",
+            headers=cookie,
             follow_redirects=False,
         )
     assert r.status_code == 302
@@ -252,14 +260,22 @@ async def test_google_callback_signs_in_and_rejects_a_github_state(
     )
     callback = "/api/v1/auth/oauth/google/callback?code=abc&state="
     async with client:
-        refused = await client.get(
-            callback + mint_oauth_state("github", "v"), follow_redirects=False
-        )
-        assert refused.headers["location"].endswith("/login?error=oauth_failed")
+        state, cookie = _started("google", client="tab")
+        for bad_state, headers in (
+            (_started("github")[0], cookie),
+            (state, {}),  # started in another browser
+            (state, {"cookie": "studio-oauth-google=another"}),
+        ):
+            refused = await client.get(
+                callback + bad_state, headers=headers, follow_redirects=False
+            )
+            assert refused.headers["location"].endswith("/login?error=oauth_failed")
         exchange.assert_not_awaited()
 
-        r = await client.get(callback + mint_oauth_state("google", "v"), follow_redirects=False)
+        r = await client.get(callback + state, headers=cookie, follow_redirects=False)
+        assert 'studio-oauth-google=""; ' in r.headers["set-cookie"]  # used once
         fragment = parse_qs(urlsplit(r.headers["location"]).fragment)
+        assert fragment["client"] == ["tab"]
         me = await client.get(
             "/api/v1/me", headers={"authorization": f"Bearer {fragment['access_token'][0]}"}
         )
@@ -267,6 +283,34 @@ async def test_google_callback_signs_in_and_rejects_a_github_state(
     exchange.assert_awaited_once_with(
         "abc", "http://localhost:8000/api/v1/auth/oauth/google/callback", "v"
     )
+
+
+@pytest.mark.parametrize(
+    ("origin", "name", "secure"),
+    [
+        ("http://localhost:8000", "studio-oauth-google", False),
+        ("https://app.example.com", "__Host-studio-oauth-google", True),
+    ],
+)
+async def test_the_cookie_matches_the_challenge_sent_to_google(
+    google_configured: None,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+    name: str,
+    secure: bool,
+) -> None:
+    monkeypatch.setattr(get_settings(), "api_base_url", origin)
+    async with client:
+        r = await client.get(
+            "/api/v1/auth/oauth/google/login?client=tab", follow_redirects=False
+        )
+    query = parse_qs(urlsplit(r.headers["location"]).query)
+    cookie = SimpleCookie(r.headers["set-cookie"])[name]
+    assert query["code_challenge"] == [pkce_challenge(cookie.value)]
+    assert verify_oauth_state("google", query["state"][0], cookie.value) == "tab"
+    assert cookie["httponly"] and cookie["samesite"] == "lax" and cookie["path"] == "/"
+    assert bool(cookie["secure"]) is secure
 
 
 async def test_one_account_keeps_both_links_when_an_email_changes(db_session) -> None:  # type: ignore[no-untyped-def]
@@ -367,7 +411,7 @@ async def test_callback_with_an_invalid_state_redirects_to_login_with_an_error(
 async def test_callback_success_issues_tokens_for_a_new_user(
     github_configured: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    state = mint_oauth_state("github", "verifier123")
+    state, cookie = _started("github")
     monkeypatch.setattr(
         auth_router_module, "exchange_code_for_token", AsyncMock(return_value="gho_fake")
     )
@@ -380,6 +424,7 @@ async def test_callback_success_issues_tokens_for_a_new_user(
     async with client:
         r = await client.get(
             f"/api/v1/auth/oauth/github/callback?code=abc&state={state}",
+            headers=cookie,
             follow_redirects=False,
         )
         assert r.status_code == 302
@@ -399,7 +444,7 @@ async def test_callback_success_issues_tokens_for_a_new_user(
 async def test_callback_when_github_call_fails_redirects_with_an_error(
     github_configured: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    state = mint_oauth_state("github", "verifier123")
+    state, cookie = _started("github")
     monkeypatch.setattr(
         auth_router_module,
         "exchange_code_for_token",
@@ -409,6 +454,7 @@ async def test_callback_when_github_call_fails_redirects_with_an_error(
     async with client:
         r = await client.get(
             f"/api/v1/auth/oauth/github/callback?code=abc&state={state}",
+            headers=cookie,
             follow_redirects=False,
         )
     assert r.status_code == 302

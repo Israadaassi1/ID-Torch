@@ -211,12 +211,37 @@
     ],
     "summary": "Github Oauth Login",
     "operationId": "github_oauth_login_api_v1_auth_oauth_github_login_get",
+    "parameters": [
+     {
+      "name": "client",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "maxLength": 64,
+       "description": "Returned with the tokens, to match them to this call.",
+       "default": "",
+       "title": "Client"
+      },
+      "description": "Returned with the tokens, to match them to this call."
+     }
+    ],
     "responses": {
      "200": {
       "description": "Successful Response",
       "content": {
        "application/json": {
         "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
        }
       }
      }
@@ -281,12 +306,37 @@
     ],
     "summary": "Google Oauth Login",
     "operationId": "google_oauth_login_api_v1_auth_oauth_google_login_get",
+    "parameters": [
+     {
+      "name": "client",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "maxLength": 64,
+       "description": "Returned with the tokens, to match them to this call.",
+       "default": "",
+       "title": "Client"
+      },
+      "description": "Returned with the tokens, to match them to this call."
+     }
+    ],
     "responses": {
      "200": {
       "description": "Successful Response",
       "content": {
        "application/json": {
         "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
        }
       }
      }

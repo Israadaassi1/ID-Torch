@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 
 import { Button, Card } from "@/components/ui";
 import { useAuth } from "@/lib/auth-store";
+import { forgetOauthClient, isOauthClient } from "@/lib/oauth-client";
 
 /** Lands here after the GitHub or Google redirect (FR-1.1). The backend hands
  * tokens back in the URL fragment (never sent to a server, never in a
@@ -21,7 +22,7 @@ export default function OAuthCallbackPage() {
     const refresh_token = params.get("refresh_token");
     const expires_in = Number(params.get("expires_in"));
 
-    if (!access_token || !refresh_token || !expires_in) {
+    if (!access_token || !refresh_token || !expires_in || !isOauthClient(params.get("client"))) {
       router.replace("/login?error=oauth_failed");
       return;
     }
@@ -30,6 +31,7 @@ export default function OAuthCallbackPage() {
       .getState()
       .loginWithTokens({ access_token, refresh_token, expires_in })
       .then(() => {
+        forgetOauthClient();
         if (!params.has("password_removed")) return router.replace("/");
         window.history.replaceState(null, "", window.location.pathname);
         setPasswordRemoved(true);

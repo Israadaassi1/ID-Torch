@@ -20,7 +20,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from helpers import add_member, make_project, make_user
 from studio_api.auth import router as auth_router
-from studio_api.auth.tokens import mint_oauth_state
+from studio_api.auth.tokens import mint_oauth_state, pkce_challenge
 from studio_api.jobs import service as job_service
 from studio_api.main import create_app
 from studio_api.realtime import router as realtime
@@ -331,7 +331,8 @@ def test_removing_an_unverified_password_closes_its_sockets(
             assert _frames_until_pong(ws) == []
             r = tc.get(
                 "/api/v1/auth/oauth/google/callback",
-                params={"code": "c", "state": mint_oauth_state("google", "v")},
+                params={"code": "c", "state": mint_oauth_state("google", pkce_challenge("v"))},
+                headers={"cookie": "studio-oauth-google=v"},
                 follow_redirects=False,
             )
             assert "password_removed=1" in r.headers["location"]

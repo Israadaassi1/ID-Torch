@@ -10,8 +10,6 @@ email, so the first link removes the password and ends its sessions: someone
 else may have registered the address. Once linked, the provider's own
 id finds the account, so a changed email does not matter."""
 
-import base64
-import hashlib
 import secrets
 from typing import Any
 from urllib.parse import urlencode
@@ -22,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from studio_api.auth.service import drop_unverified_access
+from studio_api.auth.tokens import pkce_challenge
 from studio_api.errors import ApiError
 from studio_api.models import OAuthIdentity, User
 from studio_api.settings import get_settings
@@ -42,9 +41,7 @@ GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 def generate_pkce_pair() -> tuple[str, str]:
     """(code_verifier, code_challenge), RFC 7636 S256 method."""
     verifier = secrets.token_urlsafe(64)[:128]  # spec: 43-128 chars
-    digest = hashlib.sha256(verifier.encode()).digest()
-    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
-    return verifier, challenge
+    return verifier, pkce_challenge(verifier)
 
 
 def build_authorize_url(redirect_uri: str, state: str, code_challenge: str) -> str:
